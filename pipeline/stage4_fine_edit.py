@@ -70,7 +70,7 @@ class Stage4FineEditService:
         height: int,
     ) -> str:
         digest = hashlib.sha256(
-            f"{clip_id}:{window_start_ms}:{window_end_ms}:{height}:v2_holefill".encode()
+            f"{clip_id}:{window_start_ms}:{window_end_ms}:{height}:v3_handgap".encode()
         ).hexdigest()[:10]
         return f"{clip_id}_{height}p_{digest}"
 

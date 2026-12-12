@@ -67,9 +67,10 @@ export default function StudioPage() {
         api.presets(),
         api.brain(),
       ]);
+      const sortedProjects = [...p].sort((a, b) => a.project_id.localeCompare(b.project_id));
       setSongs(s);
       setFootage(f);
-      setProjects(p);
+      setProjects(sortedProjects);
       setPresets(pr);
       setBrain(br);
 
@@ -80,8 +81,11 @@ export default function StudioPage() {
         setNewWindow(defaultSong.reel_windows[0]?.label || "reel_1");
       }
 
-      if (p.length > 0) {
-        const pid = selectedProjectId || p[0].project_id;
+      if (sortedProjects.length > 0) {
+        const pid =
+          selectedProjectId ||
+          sortedProjects.find((x) => x.project_id === "little_history_reel_3")?.project_id ||
+          sortedProjects[0].project_id;
         setSelectedProjectId(pid);
         await refreshProjectAndPreviews(pid);
       }
@@ -123,7 +127,9 @@ export default function StudioPage() {
       setProjectDetail(detail);
       setShowNewForm(false);
       await refreshProjectAndPreviews(detail.head.project_id);
-      const updatedProjects = await api.projects();
+      const updatedProjects = (await api.projects()).sort((a, b) =>
+        a.project_id.localeCompare(b.project_id)
+      );
       setProjects(updatedProjects);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Edit run failed");
@@ -145,7 +151,7 @@ export default function StudioPage() {
         api.projects(),
       ]);
       setNodePreviews(prev);
-      setProjects(updatedProjects);
+      setProjects(updatedProjects.sort((a, b) => a.project_id.localeCompare(b.project_id)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to compose DAG node");
     } finally {

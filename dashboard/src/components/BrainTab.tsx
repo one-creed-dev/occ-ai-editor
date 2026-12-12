@@ -206,16 +206,16 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
 
         {intakeMode === "file" && (
           <form onSubmit={handleUploadFile} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
-            <div className="md:col-span-4">
+            <div className="md:col-span-5 min-w-0">
               <label className="block text-[11px] text-zinc-400 mb-1">Image / Video / Tutorial Clip</label>
               <input
                 type="file"
                 accept="image/*,video/*"
                 onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-zinc-200"
+                className="w-full min-w-0 overflow-hidden rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-200 file:mr-2.5 file:rounded-lg file:border-0 file:bg-zinc-800 file:px-2.5 file:py-1 file:text-[11px] file:text-zinc-200 hover:file:bg-zinc-700"
               />
             </div>
-            <div className="md:col-span-3">
+            <div className="md:col-span-4 min-w-0">
               <label className="block text-[11px] text-zinc-400 mb-1">Title</label>
               <input
                 type="text"
@@ -225,7 +225,7 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
                 className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
               />
             </div>
-            <div className="md:col-span-3">
+            <div className="md:col-span-3 min-w-0">
               <label className="block text-[11px] text-zinc-400 mb-1">Category</label>
               <select
                 value={fileCategory}
@@ -239,17 +239,7 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
                 ))}
               </select>
             </div>
-            <div className="md:col-span-2 flex items-end">
-              <button
-                type="submit"
-                disabled={busy || !uploadFile}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-400 py-2 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
-              >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-                Analyze & Save
-              </button>
-            </div>
-            <div className="md:col-span-12">
+            <div className="md:col-span-9 min-w-0">
               <input
                 type="text"
                 value={fileNote}
@@ -257,6 +247,16 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
                 placeholder="Describe in your own words what you like about this reference and what we should capture..."
                 className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-zinc-100 placeholder:text-zinc-500"
               />
+            </div>
+            <div className="md:col-span-3 flex items-center">
+              <button
+                type="submit"
+                disabled={busy || !uploadFile}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 whitespace-nowrap"
+              >
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                Analyze & Save
+              </button>
             </div>
           </form>
         )}

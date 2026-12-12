@@ -562,6 +562,10 @@ class Stage6CaptionsAudioService:
             final_clean_uri = self.storage.upload_file(
                 clean_mp4, bucket, f"{prefix}/final_clean.mp4"
             )
+            # Mirror into local cache so Studio playback is instant without round-tripping GCS
+            local_clean = cache_dir / bucket / f"{prefix}/final_clean.mp4"
+            local_clean.parent.mkdir(parents=True, exist_ok=True)
+            local_clean.write_bytes(clean_mp4.read_bytes())
 
             if export_dual_audio:
                 sfx_mp4 = render_timeline_video(

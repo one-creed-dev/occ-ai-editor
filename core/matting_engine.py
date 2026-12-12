@@ -122,37 +122,34 @@ def refine_greenscreen_alpha(
             cv2.floodFill(flood, mask, (0, y), 2)
         if flood[y, w - 1] == 1:
             cv2.floodFill(flood, mask, (w - 1, y), 2)
-    # Also fill lower-torso dips strictly enclosed between foreground columns
-    # Any pixel NOT reached by border background flood-fill (flood != 2) is interior to the subject!
+    # Any pixel NOT reached by border background flood-fill (flood != 2) is enclosed interior!
     is_true_bg = flood == 2
-    # Erode the foreground interior by 8px so we NEVER harden the outer hair/dreadlock edge
     interior_fg = (~is_true_bg).astype(np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    # Erode the foreground interior by 6px so we NEVER harden the outer hair/dreadlock edge,
+    # and NEVER fill bright green-screen pockets (e.g., green screen visible between an outstretched hand and torso!)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
     deep_interior = cv2.erode(interior_fg, kernel, iterations=1)
-    # Also lock the bottom-center torso band when flanked by foreground on left & right
-    row_fg_span = np.where(interior_fg > 0, 1, 0)
-    for y in range(int(h * 0.55), h):
-        xs = np.flatnonzero(row_fg_span[y])
-        if len(xs) >= 2 and (xs[-1] - xs[0]) > w * 0.35:
-            x0, x1 = int(xs[0]) + 10, int(xs[-1]) - 10
-            if x1 > x0:
-                deep_interior[y, x0:x1] = 1
-    alpha = np.where(deep_interior > 0, np.maximum(alpha, 1.0), alpha)
+
+    r = rec709_rgb_01[..., 0]
+    g = rec709_rgb_01[..., 1]
+    b = rec709_rgb_01[..., 2]
+    green_dom = g - np.maximum(r, b)
+    is_bright_greenscreen = (g > 0.26) & (green_dom > 0.05)
+
+    # Protect dark olive/black interior jacket pixels while keeping bright green-screen gaps 100% transparent
+    safe_interior = (deep_interior > 0) & (~is_bright_greenscreen)
+    alpha = np.where(safe_interior, np.maximum(alpha, 1.0), alpha)
 
     if is_green_screen:
-        r = rec709_rgb_01[..., 0]
-        g = rec709_rgb_01[..., 1]
-        b = rec709_rgb_01[..., 2]
-        green_dom = g - np.maximum(r, b)
-        # Only knock back bright/mid green-screen halo (g > 0.28) — NEVER touch dark olive jackets!
+        # Knock back bright/mid green-screen halo around dreads/hands (NEVER touching dark olive jackets)
         edge_zone = (
-            (deep_interior == 0)
+            (~safe_interior)
             & (alpha > 0.01)
-            & (alpha < 0.78)
-            & (g > 0.28)
-            & (green_dom > 0.07)
+            & (alpha < 0.85)
+            & (g > 0.26)
+            & (green_dom > 0.05)
         )
-        suppression = np.clip((green_dom - 0.07) * 4.2, 0.0, 0.95)
+        suppression = np.clip((green_dom - 0.05) * 4.8, 0.0, 0.96)
         alpha = np.where(edge_zone, alpha * (1.0 - suppression), alpha)
 
     # Clean noise floor & tiny bright pinholes without destroying soft hair/dreads alpha

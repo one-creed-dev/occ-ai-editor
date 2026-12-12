@@ -147,3 +147,74 @@ def test_saved_look_dual_33pt_monitor_cube_luts_and_ref_matching(
     )
     assert resp_imp.status_code == 200
     assert resp_imp.json()["imported_count"] == 1
+
+
+def test_caption_overlays_strictly_non_overlapping(tmp_path: Path) -> None:
+    """Adjacent caption chunks and word slices must never overlap on any frame."""
+    from core.schemas import CaptionEvent, CaptionStyleSpec, WordTimestamp
+    from pipeline.stage6_captions_audio import render_caption_overlay_pngs
+
+    events = [
+        CaptionEvent(
+            start_ms=16000,
+            end_ms=16880,
+            text="EXPOSURE LIKE MOZART THE",
+            words=[
+                WordTimestamp(text="Exposure", start_ms=16000, end_ms=16250),
+                WordTimestamp(text="like", start_ms=16250, end_ms=16420),
+                WordTimestamp(text="Mozart", start_ms=16420, end_ms=16650),
+                WordTimestamp(text="the", start_ms=16650, end_ms=16880),
+            ],
+        ),
+        CaptionEvent(
+            start_ms=16880,
+            end_ms=17800,
+            text="DEGREES OR THE YOLO,",
+            words=[
+                WordTimestamp(text="degrees", start_ms=16880, end_ms=17120),
+                WordTimestamp(text="or", start_ms=17120, end_ms=17260),
+                WordTimestamp(text="the", start_ms=17260, end_ms=17420),
+                WordTimestamp(text="YOLO,", start_ms=17420, end_ms=17800),
+            ],
+        ),
+    ]
+    overlays = render_caption_overlay_pngs(
+        events,
+        CaptionStyleSpec(),
+        width=540,
+        height=960,
+        output_dir=tmp_path / "caps",
+    )
+    assert len(overlays) == 8
+    for i in range(len(overlays) - 1):
+        _, s_cur, e_cur = overlays[i]
+        _, s_next, _ = overlays[i + 1]
+        assert e_cur > s_cur
+        assert e_cur < s_next, f"Caption overlap between #{i} ({s_cur}..{e_cur}) and #{i+1} (starts {s_next})"
+
+
+def test_refine_greenscreen_alpha_locks_dark_bottom_left_sleeve() -> None:
+    """Pitch-black lower-left jacket sleeve must stay opaque even if RVM predicts 0.0, while green screen clears."""
+    from core.matting_engine import refine_greenscreen_alpha
+
+    h, w = 120, 80
+    # Lit green screen background (R=0.26, G=0.35, B=0.15 -> gdom=+0.09)
+    rgb = np.zeros((h, w, 3), dtype=np.float32)
+    rgb[..., 0] = 0.26
+    rgb[..., 1] = 0.35
+    rgb[..., 2] = 0.15
+
+    # Torso + bottom-left dark shadow sleeve (R=0.07, G=0.045, B=0.025 -> gdom=-0.025)
+    rgb[40:, 20:65] = [0.12, 0.10, 0.06]
+    rgb[85:, 0:25] = [0.07, 0.045, 0.025]
+
+    rvm_alpha = np.zeros((h, w), dtype=np.float32)
+    rvm_alpha[40:, 20:65] = 0.98
+    # Simulate RVM falsely dropping the pitch-black bottom-left sleeve corner to 0.0
+    rvm_alpha[85:, 0:25] = 0.0
+
+    refined = refine_greenscreen_alpha(rvm_alpha, rgb, is_green_screen=True)
+    # Top-left pure green screen must stay transparent
+    assert float(refined[5:25, 0:15].mean()) < 0.05
+    # Bottom-left pitch-black jacket sleeve must be fully restored to opaque foreground
+    assert float(refined[90:115, 0:18].mean()) > 0.95

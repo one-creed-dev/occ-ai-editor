@@ -137,7 +137,7 @@ def render_timeline_video(
         out_lbl = f"[vov{ov_i}]"
         filter_parts.append(f"[{inp_i}:v:0]scale={target_w}:{target_h}{scaled_lbl}")
         filter_parts.append(
-            f"{final_v}{scaled_lbl}overlay=0:0:enable='between(t,{s_sec:.3f},{e_sec:.3f})'{out_lbl}"
+            f"{final_v}{scaled_lbl}overlay=0:0:enable='gte(t,{s_sec:.3f})*lt(t,{e_sec:.3f})'{out_lbl}"
         )
         final_v = out_lbl
 

@@ -25,6 +25,7 @@ RVM_MODEL_URL = (
     "rvm_mobilenetv3_fp32.onnx"
 )
 RVM_MODEL_FILENAME = "rvm_mobilenetv3_fp32.onnx"
+MATTE_ENGINE_VERSION = "v5_pro"
 
 
 @dataclass
@@ -84,18 +85,38 @@ def suppress_green_spill(
     b = fg_rgb_01[..., 2]
 
     # Reference ceiling for green channel derived from red/blue balance
-    rb_ref = 0.56 * r + 0.44 * b
+    rb_ref = 0.54 * r + 0.46 * b
     rb_max = np.maximum(r, b)
     edge_boost = np.clip(1.0 - alpha_01, 0.0, 1.0)
     # Tighter ceiling along edges and exposed skin/hands; preserves natural neutral tones inside
-    spill_limit = rb_ref * (0.82 + 0.18 * edge_boost) + rb_max * (0.18 * (1.0 - edge_boost))
+    spill_limit = rb_ref * (0.80 + 0.20 * edge_boost) + rb_max * (0.20 * (1.0 - edge_boost))
 
     excess = np.maximum(0.0, g - spill_limit) * strength
     g_clean = np.clip(g - excess, 0.0, 1.0)
     # Warm/neutral luminance recovery so despilled hands/sleeves keep natural skin/fabric warmth
-    r_clean = np.clip(r + excess * 0.22, 0.0, 1.0)
-    b_clean = np.clip(b + excess * 0.10, 0.0, 1.0)
-    return np.stack([r_clean, g_clean, b_clean], axis=-1).astype(np.float32)
+    r_clean = np.clip(r + excess * 0.24, 0.0, 1.0)
+    b_clean = np.clip(b + excess * 0.09, 0.0, 1.0)
+    despilled = np.stack([r_clean, g_clean, b_clean], axis=-1).astype(np.float32)
+
+    # Pro VFX edge color decontamination (Keylight/DeltaKeyer style):
+    # Extrapolate pure interior skin/fabric RGB outward across semi-transparent edge pixels
+    # so 1-2px motion-blurred finger/hair boundaries carry pure foreground color with zero green fringe.
+    core = (alpha_01 > 0.90).astype(np.float32)
+    core_blur = cv2.GaussianBlur(core, (9, 9), 0)
+    valid_ext = core_blur > 0.05
+    if np.any(valid_ext):
+        inv_w = np.where(valid_ext, 1.0 / np.maximum(core_blur, 1e-4), 0.0)
+        fg_ext = np.empty_like(despilled)
+        for ch in range(3):
+            fg_ext[..., ch] = cv2.GaussianBlur(despilled[..., ch] * core, (9, 9), 0) * inv_w
+        edge_blend = (
+            np.clip((0.92 - alpha_01) / 0.80, 0.0, 0.88)
+            * (alpha_01 > 0.01).astype(np.float32)
+            * valid_ext.astype(np.float32)
+        )[..., None]
+        despilled = despilled * (1.0 - edge_blend) + fg_ext * edge_blend
+
+    return np.clip(despilled, 0.0, 1.0).astype(np.float32)
 
 
 def refine_greenscreen_alpha(
@@ -103,7 +124,7 @@ def refine_greenscreen_alpha(
     rec709_rgb_01: np.ndarray,
     is_green_screen: bool = True,
 ) -> np.ndarray:
-    """Refine RVM neural alpha: protect dark olive jacket sleeves, knock out trapped green gaps (fingers/arms)."""
+    """Refine RVM neural alpha: protect dark olive jacket sleeves, knock out trapped green gaps & finger fringes."""
     alpha = np.clip(rvm_alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape[:2]
 
@@ -116,14 +137,20 @@ def refine_greenscreen_alpha(
     # 1. Pure green-screen chroma knockout: eliminates trapped bright-green triangles inside cupped
     #    fingers or between arms/torso that RVM occasionally leaves semi-opaque (never hits dark olive jacket!)
     if is_green_screen:
-        pure_gs = (g > 0.23) & (green_dom > 0.075)
-        gs_kill = np.clip((green_dom - 0.065) * 9.0, 0.0, 1.0)
+        pure_gs = (g > 0.22) & (green_dom > 0.068)
+        gs_kill = np.clip((green_dom - 0.058) * 9.5, 0.0, 1.0)
         alpha = np.where(pure_gs, alpha * (1.0 - gs_kill), alpha)
 
-    # 2. Border flood-fill ONLY through genuine background pixels (green-dominant on green-screen shoots),
-    #    so dark olive/black puffer sleeves touching the left/bottom border NEVER get eaten by bg_seed!
+    # 2. Border flood-fill: in the upper frame any alpha < 0.25 seeds background (handles dark studio corners);
+    #    in the lower torso/sleeve region on green-screen shoots, ONLY lit green-screen pixels seed background
+    #    so pitch-black shadow puffer sleeves touching the left/right border NEVER enter bg_seed!
+    y_grid = np.arange(h)[:, None]
+    lower_half = y_grid > int(h * 0.48)
     if is_green_screen:
-        bg_seed = ((alpha < 0.25) & ((green_dom > 0.015) | (alpha < 0.04))).astype(np.uint8)
+        bg_seed = (
+            ((~lower_half) & (alpha < 0.25))
+            | (lower_half & (alpha < 0.35) & (g > 0.16) & (green_dom > 0.015))
+        ).astype(np.uint8)
     else:
         bg_seed = (alpha < 0.25).astype(np.uint8)
 
@@ -140,32 +167,42 @@ def refine_greenscreen_alpha(
 
     is_true_bg = flood == 2
     interior_fg = (~is_true_bg).astype(np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    deep_interior = cv2.erode(interior_fg, kernel, iterations=1)
+    # Keep only non-background regions connected to confident neural foreground (alpha > 0.5)
+    # so isolated dark studio props near borders never turn opaque while dark sleeves attached to torso do.
+    num_labels, labels = cv2.connectedComponents(interior_fg, connectivity=8)
+    confident_fg = alpha > 0.5
+    connected_fg = np.zeros((h, w), dtype=np.uint8)
+    for lbl in range(1, num_labels):
+        comp = labels == lbl
+        if np.any(comp & confident_fg):
+            connected_fg[comp] = 1
 
-    is_bright_greenscreen = (g > 0.23) & (green_dom > 0.055)
-    # Protect dark non-green jacket/torso pixels (including near bottom-left/right sleeve borders)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    deep_interior = cv2.erode(connected_fg, kernel, iterations=1)
+
+    is_bright_greenscreen = (g > 0.22) & (green_dom > 0.050)
+    # Protect dark non-green jacket/torso pixels attached to the subject even if RVM drops raw alpha to 0.0
     safe_interior = (deep_interior > 0) & (~is_bright_greenscreen)
     dark_jacket_border = (
-        (alpha > 0.12)
-        & (~is_true_bg)
+        (connected_fg > 0)
         & (~is_bright_greenscreen)
-        & (luma < 0.26)
-        & (np.arange(h)[:, None] > int(h * 0.50))
+        & (luma < 0.32)
+        & (green_dom < 0.015)
+        & lower_half
     )
     alpha = np.where(safe_interior | dark_jacket_border, np.maximum(alpha, 1.0), alpha)
 
     if is_green_screen:
-        # Clean remaining green-screen rim halo around hair/dreads & arms
+        # Tightly choke remaining 1-2px green-contaminated motion-blur rim halos around fingers, arms & dreads
         edge_zone = (
             (~safe_interior)
             & (~dark_jacket_border)
             & (alpha > 0.01)
-            & (alpha < 0.85)
-            & (g > 0.21)
-            & (green_dom > 0.04)
+            & (alpha < 0.90)
+            & (g > 0.17)
+            & (green_dom > 0.015)
         )
-        suppression = np.clip((green_dom - 0.04) * 5.5, 0.0, 0.98)
+        suppression = np.clip((green_dom - 0.015) * 8.0, 0.0, 0.98)
         alpha = np.where(edge_zone, alpha * (1.0 - suppression), alpha)
 
     alpha = np.where(alpha < 0.04, 0.0, alpha)

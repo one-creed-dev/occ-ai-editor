@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.matting_engine import (
+    MATTE_ENGINE_VERSION,
     CachedMatteArtifacts,
     composite_matte_on_background_video,
     extract_video_matte,
@@ -70,7 +71,7 @@ class Stage4FineEditService:
         height: int,
     ) -> str:
         digest = hashlib.sha256(
-            f"{clip_id}:{window_start_ms}:{window_end_ms}:{height}:v4_clean".encode()
+            f"{clip_id}:{window_start_ms}:{window_end_ms}:{height}:{MATTE_ENGINE_VERSION}".encode()
         ).hexdigest()[:10]
         return f"{clip_id}_{height}p_{digest}"
 
@@ -302,6 +303,7 @@ class Stage4FineEditService:
                 "set_id": set_asset.set_id,
                 "set_label": set_asset.label,
                 "matte_key": matte_key,
+                "matte_engine_version": MATTE_ENGINE_VERSION,
                 "light_wrap_strength": wrap,
                 "subtle_motion": motion,
                 "target_height": target_height,

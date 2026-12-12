@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from core.config import OCCSettings
+from core.matting_engine import MATTE_ENGINE_VERSION
 from core.occ_brain import OCCBrain
 from core.schemas import StageSnapshot
 from core.set_generator import BYPASS_SET_ID, SetLibraryService
@@ -15,7 +16,7 @@ from pipeline.stage2_footage_catalog import FootageCatalogService
 from pipeline.stage3_rough_cut import Stage3RoughCutService
 from pipeline.stage4_fine_edit import Stage4FineEditService
 from pipeline.stage5_color_grade import Stage5ColorGradeService
-from pipeline.stage6_captions_audio import Stage6CaptionsAudioService
+from pipeline.stage6_captions_audio import CAPTION_ENGINE_VERSION, Stage6CaptionsAudioService
 
 
 class PipelineOrchestrator:
@@ -318,6 +319,10 @@ class PipelineOrchestrator:
                 if (s.parent_ref or {}).get("stage") == "stage3_rough"
                 and (s.parent_ref or {}).get("version") == s3.version
                 and str(s.params.get("set_id") or BYPASS_SET_ID) == target_set_id
+                and (
+                    target_set_id == BYPASS_SET_ID
+                    or s.params.get("matte_engine_version") == MATTE_ENGINE_VERSION
+                )
             ),
             None,
         )
@@ -369,6 +374,10 @@ class PipelineOrchestrator:
                 and s.params.get("caption_style_name") == target_cap_style
                 and bool(s.params.get("burn_captions", True)) == target_burn
                 and int(s.params.get("fade_out_ms", 1200)) == target_fade
+                and (
+                    not target_burn
+                    or s.params.get("caption_engine_version") == CAPTION_ENGINE_VERSION
+                )
             ),
             None,
         )

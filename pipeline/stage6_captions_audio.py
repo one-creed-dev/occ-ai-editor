@@ -35,6 +35,8 @@ from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage3_rough_cut import render_timeline_video
 from pipeline.stage5_color_grade import bake_cube_lut, build_color_filtergraph
 
+CAPTION_ENGINE_VERSION = "v3_no_overlap"
+
 CAPTION_STYLES: dict[str, dict[str, object]] = {
     "occ_bold_clean": {
         "font_name": "Arial",
@@ -274,8 +276,9 @@ def render_caption_overlay_pngs(
             continue
         display_words = [w.upper() for w in raw_words] if style.uppercase else raw_words
 
-        # Build per-word time slices with -80ms visual lead so eyes catch each word right on impact
+        # Build per-word time slices with -80ms visual lead consistently applied to both start & chunk end
         slices: list[tuple[int, float, float]] = []
+        chunk_end_s = max(0.04, ev.end_ms / 1000.0 - visual_lead_s)
         if ev.words and len(ev.words) == len(display_words):
             for wi in range(0, len(ev.words), step_size):
                 w_start = max(0.0, ev.words[wi].start_ms / 1000.0 - visual_lead_s)
@@ -283,13 +286,14 @@ def render_caption_overlay_pngs(
                 w_end = max(w_start + 0.04, ev.words[end_slot].end_ms / 1000.0 - visual_lead_s)
                 if wi + step_size < len(ev.words):
                     next_s = max(0.0, ev.words[wi + step_size].start_ms / 1000.0 - visual_lead_s)
-                    w_end = max(w_end, min(next_s, ev.end_ms / 1000.0))
+                    w_end = max(w_end, min(next_s, chunk_end_s))
                 else:
-                    w_end = max(w_end, ev.end_ms / 1000.0)
+                    w_end = max(w_end, chunk_end_s)
                 if w_end > w_start + 0.02:
                     slices.append((wi, w_start, w_end))
         if not slices:
-            slices = [(0, ev.start_ms / 1000.0, ev.end_ms / 1000.0)]
+            s0 = max(0.0, ev.start_ms / 1000.0 - visual_lead_s)
+            slices = [(0, s0, max(s0 + 0.04, chunk_end_s))]
 
         # Measure full line width & wrap to 2 lines if wider than safe_w
         probe_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -353,7 +357,21 @@ def render_caption_overlay_pngs(
             overlays.append((png_path, s_sec, e_sec))
             ov_idx += 1
 
-    return overlays
+    # Strictly enforce monotonic, non-overlapping intervals across ALL word slices & chunk boundaries
+    # so two caption blocks can NEVER appear simultaneously on any transition frame.
+    cleaned: list[tuple[Path, float, float]] = []
+    for png_p, raw_s, raw_e in sorted(overlays, key=lambda x: (x[1], x[2])):
+        s_val = round(raw_s, 3)
+        e_val = round(raw_e, 3)
+        if cleaned:
+            prev_p, prev_s, prev_e = cleaned[-1]
+            if prev_e >= s_val - 0.004:
+                new_prev_e = round(max(prev_s + 0.015, s_val - 0.005), 3)
+                cleaned[-1] = (prev_p, prev_s, new_prev_e)
+                s_val = round(max(s_val, new_prev_e + 0.005), 3)
+        if e_val > s_val + 0.015:
+            cleaned.append((png_p, s_val, e_val))
+    return cleaned
 
 
 def measure_integrated_lufs(media_path: Path) -> float | None:
@@ -609,6 +627,7 @@ class Stage6CaptionsAudioService:
 
         params = {
             "caption_style_name": style.style_name,
+            "caption_engine_version": CAPTION_ENGINE_VERSION,
             "burn_captions": burn_captions,
             "caption_chunks": len(caption_events),
             "fade_in_ms": resolved_fade_in,

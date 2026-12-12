@@ -28,11 +28,13 @@ from core.occ_brain import OCCBrain
 from core.schemas import (
     BackgroundSetSpec,
     CritiqueResult,
+    EditTimeline,
     StageSnapshot,
 )
 from core.set_generator import BYPASS_SET_ID, SetLibraryService
 from core.storage import StorageBackend, build_storage
 from core.versioning import StageVersionManager
+from pipeline.stage3_rough_cut import render_timeline_video
 
 
 class CompositingVisionQCOutput(BaseModel):
@@ -80,9 +82,10 @@ class Stage4FineEditService:
         *,
         source_video_path: Path,
         matte_key: str,
-        target_height: int = 720,
+        target_height: int = 1280,
         is_log_profile: bool = True,
         is_green_screen: bool = True,
+        timeline: EditTimeline | None = None,
     ) -> CachedMatteArtifacts:
         """Load an existing cached matte from local cache / GCS, or compute & upload it once."""
         cache_dir = self.settings.workspace_dir.resolve() / "cache"
@@ -113,7 +116,7 @@ class Stage4FineEditService:
             import cv2
 
             cap = cv2.VideoCapture(str(alpha_local))
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 406)
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 720)
             h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or target_height)
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
             fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -130,15 +133,33 @@ class Stage4FineEditService:
                 frame_count=fc,
             )
 
-        # 2. Compute RVM temporal matte + despill once and upload permanently to proxies bucket
-        artifacts = extract_video_matte(
-            input_video_path=source_video_path,
-            output_dir=local_dir,
-            models_dir=models_dir,
-            target_height=target_height,
-            is_log_profile=is_log_profile,
-            is_green_screen=is_green_screen,
-        )
+        # 2. Render crisp high-res source directly from original raw footage (avoids matting 406p S3 preview!)
+        with tempfile.TemporaryDirectory(prefix="occ_s4_src_") as src_tmp:
+            matte_input = source_video_path
+            if timeline is not None and timeline.clips:
+                try:
+                    raw_src_mp4 = Path(src_tmp) / "hi_res_source.mp4"
+                    render_timeline_video(
+                        timeline=timeline,
+                        storage=self.storage,
+                        cache_dir=cache_dir,
+                        output_mp4=raw_src_mp4,
+                        preview_scale_height=target_height,
+                    )
+                    if raw_src_mp4.exists() and raw_src_mp4.stat().st_size > 10_000:
+                        matte_input = raw_src_mp4
+                except Exception:
+                    matte_input = source_video_path
+
+            # Compute RVM temporal matte + guided edge alignment + despill once and upload permanently
+            artifacts = extract_video_matte(
+                input_video_path=matte_input,
+                output_dir=local_dir,
+                models_dir=models_dir,
+                target_height=target_height,
+                is_log_profile=is_log_profile,
+                is_green_screen=is_green_screen,
+            )
         self.storage.upload_file(artifacts.alpha_video_path, self.settings.bucket_proxies, f"{gcs_prefix}/alpha.mp4")
         self.storage.upload_file(artifacts.fg_despilled_path, self.settings.bucket_proxies, f"{gcs_prefix}/fg_despilled.mp4")
         self.storage.upload_file(artifacts.mid_alpha_png, self.settings.bucket_proxies, f"{gcs_prefix}/mid_alpha.png")
@@ -153,7 +174,7 @@ class Stage4FineEditService:
         set_id: str | None = None,
         light_wrap_strength: float | None = None,
         subtle_motion: bool | None = None,
-        target_height: int = 720,
+        target_height: int = 1280,
     ) -> StageSnapshot:
         """Run Stage 4: either bypass green screen or matte + composite Tex onto a 2D set."""
         s3_snap = self.versioning.get_snapshot(project_id, "stage3_rough", stage3_version)
@@ -241,6 +262,7 @@ class Stage4FineEditService:
             target_height=target_height,
             is_log_profile=is_log,
             is_green_screen=is_gs,
+            timeline=s3_timeline,
         )
 
         wrap = light_wrap_strength if light_wrap_strength is not None else set_asset.light_wrap_strength

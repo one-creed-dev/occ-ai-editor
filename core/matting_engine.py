@@ -25,7 +25,7 @@ RVM_MODEL_URL = (
     "rvm_mobilenetv3_fp32.onnx"
 )
 RVM_MODEL_FILENAME = "rvm_mobilenetv3_fp32.onnx"
-MATTE_ENGINE_VERSION = "v5_pro"
+MATTE_ENGINE_VERSION = "v6_crisp"
 
 
 @dataclass
@@ -85,11 +85,11 @@ def suppress_green_spill(
     b = fg_rgb_01[..., 2]
 
     # Reference ceiling for green channel derived from red/blue balance
-    rb_ref = 0.54 * r + 0.46 * b
+    rb_ref = 0.52 * r + 0.48 * b
     rb_max = np.maximum(r, b)
     edge_boost = np.clip(1.0 - alpha_01, 0.0, 1.0)
     # Tighter ceiling along edges and exposed skin/hands; preserves natural neutral tones inside
-    spill_limit = rb_ref * (0.80 + 0.20 * edge_boost) + rb_max * (0.20 * (1.0 - edge_boost))
+    spill_limit = rb_ref * (0.78 + 0.22 * edge_boost) + rb_max * (0.22 * (1.0 - edge_boost))
 
     excess = np.maximum(0.0, g - spill_limit) * strength
     g_clean = np.clip(g - excess, 0.0, 1.0)
@@ -99,16 +99,16 @@ def suppress_green_spill(
     despilled = np.stack([r_clean, g_clean, b_clean], axis=-1).astype(np.float32)
 
     # Pro VFX edge color decontamination (Keylight/DeltaKeyer style):
-    # Extrapolate pure interior skin/fabric RGB outward across semi-transparent edge pixels
-    # so 1-2px motion-blurred finger/hair boundaries carry pure foreground color with zero green fringe.
+    # Extrapolate pure interior skin/fabric RGB outward across semi-transparent edge pixels using a
+    # tight 5x5 kernel so 1-2px boundaries stay razor-sharp with zero green fringe or blur.
     core = (alpha_01 > 0.90).astype(np.float32)
-    core_blur = cv2.GaussianBlur(core, (9, 9), 0)
+    core_blur = cv2.GaussianBlur(core, (5, 5), 0)
     valid_ext = core_blur > 0.05
     if np.any(valid_ext):
         inv_w = np.where(valid_ext, 1.0 / np.maximum(core_blur, 1e-4), 0.0)
         fg_ext = np.empty_like(despilled)
         for ch in range(3):
-            fg_ext[..., ch] = cv2.GaussianBlur(despilled[..., ch] * core, (9, 9), 0) * inv_w
+            fg_ext[..., ch] = cv2.GaussianBlur(despilled[..., ch] * core, (5, 5), 0) * inv_w
         edge_blend = (
             np.clip((0.92 - alpha_01) / 0.80, 0.0, 0.88)
             * (alpha_01 > 0.01).astype(np.float32)
@@ -117,6 +117,27 @@ def suppress_green_spill(
         despilled = despilled * (1.0 - edge_blend) + fg_ext * edge_blend
 
     return np.clip(despilled, 0.0, 1.0).astype(np.float32)
+
+
+def _fast_guided_filter_gray(
+    guide_gray: np.ndarray,
+    src: np.ndarray,
+    radius: int = 3,
+    eps: float = 1.2e-3,
+) -> np.ndarray:
+    """Edge-preserving fast guided filter (He et al.) snapping soft neural alpha to crisp RGB edges."""
+    k = (2 * radius + 1, 2 * radius + 1)
+    mean_i = cv2.boxFilter(guide_gray, cv2.CV_32F, k)
+    mean_p = cv2.boxFilter(src, cv2.CV_32F, k)
+    corr_i = cv2.boxFilter(guide_gray * guide_gray, cv2.CV_32F, k)
+    corr_ip = cv2.boxFilter(guide_gray * src, cv2.CV_32F, k)
+    var_i = corr_i - mean_i * mean_i
+    cov_ip = corr_ip - mean_i * mean_p
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
+    return np.clip(mean_a * guide_gray + mean_b, 0.0, 1.0).astype(np.float32)
 
 
 def refine_greenscreen_alpha(
@@ -205,8 +226,23 @@ def refine_greenscreen_alpha(
         suppression = np.clip((green_dom - 0.015) * 8.0, 0.0, 0.98)
         alpha = np.where(edge_zone, alpha * (1.0 - suppression), alpha)
 
-    alpha = np.where(alpha < 0.04, 0.0, alpha)
-    alpha = np.where(alpha > 0.96, 1.0, alpha)
+        # Edge-preserving guided filter snaps soft neural alpha directly onto crisp high-res RGB edges
+        guide = np.clip(luma * 0.60 + np.clip(green_dom * 3.5, 0.0, 1.0) * 0.40, 0.0, 1.0).astype(
+            np.float32
+        )
+        guided = _fast_guided_filter_gray(guide, alpha, radius=3, eps=1.2e-3)
+        edge_band = (alpha > 0.01) & (alpha < 0.99)
+        eb_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        eb_dilated = cv2.dilate(edge_band.astype(np.uint8), eb_kernel) > 0
+        alpha = np.where(eb_dilated & (~safe_interior) & (~dark_jacket_border), 0.25 * alpha + 0.75 * guided, alpha)
+
+        # Crisp optical matte contrast tightening (Nuke Clip Black/White 0.16..0.86 + smoothstep)
+        # Converts wide 4-5px fuzzy neural feather into a clean 1-1.5px camera-sharp anti-aliased edge.
+        alpha = np.clip((alpha - 0.16) / (0.86 - 0.16), 0.0, 1.0).astype(np.float32)
+        alpha = (alpha * alpha * (3.0 - 2.0 * alpha)).astype(np.float32)
+
+    alpha = np.where(alpha < 0.03, 0.0, alpha)
+    alpha = np.where(alpha > 0.97, 1.0, alpha)
     return alpha.astype(np.float32)
 
 
@@ -214,10 +250,10 @@ def composite_frame_with_light_wrap(
     fg_despilled_rgb_01: np.ndarray,
     alpha_01: np.ndarray,
     bg_rgb_01: np.ndarray,
-    light_wrap_strength: float = 0.12,
-    light_wrap_blur_px: int = 17,
+    light_wrap_strength: float = 0.10,
+    light_wrap_blur_px: int = 11,
 ) -> np.ndarray:
-    """Composite despilled Rec.709 foreground onto Rec.709 background with restrained upper-body edge light-wrap."""
+    """Composite despilled Rec.709 foreground onto Rec.709 background with restrained crisp edge light-wrap."""
     if bg_rgb_01.shape[:2] != fg_despilled_rgb_01.shape[:2]:
         bg_rgb_01 = cv2.resize(
             bg_rgb_01,
@@ -228,16 +264,16 @@ def composite_frame_with_light_wrap(
     a = alpha_01[..., None] if alpha_01.ndim == 2 else alpha_01
     fg = fg_despilled_rgb_01
 
-    # Cap light-wrap gently and taper it off on lower torso/sleeves so dark arms never get an artificial bright glow
-    eff_wrap = min(light_wrap_strength * 0.55, 0.14)
+    # Subtle, tight light-wrap (capped at 0.09, small blur radius) so silhouettes stay crisp instead of hazy
+    eff_wrap = min(light_wrap_strength * 0.40, 0.09)
     if eff_wrap > 0.001:
         h = fg.shape[0]
-        k = light_wrap_blur_px | 1
+        k = min(light_wrap_blur_px, 11) | 1
         bg_blur = cv2.GaussianBlur(bg_rgb_01, (k, k), 0)
         inv_alpha_blur = cv2.GaussianBlur(1.0 - alpha_01, (k, k), 0)
-        # Vertical taper: full subtle wrap around head/hair/hood (top 58%), tapering to 0 on lower sleeves
+        # Vertical taper: subtle wrap around head/hair/hood (top 58%), tapering to 0 on lower sleeves
         y_taper = np.clip((0.72 - np.linspace(0.0, 1.0, h, dtype=np.float32)) / 0.25, 0.0, 1.0)[:, None]
-        wrap_mask = np.clip(alpha_01 * inv_alpha_blur * 1.8 * y_taper, 0.0, 1.0)[..., None]
+        wrap_mask = np.clip(alpha_01 * inv_alpha_blur * 1.5 * y_taper, 0.0, 1.0)[..., None]
         fg_wrapped = np.clip(
             fg + (bg_blur * wrap_mask * eff_wrap) * (1.0 - fg * 0.55),
             0.0,
@@ -328,8 +364,8 @@ def extract_video_matte(
     model_path = ensure_rvm_model(models_dir)
     sess = _create_rvm_session(model_path)
 
-    # Downsample ratio tuned for crisp hair/dreadlock detail vs speed
-    ds_ratio = np.array([0.375 if out_h <= 960 else 0.25], dtype=np.float32)
+    # Downsample ratio tuned for crisp hair/dreadlock/finger detail at native 720x1280
+    ds_ratio = np.array([0.40 if out_h <= 1280 else 0.30], dtype=np.float32)
     rec = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
 
     # Stream raw frames directly into FFmpeg encoders (fast, tiny memory footprint, browser-safe H.264)

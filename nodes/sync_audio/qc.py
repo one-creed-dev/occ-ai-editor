@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.qc_reviewer import audit_word_timestamps
 from core.schemas import FootageCatalogItem, SongManifest
 from nodes.base import NodeQCEval
 
@@ -16,10 +17,11 @@ def evaluate_sync_audio(
     window_end_ms: int,
     tool_name: str,
 ) -> NodeQCEval:
-    """Audit Stage 1 word-level timestamp density and Stage 2 waveform audio sync for this reel window."""
+    """Audit Stage 1 word-level timestamp density, strict monotonicity, and Stage 2 audio sync."""
     window_words = [
         w for w in manifest.words if w.end_ms > window_start_ms and w.start_ms < window_end_ms
     ]
+    out_of_order, collapsed = audit_word_timestamps(window_words)
     window_dur_s = max(1.0, (window_end_ms - window_start_ms) / 1000.0)
     words_per_sec = len(window_words) / window_dur_s
     avg_word_conf = (
@@ -36,11 +38,19 @@ def evaluate_sync_audio(
     score = 9.4
     trigger = ""
 
+    if out_of_order > 0 or collapsed > 0:
+        issues.append(
+            f"Word timestamp monotonicity violation ({out_of_order} out-of-order, {collapsed} collapsed/stacked words)."
+        )
+        suggestions.append("Run monotonic word-timestamp interpolation repair between valid Whisper anchors.")
+        score -= 2.6
+        trigger = f"word_order_errors={out_of_order + collapsed}"
+
     if len(window_words) < 6:
         issues.append(f"Low word alignment coverage ({len(window_words)} words in {window_dur_s:.1f}s window).")
         suggestions.append("Run faster-whisper word alignment on the master audio.")
         score -= 2.5
-        trigger = "word_count<6"
+        trigger = trigger or "word_count<6"
     elif not is_whisper:
         suggestions.append("Manifest used coarse line interpolation; faster-whisper improves word beat precision.")
         score -= 0.6
@@ -53,8 +63,8 @@ def evaluate_sync_audio(
 
     passed = len(issues) == 0 and score >= 7.0
     summary = (
-        f"Master audio & take sync verified via {tool_name}: {len(window_words)} aligned words "
-        f"({words_per_sec:.1f} w/s, sync confidence {sync_conf:.0%}, offset {sync_offset_ms}ms)."
+        f"Master audio & take sync verified via {tool_name}: {len(window_words)} strictly monotonic words "
+        f"({words_per_sec:.1f} w/s, 0 skips/collapses, sync confidence {sync_conf:.0%}, offset {sync_offset_ms}ms)."
         if passed
         else f"Sync/alignment gate flagged: {'; '.join(issues)}"
     )
@@ -63,6 +73,8 @@ def evaluate_sync_audio(
         "song_id": manifest.song_id,
         "transcription_engine": manifest.transcription_engine,
         "window_words": len(window_words),
+        "out_of_order_words": out_of_order,
+        "collapsed_words": collapsed,
         "words_per_sec": round(words_per_sec, 2),
         "avg_word_confidence": round(avg_word_conf, 3),
         "sync_confidence": round(sync_conf, 3),

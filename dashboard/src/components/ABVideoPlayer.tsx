@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check } from "lucide-react";
-import { mediaUrl, StageSnapshot } from "@/lib/api";
+import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check, Clock, GitBranch, Loader2 } from "lucide-react";
+import { FeedbackDistillationEvent, mediaUrl, StageSnapshot } from "@/lib/api";
 
 interface ABVideoPlayerProps {
   projectId: string;
@@ -12,10 +12,16 @@ interface ABVideoPlayerProps {
     human_note: string;
     option_a_params?: Record<string, unknown>;
     option_b_params?: Record<string, unknown>;
-  }) => Promise<void>;
+  }) => Promise<FeedbackDistillationEvent | null>;
+  onOpenEvidence?: () => void;
 }
 
-export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideoPlayerProps) {
+export function ABVideoPlayer({
+  projectId,
+  snapshot,
+  onSubmitFeedback,
+  onOpenEvidence,
+}: ABVideoPlayerProps) {
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
 
@@ -27,7 +33,19 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
   const [winner, setWinner] = useState<"A" | "B" | "single">("single");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const [lastReceipt, setLastReceipt] = useState<FeedbackDistillationEvent | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const formatTimestamp = (sec: number) => {
+    const mins = Math.floor(sec / 60);
+    const rem = (sec % 60).toFixed(1).padStart(4, "0");
+    return `${mins}:${rem}`;
+  };
+
+  const handlePinTimestamp = () => {
+    const stamp = `[at ${formatTimestamp(currentTime)}]`;
+    setNote((prev) => (prev.includes(stamp) ? prev : prev ? `${stamp} ${prev}` : `${stamp} `));
+  };
 
   const urlA = mediaUrl(snapshot?.final_clean_url || snapshot?.preview_url);
   // Only offer B comparison when Stage 3 or Stage 5 explicitly produced a distinct variant B (never fake cut-SFX B on single-take Stage 6)
@@ -125,14 +143,15 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
       const optAParams = snapshot?.params || {};
       const optBParams =
         (snapshot?.params?.variant_b_params as Record<string, unknown> | undefined) || {};
-      await onSubmitFeedback({
+      const receipt = await onSubmitFeedback({
         winner_variant: winner,
         human_note: note.trim() || `Preferred Option ${winner}`,
         option_a_params: optAParams,
         option_b_params: optBParams,
       });
       setNote("");
-      setSavedMsg("Logged to OCC Brain — taste profile updated!");
+      setLastReceipt(receipt);
+      setSavedMsg(receipt ? null : "Logged to OCC Brain — taste profile updated!");
     } finally {
       setSaving(false);
     }
@@ -272,7 +291,7 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
         )}
       </div>
 
-      {/* Granular OCC Brain Quick Feedback Bar */}
+      {/* Overall Feedback Bar with 1-Click Timestamp Pin + Inline Action Receipt */}
       <form
         onSubmit={handleLogFeedback}
         className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3"
@@ -280,9 +299,18 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
             <Sparkles className="h-4 w-4 text-amber-400" />
-            <span>Granular Stage Feedback → OCC Brain</span>
+            <span>Feedback → Overall Orchestrator &amp; OCC Brain</span>
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePinTimestamp}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-400/10 px-2.5 py-1 text-xs font-mono font-semibold text-amber-200 hover:bg-amber-400/20 transition"
+              title="Pin the current playhead timestamp into your feedback note"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Pin {formatTimestamp(currentTime)}
+            </button>
             {(["A", "B", "single"] as const).map((choice) => {
               if (choice === "B" && !hasB) return null;
               const active = winner === choice;
@@ -297,7 +325,7 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
                       : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
                   }`}
                 >
-                  {choice === "single" ? "Stage Note" : `Option ${choice} Wins`}
+                  {choice === "single" ? "Reel Note" : `Option ${choice} Wins`}
                 </button>
               );
             })}
@@ -320,18 +348,53 @@ export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideo
             type="text"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            placeholder='Drop casual feedback (e.g. "Option B feels colder / more gritty", "hold that punchline longer")'
+            placeholder='Pause on a moment, click "Pin" above, and describe what to fix (auto-routes to the right node & updates OCC Brain)'
             className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
           />
           <button
             type="submit"
             disabled={saving || (!note.trim() && winner === "single")}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 transition"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 transition shrink-0"
           >
-            <Check className="h-4 w-4" />
-            {saving ? "Learning..." : "Save to OCC Brain"}
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+            {saving ? "Routing & Applying..." : "Apply & Save"}
           </button>
         </div>
+
+        {/* Inline Action Receipt: tells you EXACTLY what happened with your feedback */}
+        {lastReceipt && (
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-emerald-200">
+                ✓ {lastReceipt.overall_rationale}
+                {lastReceipt.resulting_composite_version
+                  ? ` · Re-rendered Composite v${lastReceipt.resulting_composite_version}`
+                  : " · Saved to OCC Brain"}
+              </span>
+              {onOpenEvidence && (
+                <button
+                  type="button"
+                  onClick={onOpenEvidence}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-zinc-950/80 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-400 hover:text-zinc-950 transition"
+                >
+                  <GitBranch className="h-3 w-3" />
+                  Inspect &amp; Edit Rules in DAG &amp; Evidence →
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {lastReceipt.directives.map((d, idx) => (
+                <span
+                  key={idx}
+                  className="rounded-lg border border-emerald-500/30 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-200"
+                >
+                  <strong className="font-mono text-amber-300">{d.node_id}</strong>: {d.action_summary}{" "}
+                  <span className="text-zinc-400">({d.scope.replace("_", " ")})</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
         {savedMsg && <p className="text-xs text-emerald-400">{savedMsg}</p>}
       </form>
     </div>

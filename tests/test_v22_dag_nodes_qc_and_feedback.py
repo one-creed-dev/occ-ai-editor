@@ -265,3 +265,52 @@ def test_seeded_brain_rules_broad_feedback_distiller_and_api_crud(tmp_path: Path
     resp_del = client.delete(f"/api/brain/rules/{target_rule_id}")
     assert resp_del.status_code == 200
     assert resp_del.json()["deleted"] is True
+
+
+def test_repair_word_timestamps_fixes_stacked_and_out_of_order_words() -> None:
+    """Unmatched words collapsed onto identical timestamps after the next anchor must interpolate monotonically."""
+    from core.qc_reviewer import audit_word_timestamps, repair_word_timestamps
+
+    # Exact pattern observed on Little history reel_3 after "Denzel, no training"
+    words = [
+        WordTimestamp(text="training", start_ms=24600, end_ms=24980),
+        WordTimestamp(text="Fam,", start_ms=26500, end_ms=26670),
+        WordTimestamp(text="they're", start_ms=26500, end_ms=26670),
+        WordTimestamp(text="worse", start_ms=26500, end_ms=26670),
+        WordTimestamp(text="than", start_ms=26500, end_ms=26670),
+        WordTimestamp(text="your", start_ms=26320, end_ms=26480),
+        WordTimestamp(text="pagans", start_ms=26480, end_ms=27000),
+    ]
+    ooo_before, col_before = audit_word_timestamps(words)
+    assert ooo_before == 1 and col_before == 3
+
+    fixed, count = repair_word_timestamps(words)
+    assert count == 4
+    ooo_after, col_after = audit_word_timestamps(fixed)
+    assert ooo_after == 0 and col_after == 0
+    # Verify "Fam, they're worse than" now flows strictly between 24.98s and 26.32s before "your"
+    assert fixed[1].start_ms >= 24980
+    assert fixed[4].end_ms <= fixed[5].start_ms
+    assert fixed[5].text == "your" and fixed[5].start_ms == 26320
+
+
+def test_strip_adlib_words_excludes_parentheticals_and_trailing_adlibs() -> None:
+    """Captions exclude parenthetical and trailing echo ad-libs by default."""
+    from pipeline.stage6_captions_audio import strip_adlib_words
+
+    words = [
+        WordTimestamp(text="How", start_ms=1000, end_ms=1200),
+        WordTimestamp(text="can", start_ms=1200, end_ms=1400),
+        WordTimestamp(text="(yeah)", start_ms=1450, end_ms=1650),
+        WordTimestamp(text="I", start_ms=1700, end_ms=1850),
+        WordTimestamp(text="reason", start_ms=1850, end_ms=2200),
+        WordTimestamp(text="with", start_ms=2200, end_ms=2400),
+        WordTimestamp(text="racists?", start_ms=2400, end_ms=2900),
+        WordTimestamp(text="You", start_ms=2950, end_ms=3150),
+        WordTimestamp(text="can't", start_ms=3150, end_ms=3450),
+    ]
+    cleaned = strip_adlib_words(words)
+    texts = [w.text for w in cleaned]
+    assert "(yeah)" not in texts
+    assert "You" not in texts and "can't" not in texts
+    assert texts[-1] == "racists?"

@@ -19,7 +19,11 @@ from pathlib import Path
 
 from core.config import OCCSettings
 from core.occ_brain import OCCBrain
-from core.qc_reviewer import audit_caption_timing_integrity, audit_final_render_exposure
+from core.qc_reviewer import (
+    audit_caption_timing_integrity,
+    audit_final_render_exposure,
+    repair_word_timestamps,
+)
 from core.schemas import (
     CaptionEvent,
     CaptionStyleSpec,
@@ -36,7 +40,7 @@ from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage3_rough_cut import render_timeline_video
 from pipeline.stage5_color_grade import bake_cube_lut, build_color_filtergraph
 
-CAPTION_ENGINE_VERSION = "v3_no_overlap"
+CAPTION_ENGINE_VERSION = "v4_monotonic_words"
 
 CAPTION_STYLES: dict[str, dict[str, object]] = {
     "occ_bold_clean": {
@@ -96,18 +100,63 @@ def _escape_ffmpeg_path(path: Path) -> str:
     return raw.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
+_ADLIB_SINGLE_TOKENS = frozenset(
+    {"uh", "uhh", "yeah", "yea", "yo", "ay", "ayy", "woo", "skrrt", "brr", "huh", "nah", "mm", "hmm"}
+)
+
+
+def strip_adlib_words(words: list[WordTimestamp]) -> list[WordTimestamp]:
+    """Filter parenthetical/bracketed ad-libs and trailing post-question echo ad-libs (e.g. 'You can't')."""
+    out: list[WordTimestamp] = []
+    in_parens = False
+    n = len(words)
+    for i, w in enumerate(words):
+        raw = w.text.strip()
+        if not raw:
+            continue
+        # Strip (...) or [...] ad-lib spans
+        if raw.startswith("(") or raw.startswith("["):
+            in_parens = True
+        if in_parens:
+            if raw.endswith(")") or raw.endswith("]"):
+                in_parens = False
+            continue
+        clean_tok = re.sub(r"[^a-z']", "", raw.lower())
+        # Strip trailing short echo ad-lib right at the end of a window after terminal '?' (e.g. "...racists? You can't")
+        if (
+            out
+            and out[-1].text.rstrip().endswith("?")
+            and i >= n - 2
+            and len(raw) <= 8
+        ):
+            # Skip remaining 1-2 word trailing ad-lib right after a closing question at reel end
+            break
+        # Strip isolated standalone vocal filler ad-libs separated by a pause (>350ms gap before & after)
+        prev_gap = (w.start_ms - out[-1].end_ms) if out else 999
+        next_gap = (words[i + 1].start_ms - w.end_ms) if i + 1 < n else 999
+        if clean_tok in _ADLIB_SINGLE_TOKENS and prev_gap > 350 and next_gap > 250:
+            continue
+        out.append(w)
+    return out
+
+
 def build_caption_events(
     manifest: SongManifest,
     window_start_ms: int,
     window_end_ms: int,
     style: CaptionStyleSpec,
+    caption_adlibs: bool = False,
 ) -> list[CaptionEvent]:
     """Slice Stage 1 word/line timestamps into reel-relative safe-zone caption chunks."""
+    # Safety net: guarantee strictly monotonic, non-collapsed word timestamps so unmatched runs never skip!
+    clean_words, _ = repair_word_timestamps(manifest.words)
     window_words: list[WordTimestamp] = [
         w
-        for w in manifest.words
+        for w in clean_words
         if w.end_ms > window_start_ms and w.start_ms < window_end_ms
     ]
+    if not caption_adlibs and window_words:
+        window_words = strip_adlib_words(window_words)
     events: list[CaptionEvent] = []
     if window_words:
         chunk_size = style.max_words_per_chunk

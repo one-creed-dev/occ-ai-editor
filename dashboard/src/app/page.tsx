@@ -237,19 +237,22 @@ export default function StudioPage() {
     option_a_params?: Record<string, unknown>;
     option_b_params?: Record<string, unknown>;
   }) => {
-    if (!selectedProjectId) return;
-    const stageMap: Record<DagNodeKey, string> = {
-      base_take: "stage3_rough",
-      set_background: "stage4_fine",
-      color_grade: "stage5_color",
-      captions_master: "stage6_captions",
-    };
-    const res = await api.submitFeedback({
-      project_id: selectedProjectId,
-      stage: stageMap[focusedNode],
-      ...payload,
+    if (!selectedProjectId) return null;
+    // Route Review Studio feedback straight through the v2.2 Overall Feedback Orchestrator
+    const res = await api.distillFeedback(selectedProjectId, {
+      human_feedback: payload.human_note,
+      default_scope: null,
+      auto_rerun: true,
     });
-    setBrain(res.brain);
+    setDagEvidence(res.evidence);
+    setProjectDetail(res.project);
+    const [prev, br] = await Promise.all([
+      api.nodePreviews(selectedProjectId).catch(() => null),
+      api.brain().catch(() => null),
+    ]);
+    if (prev) setNodePreviews(prev);
+    if (br) setBrain(br);
+    return res.event;
   };
 
   const handleLogClipNote = async (clipId: string, filename: string, note: string) => {
@@ -503,6 +506,7 @@ export default function StudioPage() {
                   projectId={projectDetail.head.project_id}
                   snapshot={finalSnap || null}
                   onSubmitFeedback={handleFeedback}
+                  onOpenEvidence={() => setTab("evidence")}
                 />
                 <NodeGalleryPanel
                   projectId={projectDetail.head.project_id}

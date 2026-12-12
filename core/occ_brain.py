@@ -69,6 +69,15 @@ SEEDED_NODE_RULES: list[dict[str, Any]] = [
         "source": "seeded",
     },
     {
+        "rule_id": "seed_sync_monotonic_words",
+        "node_id": "sync_audio",
+        "scope": "hard_rule",
+        "title": "Strict Monotonic Non-Collapsed Word Timestamps",
+        "directive": "Never allow unanchored words to stack on identical timestamps or fall out of order; interpolate unmatched spans proportionally across surrounding Whisper anchors.",
+        "param_overrides": {"enforce_monotonic_words": True},
+        "source": "seeded",
+    },
+    {
         "rule_id": "seed_base_single_take",
         "node_id": "base_take",
         "scope": "hard_rule",
@@ -166,6 +175,15 @@ SEEDED_NODE_RULES: list[dict[str, Any]] = [
         "directive": "Highlight 1 word at a time with -80ms visual anticipation lead inside 9:16 TikTok/Reels safe-zone margins.",
         "param_overrides": {"visual_lead_ms": 80, "words_per_step": 1},
         "source": "seeded",
+    },
+    {
+        "rule_id": "rule_captions_exclude_adlibs",
+        "node_id": "captions",
+        "scope": "hard_rule",
+        "title": "Exclude Ad-Libs From Captions By Default",
+        "directive": "Do not caption ad-libs (parentheticals, standalone vocal interjections, or trailing echo ad-libs like 'You can't') unless explicitly requested, so bar pacing stays clean.",
+        "param_overrides": {"caption_adlibs": False},
+        "source": "human_feedback",
     },
     {
         "rule_id": "seed_composite_cross_node_check",

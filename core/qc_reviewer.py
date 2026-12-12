@@ -396,6 +396,123 @@ def audit_matte_and_composite(
     )
 
 
+def audit_word_timestamps(words: list[Any]) -> tuple[int, int]:
+    """Count (out_of_order_count, collapsed_duplicate_count) in a sequence of WordTimestamp objects."""
+    out_of_order = 0
+    collapsed = 0
+    for i in range(1, len(words)):
+        prev_s = int(words[i - 1].start_ms)
+        cur_s = int(words[i].start_ms)
+        if cur_s < prev_s:
+            out_of_order += 1
+        elif cur_s == prev_s:
+            collapsed += 1
+    return out_of_order, collapsed
+
+
+def repair_word_timestamps(words: list[Any]) -> tuple[list[Any], int]:
+    """Repair collapsed duplicate timestamps and out-of-order unanchored word runs monotonically.
+
+    When Whisper alignment leaves an unmatched span (e.g. 2-4 words) collapsed onto a coarse line
+    timestamp that falls after the next real anchor, this interpolates the bad span proportionally
+    by character weight across the exact gap between its neighboring valid anchors.
+    Returns `(repaired_words, repaired_word_count)`.
+    """
+    n = len(words)
+    if n <= 1:
+        return list(words), 0
+
+    bad = [False] * n
+    # 1. Flag collapsed runs (2+ consecutive words sharing identical start_ms)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and int(words[j].start_ms) == int(words[i].start_ms):
+            j += 1
+        if j - i >= 2:
+            for k in range(i, j):
+                bad[k] = True
+        i = j
+
+    # 2. Flag out-of-order jumps: if words[k].start_ms > words[k+1].start_ms, walk backward
+    #    marking any words whose start_ms exceeds the valid downstream anchor words[k+1].start_ms
+    for k in range(n - 1):
+        nxt_s = int(words[k + 1].start_ms)
+        if int(words[k].start_ms) > nxt_s:
+            # Check whether words[k+1] is consistent with words[k+2] (downstream anchor)
+            downstream_ok = (k + 2 >= n) or (nxt_s <= int(words[k + 2].start_ms))
+            if downstream_ok:
+                m = k
+                while m >= 0 and int(words[m].start_ms) > nxt_s:
+                    bad[m] = True
+                    m -= 1
+            else:
+                bad[k + 1] = True
+
+    repaired_count = sum(1 for b in bad if b)
+    if repaired_count == 0:
+        return list(words), 0
+
+    out = [w.model_copy() for w in words]
+
+    # 3. Proportionally interpolate each contiguous bad run [a..b] between its valid anchors
+    idx = 0
+    while idx < n:
+        if not bad[idx]:
+            idx += 1
+            continue
+        a = idx
+        while idx < n and bad[idx]:
+            idx += 1
+        b = idx - 1
+        count = b - a + 1
+
+        left_ms = int(out[a - 1].end_ms) if a > 0 else max(0, int(out[b + 1].start_ms) - 240 * count if b + 1 < n else 0)
+        if b + 1 < n:
+            right_ms = int(out[b + 1].start_ms)
+        else:
+            right_ms = left_ms + 240 * count
+
+        # If gap between anchors is too tight (e.g. fast ad-lib right before next bar), carve clean minimum spacing
+        min_span = 110 * count
+        if right_ms < left_ms + min_span:
+            # Try borrowing gently from end of left word if left word is long, else extend right slightly
+            if a > 0 and (int(out[a - 1].end_ms) - int(out[a - 1].start_ms)) > 320:
+                new_left = int(out[a - 1].start_ms) + 220
+                out[a - 1] = out[a - 1].model_copy(update={"end_ms": new_left})
+                left_ms = new_left
+            if right_ms < left_ms + min_span:
+                right_ms = left_ms + min_span
+
+        weights = [max(2, len(str(out[k].text).strip())) for k in range(a, b + 1)]
+        total_w = float(sum(weights))
+        span = max(min_span, right_ms - left_ms)
+        cursor = float(left_ms)
+        for offset, k in enumerate(range(a, b + 1)):
+            dur = span * (weights[offset] / total_w)
+            s_ms = int(round(cursor))
+            e_ms = int(round(cursor + dur))
+            if offset == count - 1:
+                e_ms = max(s_ms + 60, right_ms)
+            out[k] = out[k].model_copy(update={"start_ms": s_ms, "end_ms": max(s_ms + 60, e_ms)})
+            cursor += dur
+
+    # 4. Final strict monotonicity guarantee across 100% of words
+    for k in range(1, n):
+        prev_s = int(out[k - 1].start_ms)
+        prev_e = int(out[k - 1].end_ms)
+        cur_s = int(out[k].start_ms)
+        cur_e = int(out[k].end_ms)
+        if cur_s < prev_s + 45:
+            cur_s = max(prev_e, prev_s + 50)
+            cur_e = max(cur_s + 60, cur_e)
+            out[k] = out[k].model_copy(update={"start_ms": cur_s, "end_ms": cur_e})
+        elif cur_s < prev_e:
+            out[k - 1] = out[k - 1].model_copy(update={"end_ms": max(prev_s + 45, cur_s)})
+
+    return out, repaired_count
+
+
 def audit_caption_timing_integrity(overlays: list[tuple[Path, float, float]]) -> list[str]:
     """Deterministically verify zero overlapping caption intervals across the entire reel."""
     issues: list[str] = []

@@ -18,8 +18,9 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings, get_settings
 from core.media_engine import transcode_proxy
 from core.node_previews import build_node_previews_payload
+from core.occ_brain import ALL_DAG_NODES
 from core.reference_engine import bake_dual_monitor_cube_luts
-from core.schemas import ColorGradeSpec, FootageCatalogItem
+from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogItem, RuleScope
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from pipeline.orchestrator import PipelineOrchestrator
@@ -109,6 +110,32 @@ class FeedbackRequest(BaseModel):
     human_note: str
     option_a_params: dict[str, Any] = Field(default_factory=dict)
     option_b_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class SwapDagNodeRequest(BaseModel):
+    node_id: DagNodeId
+    version: int = Field(ge=1)
+
+
+class BroadFeedbackRequest(BaseModel):
+    human_feedback: str
+    default_scope: RuleScope | None = None
+    auto_rerun: bool = True
+
+
+class CreateBrainRuleRequest(BaseModel):
+    node_id: DagNodeId
+    scope: RuleScope = "brain_preference"
+    title: str
+    directive: str
+    project_id: str | None = None
+    param_overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class UpdateBrainRuleRequest(BaseModel):
+    scope: RuleScope | None = None
+    active: bool | None = None
+    project_id: str | None = None
 
 
 def uri_to_media_url(uri: str | None) -> str | None:
@@ -811,6 +838,132 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             }
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v2.2 Backend / DAG Evidence View, Node Swap, 1-Step Broad Feedback & Scoped Rules ---
+    def _decorate_evidence_urls(payload: dict[str, Any]) -> dict[str, Any]:
+        for node in payload.get("nodes", []):
+            rcpt = node.get("receipt")
+            if isinstance(rcpt, dict):
+                ev_uris = rcpt.get("evidence_uris") or {}
+                rcpt["evidence_urls"] = {
+                    k: uri_to_media_url(v) for k, v in ev_uris.items() if uri_to_media_url(v)
+                }
+        am = payload.get("active_manifest")
+        if isinstance(am, dict) and am.get("final_clean_uri"):
+            am["final_clean_url"] = uri_to_media_url(am["final_clean_uri"])
+        return payload
+
+    @app.get("/api/projects/{project_id}/dag/evidence")
+    def get_project_dag_evidence(project_id: str) -> dict[str, Any]:
+        try:
+            payload = get_orch().dag_runner.get_dag_evidence(project_id)
+            return _decorate_evidence_urls(payload)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/dag/swap-node")
+    def swap_project_dag_node(project_id: str, body: SwapDagNodeRequest) -> dict[str, Any]:
+        try:
+            payload = get_orch().swap_dag_node_version(
+                project_id=project_id,
+                node_id=body.node_id,
+                version=body.version,
+            )
+            return {
+                "evidence": _decorate_evidence_urls(payload),
+                "project": get_project(project_id),
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/feedback/distill")
+    def distill_and_apply_broad_feedback(
+        project_id: str,
+        body: BroadFeedbackRequest,
+    ) -> dict[str, Any]:
+        try:
+            orch = get_orch()
+            event, created_rules, rerun_result = orch.feedback_distiller.apply_broad_feedback(
+                project_id=project_id,
+                human_feedback=body.human_feedback,
+                orchestrator=orch,
+                default_scope=body.default_scope,
+                auto_rerun=body.auto_rerun,
+            )
+            evidence = _decorate_evidence_urls(orch.dag_runner.get_dag_evidence(project_id))
+            return {
+                "event": event.model_dump(mode="json"),
+                "created_rules": [r.model_dump(mode="json") for r in created_rules],
+                "rerun_result": rerun_result,
+                "evidence": evidence,
+                "project": get_project(project_id),
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/brain/rules")
+    def list_brain_rules(
+        node_id: DagNodeId | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        rules = get_orch().brain.list_node_rules(
+            node_id=node_id,
+            project_id=project_id,
+            include_inactive=True,
+        )
+        return {"rules": [r.model_dump(mode="json") for r in rules]}
+
+    @app.post("/api/brain/rules")
+    def create_brain_rule(body: CreateBrainRuleRequest) -> dict[str, Any]:
+        import uuid
+
+        rule = BrainRule(
+            rule_id=f"rule_{body.node_id}_{uuid.uuid4().hex[:8]}",
+            node_id=body.node_id,
+            scope=body.scope,
+            title=body.title.strip(),
+            directive=body.directive.strip(),
+            project_id=body.project_id if body.scope == "one_off" else None,
+            param_overrides=body.param_overrides,
+            source="human_feedback",
+        )
+        saved = get_orch().brain.upsert_node_rule(rule)
+        return {"rule": saved.model_dump(mode="json")}
+
+    @app.patch("/api/brain/rules/{rule_id}")
+    def update_brain_rule(rule_id: str, body: UpdateBrainRuleRequest) -> dict[str, Any]:
+        updated = get_orch().brain.update_rule_scope(
+            rule_id,
+            scope=body.scope,
+            active=body.active,
+            project_id=body.project_id,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Brain rule '{rule_id}' not found.")
+        return {"rule": updated.model_dump(mode="json")}
+
+    @app.delete("/api/brain/rules/{rule_id}")
+    def delete_brain_rule(rule_id: str) -> dict[str, Any]:
+        ok = get_orch().brain.delete_node_rule(rule_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Brain rule '{rule_id}' not found.")
+        return {"deleted": True, "rule_id": rule_id}
+
+    @app.get("/api/brain/ops-memory")
+    def get_brain_ops_memory() -> dict[str, Any]:
+        brain = get_orch().brain
+        return {
+            "nodes": {
+                nid: brain.get_node_memory_bundle(nid) for nid in ALL_DAG_NODES
+            },
+            "distillations": [e.model_dump(mode="json") for e in brain.list_distillation_events(limit=30)],
+        }
 
     # --- Media Streaming (Range-enabled via Starlette FileResponse) ---
     @app.get("/api/media/{bucket}/{key:path}")

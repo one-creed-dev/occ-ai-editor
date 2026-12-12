@@ -7,10 +7,12 @@ from typing import Any, Literal
 from core.config import OCCSettings
 from core.matting_engine import MATTE_ENGINE_VERSION
 from core.occ_brain import OCCBrain
-from core.schemas import StageSnapshot
+from core.schemas import DagNodeId, StageSnapshot
 from core.set_generator import BYPASS_SET_ID, SetLibraryService
 from core.storage import StorageBackend, build_storage
 from core.versioning import StageName, StageVersionManager
+from orchestrator.dag_runner import DAGRunner
+from orchestrator.feedback_distiller import FeedbackDistiller
 from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage2_footage_catalog import FootageCatalogService
 from pipeline.stage3_rough_cut import Stage3RoughCutService
@@ -62,6 +64,22 @@ class PipelineOrchestrator:
             storage=self.storage,
             song_service=self.stage1,
             versioning=self.versioning,
+            brain=self.brain,
+        )
+        self.dag_runner = DAGRunner(
+            settings=settings,
+            storage=self.storage,
+            versioning=self.versioning,
+            brain=self.brain,
+            stage1=self.stage1,
+            stage2=self.stage2,
+            stage3=self.stage3,
+            stage4=self.stage4,
+            stage5=self.stage5,
+            stage6=self.stage6,
+        )
+        self.feedback_distiller = FeedbackDistiller(
+            settings=settings,
             brain=self.brain,
         )
 
@@ -394,19 +412,78 @@ class PipelineOrchestrator:
                 full_resolution=False,
             )
 
-        # Activate this exact DAG path cleanly (zero stale stages)
+        # Activate this exact DAG path cleanly (zero stale stages) & emit 6-node QC manifest
         self.versioning.set_active_version(project_id, "stage6_captions", s6.version)
+        comp_manifest = self.dag_runner.audit_active_dag(
+            project_id=project_id,
+            auto_repair_clashes=(len(reused_stages) < 4),
+            save_manifest=True,
+        )
+        head_after = self.versioning.get_head(project_id)
+        active_after = head_after.active_versions if head_after else {
+            "stage3_rough": s3.version,
+            "stage4_fine": s4.version,
+            "stage5_color": s5.version,
+            "stage6_captions": s6.version,
+        }
         return {
             "project_id": project_id,
             "reused_stages": reused_stages,
             "instant": len(reused_stages) == 4,
-            "active_versions": {
-                "stage3_rough": s3.version,
-                "stage4_fine": s4.version,
-                "stage5_color": s5.version,
-                "stage6_captions": s6.version,
-            },
+            "active_versions": active_after,
+            "composite_manifest": comp_manifest.model_dump(mode="json"),
         }
+
+    def swap_dag_node_version(
+        self,
+        *,
+        project_id: str,
+        node_id: DagNodeId,
+        version: int,
+    ) -> dict[str, Any]:
+        """Swap an individual node to a specific immutable version and re-audit the 6-node DAG."""
+        stage_lookup: dict[DagNodeId, StageName | None] = {
+            "sync_audio": None,
+            "base_take": "stage3_rough",
+            "set_matte": "stage4_fine",
+            "color_grade": "stage5_color",
+            "captions": "stage6_captions",
+            "final_composite": "stage6_captions",
+        }
+        st = stage_lookup[node_id]
+        if st is None:
+            return self.dag_runner.get_dag_evidence(project_id)
+
+        snap = self.versioning.get_snapshot(project_id, st, version)
+        if snap is None:
+            raise FileNotFoundError(f"Snapshot {project_id}/{node_id}/v{version} not found.")
+
+        # If swapping final_composite directly, activate that immutable lineage instantaneously
+        if node_id == "final_composite":
+            self.versioning.set_active_version(project_id, "stage6_captions", version)
+            self.dag_runner.audit_active_dag(
+                project_id=project_id,
+                auto_repair_clashes=False,
+                save_manifest=True,
+            )
+            return self.dag_runner.get_dag_evidence(project_id)
+
+        # Otherwise freeze untouched axes and compose_dag around the chosen node version's params!
+        p = snap.params
+        if node_id == "base_take":
+            self.compose_dag(project_id=project_id, clip_id=str(p.get("primary_clip_id") or ""))
+        elif node_id == "set_matte":
+            self.compose_dag(project_id=project_id, set_id=str(p.get("set_id") or BYPASS_SET_ID))
+        elif node_id == "color_grade":
+            self.compose_dag(project_id=project_id, color_preset=str(p.get("preset_name") or "occ_high_fashion_elusive"))
+        elif node_id == "captions":
+            self.compose_dag(
+                project_id=project_id,
+                caption_style=str(p.get("caption_style_name") or "occ_bold_clean"),
+                burn_captions=bool(p.get("burn_captions", True)),
+                fade_out_ms=int(p.get("fade_out_ms", 1200)),
+            )
+        return self.dag_runner.get_dag_evidence(project_id)
 
     def export_1080p_master(self, *, project_id: str) -> dict[str, Any]:
         """Render a full-resolution 1080x1920 release master of the active 4-node DAG recipe."""

@@ -20,7 +20,9 @@ from core.catalog_store import CatalogStore, build_catalog_store
 from core.config import OCCSettings
 from core.schemas import (
     CritiqueResult,
+    DAGCompositeManifest,
     EditTimeline,
+    NodeQCReceipt,
     ProjectHead,
     StageDecisionTrail,
     StageSnapshot,
@@ -180,6 +182,7 @@ class StageVersionManager:
         final_sfx_uri: str | None = None,
         lut_uri: str | None = None,
         captions_ass_uri: str | None = None,
+        qc_receipt: NodeQCReceipt | None = None,
     ) -> StageSnapshot:
         """Persist an immutable versioned stage snapshot and update `project_head.json`."""
         bucket = self._bucket_for_stage(stage)
@@ -189,6 +192,13 @@ class StageVersionManager:
         tl_uri = self.storage.put_json(tl_payload, bucket, f"{prefix}/timeline.json")
         self.storage.put_json(params, bucket, f"{prefix}/params.json")
         self.storage.put_json(critique.model_dump(mode="json"), bucket, f"{prefix}/critique.json")
+        qc_receipt_uri: str | None = None
+        if qc_receipt is not None:
+            qc_receipt_uri = self.storage.put_json(
+                qc_receipt.model_dump(mode="json"),
+                bucket,
+                f"{prefix}/qc_receipt.json",
+            )
 
         vb_tl_uri: str | None = None
         if variant_b_timeline is not None:
@@ -210,8 +220,10 @@ class StageVersionManager:
             final_sfx_uri=final_sfx_uri,
             lut_uri=lut_uri,
             captions_ass_uri=captions_ass_uri,
+            qc_receipt_uri=qc_receipt_uri,
             params=params,
             critique=critique,
+            qc_receipt=qc_receipt,
             decision_trail=decision_trail,
             parent_ref=parent_ref,
             brain_version=brain_version,
@@ -282,6 +294,55 @@ class StageVersionManager:
             "head": head.model_dump(mode="json"),
             "stages": stages_detail,
         }
+
+    def list_composite_versions(self, project_id: str) -> list[int]:
+        prefix = f"projects/{project_id}/composites/v"
+        keys = self.storage.list_keys(self.settings.bucket_final_renders, prefix=prefix)
+        found: set[int] = set()
+        for k in keys:
+            if k.endswith("/manifest.json"):
+                for part in k.split("/"):
+                    if part.startswith("v") and part[1:].isdigit():
+                        found.add(int(part[1:]))
+        return sorted(found)
+
+    def save_composite_manifest(self, manifest: DAGCompositeManifest) -> DAGCompositeManifest:
+        existing = self.list_composite_versions(manifest.project_id)
+        next_v = (max(existing) + 1) if existing else 1
+        versioned = manifest.model_copy(
+            update={
+                "composite_version": next_v,
+                "manifest_id": f"{manifest.project_id}_comp_v{next_v}",
+            }
+        )
+        key = f"projects/{manifest.project_id}/composites/v{next_v}/manifest.json"
+        self.storage.put_json(versioned.model_dump(mode="json"), self.settings.bucket_final_renders, key)
+        return versioned
+
+    def get_composite_manifest(
+        self,
+        project_id: str,
+        version: int | None = None,
+    ) -> DAGCompositeManifest | None:
+        versions = self.list_composite_versions(project_id)
+        if not versions:
+            return None
+        target_v = version if version is not None else max(versions)
+        key = f"projects/{project_id}/composites/v{target_v}/manifest.json"
+        if not self.storage.exists(self.settings.bucket_final_renders, key):
+            return None
+        return DAGCompositeManifest.model_validate(
+            self.storage.get_json(self.settings.bucket_final_renders, key)
+        )
+
+    def list_composite_manifests(self, project_id: str, limit: int = 20) -> list[DAGCompositeManifest]:
+        versions = list(reversed(self.list_composite_versions(project_id)))[:limit]
+        out: list[DAGCompositeManifest] = []
+        for v in versions:
+            m = self.get_composite_manifest(project_id, v)
+            if m is not None:
+                out.append(m)
+        return out
 
     def _save_head(self, head: ProjectHead) -> None:
         payload = head.model_dump(mode="json")

@@ -228,6 +228,179 @@ export interface PresetsResponse {
   registered_luts: Record<string, string>;
 }
 
+export type DagNodeId =
+  | "sync_audio"
+  | "base_take"
+  | "set_matte"
+  | "color_grade"
+  | "captions"
+  | "final_composite";
+
+export type RuleScope = "one_off" | "brain_preference" | "hard_rule";
+
+export interface BrainRule {
+  rule_id: string;
+  node_id: DagNodeId;
+  scope: RuleScope;
+  title: string;
+  directive: string;
+  param_overrides: Record<string, unknown>;
+  source: string;
+  project_id?: string | null;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolPolicyEntry {
+  policy_id: string;
+  node_id: DagNodeId;
+  context_match: Record<string, unknown>;
+  preferred_tool: string;
+  default_params: Record<string, unknown>;
+  reason: string;
+  win_count: number;
+  updated_at: string;
+}
+
+export interface NodeLearningEntry {
+  learning_id: string;
+  node_id: DagNodeId;
+  project_id: string;
+  category: string;
+  summary: string;
+  what_worked: string;
+  what_clashed: string;
+  created_at: string;
+}
+
+export interface NodeAttemptRecord {
+  attempt: number;
+  tool_name: string;
+  params: Record<string, unknown>;
+  passed: boolean;
+  score: number;
+  metrics: Record<string, unknown>;
+  failure_reason: string;
+  adjustment_made: string;
+}
+
+export interface ToolSwitchRecord {
+  from_tool: string;
+  to_tool: string;
+  trigger_metric: string;
+  reason: string;
+  timestamp: string;
+}
+
+export interface CrossNodeConstraint {
+  constraint_id: string;
+  from_node: DagNodeId;
+  to_node: DagNodeId;
+  clash_type: string;
+  directive: string;
+  param_overrides: Record<string, unknown>;
+  resolved: boolean;
+  created_at: string;
+}
+
+export interface NodeQCReceipt {
+  receipt_id: string;
+  project_id: string;
+  node_id: DagNodeId;
+  node_version: number;
+  node_kind: "operational" | "taste";
+  status: "passed" | "auto_fixed" | "escalated_passed" | "failed";
+  active_tool: string;
+  retry_count: number;
+  escalated: boolean;
+  score: number;
+  plain_english_summary: string;
+  params_used: Record<string, unknown>;
+  metrics: Record<string, unknown>;
+  attempts: NodeAttemptRecord[];
+  tool_switches: ToolSwitchRecord[];
+  cross_node_constraints_applied: CrossNodeConstraint[];
+  brain_influences: string[];
+  translation_lessons: string[];
+  evidence_uris: Record<string, string>;
+  evidence_urls?: Record<string, string>;
+  issues: string[];
+  suggestions: string[];
+  created_at: string;
+}
+
+export interface DagCompositeManifest {
+  manifest_id: string;
+  project_id: string;
+  composite_version: number;
+  node_versions: Record<string, number>;
+  cross_node_constraints: CrossNodeConstraint[];
+  repair_cycles_run: number;
+  overall_passed: boolean;
+  overall_score: number;
+  overall_summary: string;
+  final_clean_uri?: string | null;
+  final_clean_url?: string | null;
+  created_at: string;
+}
+
+export interface FeedbackDistillationEvent {
+  distill_id: string;
+  project_id: string;
+  human_feedback: string;
+  overall_rationale: string;
+  directives: {
+    node_id: DagNodeId;
+    action_summary: string;
+    param_updates: Record<string, unknown>;
+    rule_title: string;
+    rule_directive: string;
+    scope: RuleScope;
+  }[];
+  rules_created: string[];
+  reran_nodes: string[];
+  resulting_composite_version?: number | null;
+  brain_version_after: number;
+  created_at: string;
+}
+
+export interface DagNodeEvidence {
+  node_id: DagNodeId;
+  label: string;
+  node_kind: "operational" | "taste";
+  active_version: number;
+  versions: {
+    version: number;
+    label: string;
+    passed: boolean;
+    score: number;
+    created_at: string;
+    active: boolean;
+  }[];
+  receipt: NodeQCReceipt | null;
+  brain_memory: {
+    node_id: DagNodeId;
+    rules: BrainRule[];
+    ops_memory: ToolPolicyEntry[];
+    learnings: NodeLearningEntry[];
+  };
+}
+
+export interface DagEvidenceResponse {
+  project_id: string;
+  song_title: string;
+  window_label: string;
+  active_manifest: DagCompositeManifest;
+  composite_history: DagCompositeManifest[];
+  nodes: DagNodeEvidence[];
+  distillation_history: FeedbackDistillationEvent[];
+  engine_versions: {
+    matte_engine: string;
+    caption_engine: string;
+  };
+}
+
 export interface BrainSummary {
   profile: {
     version: number;
@@ -479,4 +652,48 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  dagEvidence: (projectId: string) =>
+    apiFetch<DagEvidenceResponse>(`/api/projects/${projectId}/dag/evidence`),
+  swapDagNode: (projectId: string, node_id: DagNodeId, version: number) =>
+    apiFetch<{ evidence: DagEvidenceResponse; project: ProjectDetail }>(
+      `/api/projects/${projectId}/dag/swap-node`,
+      { method: "POST", body: JSON.stringify({ node_id, version }) }
+    ),
+  distillFeedback: (
+    projectId: string,
+    payload: { human_feedback: string; default_scope?: RuleScope | null; auto_rerun?: boolean }
+  ) =>
+    apiFetch<{
+      event: FeedbackDistillationEvent;
+      created_rules: BrainRule[];
+      evidence: DagEvidenceResponse;
+      project: ProjectDetail;
+    }>(`/api/projects/${projectId}/feedback/distill`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateBrainRule: (
+    ruleId: string,
+    payload: { scope?: RuleScope; active?: boolean; project_id?: string | null }
+  ) =>
+    apiFetch<{ rule: BrainRule }>(`/api/brain/rules/${encodeURIComponent(ruleId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteBrainRule: (ruleId: string) =>
+    apiFetch<{ deleted: boolean; rule_id: string }>(
+      `/api/brain/rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" }
+    ),
+  createBrainRule: (payload: {
+    node_id: DagNodeId;
+    scope: RuleScope;
+    title: string;
+    directive: string;
+    project_id?: string | null;
+  }) =>
+    apiFetch<{ rule: BrainRule }>("/api/brain/rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

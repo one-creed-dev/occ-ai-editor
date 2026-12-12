@@ -1,8 +1,8 @@
 "use client";
 
 import React from "react";
-import { ArrowRight, Download, Film, Layers, Palette, Type, Loader2, Lock, Zap } from "lucide-react";
-import { DecisionOption, NodePreviewsResponse, ProjectDetail } from "@/lib/api";
+import { ArrowRight, Download, Film, GitBranch, Layers, Palette, Type, Loader2, Lock, ShieldCheck, Zap } from "lucide-react";
+import { DagEvidenceResponse, DecisionOption, NodePreviewsResponse, ProjectDetail } from "@/lib/api";
 
 export type DagNodeKey = "base_take" | "set_background" | "color_grade" | "captions_master";
 
@@ -25,6 +25,8 @@ interface DagRecipeBarProps {
   exporting1080p: boolean;
   onExport1080p: () => Promise<void>;
   onCompose: (payload: ComposePayload, statusLabel: string) => Promise<void>;
+  dagEvidence?: DagEvidenceResponse | null;
+  onOpenEvidence?: () => void;
 }
 
 export function DagRecipeBar({
@@ -36,6 +38,8 @@ export function DagRecipeBar({
   exporting1080p,
   onExport1080p,
   onCompose,
+  dagEvidence,
+  onOpenEvidence,
 }: DagRecipeBarProps) {
   const activeS3 = (project.stages.stage3_rough || []).find(
     (s) => s.version === project.head.active_versions.stage3_rough
@@ -323,19 +327,42 @@ export function DagRecipeBar({
           </div>
         )}
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void onExport1080p()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition disabled:opacity-40"
-        >
-          {exporting1080p ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Download className="h-3.5 w-3.5" />
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenEvidence && (
+            <button
+              type="button"
+              onClick={onOpenEvidence}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                dagEvidence && !dagEvidence.active_manifest.overall_passed
+                  ? "border-red-500/40 bg-red-500/15 text-red-200 hover:bg-red-500/25"
+                  : "border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-amber-400/60 hover:text-amber-200"
+              }`}
+            >
+              {dagEvidence ? (
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <GitBranch className="h-3.5 w-3.5 text-amber-400" />
+              )}
+              {dagEvidence
+                ? `QC ${dagEvidence.active_manifest.overall_score.toFixed(1)}/10 · View Evidence →`
+                : "DAG & Evidence →"}
+            </button>
           )}
-          {exporting1080p ? "Rendering 1080p..." : "Export 1080p Master"}
-        </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onExport1080p()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition disabled:opacity-40"
+          >
+            {exporting1080p ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {exporting1080p ? "Rendering 1080p..." : "Export 1080p Master"}
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -1,10 +1,11 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Film, Brain, Plus, Sparkles, Loader2, X, Download } from "lucide-react";
+import { Clapperboard, Film, Brain, GitBranch, Plus, Sparkles, Loader2, X, Download } from "lucide-react";
 import {
   api,
   BrainSummary,
+  DagEvidenceResponse,
   FootageItem,
   mediaUrl,
   NodePreviewsResponse,
@@ -16,11 +17,12 @@ import {
 import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
+import { DagEvidenceTab } from "@/components/DagEvidenceTab";
 import { CatalogueTab } from "@/components/CatalogueTab";
 import { BrainTab } from "@/components/BrainTab";
 
 export default function StudioPage() {
-  const [tab, setTab] = useState<"studio" | "catalogue" | "brain">("studio");
+  const [tab, setTab] = useState<"studio" | "evidence" | "catalogue" | "brain">("studio");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exportBanner, setExportBanner] = useState<{ url: string; label: string } | null>(null);
@@ -34,6 +36,8 @@ export default function StudioPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [nodePreviews, setNodePreviews] = useState<NodePreviewsResponse | null>(null);
+  const [dagEvidence, setDagEvidence] = useState<DagEvidenceResponse | null>(null);
+  const [loadingEvidence, setLoadingEvidence] = useState(false);
   const [focusedNode, setFocusedNode] = useState<DagNodeKey>("set_background");
   const [composingLabel, setComposingLabel] = useState<string | null>(null);
   const [exporting1080p, setExporting1080p] = useState(false);
@@ -49,12 +53,19 @@ export default function StudioPage() {
   const [runningEdit, setRunningEdit] = useState(false);
 
   const refreshProjectAndPreviews = useCallback(async (pid: string) => {
-    const [detail, prev] = await Promise.all([
-      api.projectDetail(pid),
-      api.nodePreviews(pid).catch(() => null),
-    ]);
-    setProjectDetail(detail);
-    setNodePreviews(prev);
+    setLoadingEvidence(true);
+    try {
+      const [detail, prev, ev] = await Promise.all([
+        api.projectDetail(pid),
+        api.nodePreviews(pid).catch(() => null),
+        api.dagEvidence(pid).catch(() => null),
+      ]);
+      setProjectDetail(detail);
+      setNodePreviews(prev);
+      setDagEvidence(ev);
+    } finally {
+      setLoadingEvidence(false);
+    }
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -146,11 +157,13 @@ export default function StudioPage() {
     try {
       const detail = await api.composeDag(selectedProjectId, payload);
       setProjectDetail(detail);
-      const [prev, updatedProjects] = await Promise.all([
+      const [prev, ev, updatedProjects] = await Promise.all([
         api.nodePreviews(selectedProjectId).catch(() => null),
+        api.dagEvidence(selectedProjectId).catch(() => null),
         api.projects(),
       ]);
       setNodePreviews(prev);
+      setDagEvidence(ev);
       setProjects(updatedProjects.sort((a, b) => a.project_id.localeCompare(b.project_id)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to compose DAG node");
@@ -283,7 +296,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v2.0 4-Node DAG Studio · Stage 4 RVM Matting + 2D Sets · OCC Brain v{brain?.profile.version ?? 1}
+                v2.2 6-Node Domain DAG · Self-Healing QC Agents · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -291,6 +304,7 @@ export default function StudioPage() {
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
             {[
               { id: "studio", label: "Review Studio", icon: Clapperboard },
+              { id: "evidence", label: "DAG & Evidence", icon: GitBranch },
               { id: "catalogue", label: "Catalogue & Takes", icon: Film },
               { id: "brain", label: "OCC Brain", icon: Brain },
             ].map((item) => {
@@ -300,8 +314,8 @@ export default function StudioPage() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id as "studio" | "catalogue" | "brain")}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+                  onClick={() => setTab(item.id as "studio" | "evidence" | "catalogue" | "brain")}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     active
                       ? "bg-amber-400 text-zinc-950 font-semibold"
                       : "text-zinc-400 hover:text-zinc-100"
@@ -338,7 +352,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v2.0...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v2.2...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -482,6 +496,8 @@ export default function StudioPage() {
                   exporting1080p={exporting1080p}
                   onExport1080p={handleExport1080p}
                   onCompose={handleComposeDag}
+                  dagEvidence={dagEvidence}
+                  onOpenEvidence={() => setTab("evidence")}
                 />
                 <ABVideoPlayer
                   projectId={projectDetail.head.project_id}
@@ -508,6 +524,34 @@ export default function StudioPage() {
               </div>
             )}
           </div>
+        ) : tab === "evidence" ? (
+          <DagEvidenceTab
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            evidence={dagEvidence}
+            loadingEvidence={loadingEvidence}
+            onSelectProject={selectProject}
+            onEvidenceAndProjectUpdated={(ev, proj) => {
+              setDagEvidence(ev);
+              if (proj) {
+                setProjectDetail(proj);
+                if (selectedProjectId) {
+                  void api.nodePreviews(selectedProjectId).then(setNodePreviews).catch(() => null);
+                }
+              }
+            }}
+            onRefreshEvidence={async () => {
+              if (selectedProjectId) {
+                setLoadingEvidence(true);
+                try {
+                  const ev = await api.dagEvidence(selectedProjectId);
+                  setDagEvidence(ev);
+                } finally {
+                  setLoadingEvidence(false);
+                }
+              }
+            }}
+          />
         ) : tab === "catalogue" ? (
           <CatalogueTab songs={songs} footage={footage} onRefresh={loadAll} />
         ) : (

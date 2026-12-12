@@ -27,11 +27,17 @@ from core.gemini_client import GeminiRouter
 from core.schemas import (
     BrainFeedbackEvent,
     BrainReference,
+    BrainRule,
     ColorGradeSpec,
+    DagNodeId,
+    FeedbackDistillationEvent,
+    NodeLearningEntry,
     OCCBrainProfile,
+    RuleScope,
     SavedColorLook,
     SlangParamMapping,
     TexCharacterSheet,
+    ToolPolicyEntry,
     utc_now,
 )
 from core.storage import StorageBackend, build_storage
@@ -40,8 +46,167 @@ BRAIN_EVENTS_COLLECTION = "brain_events"
 PROFILE_KEY = "profile/taste_profile.json"
 LEXICON_KEY = "lexicon/slang_to_params.json"
 EVENTS_JSONL_KEY = "feedback_log/events.jsonl"
+DISTILLATIONS_JSONL_KEY = "feedback_log/distillations.jsonl"
 TEX_SHEET_KEY = "profile/tex_character_sheet.json"
 SAVED_LOOKS_KEY = "luts/saved_looks.json"
+ALL_DAG_NODES: tuple[DagNodeId, ...] = (
+    "sync_audio",
+    "base_take",
+    "set_matte",
+    "color_grade",
+    "captions",
+    "final_composite",
+)
+
+SEEDED_NODE_RULES: list[dict[str, Any]] = [
+    {
+        "rule_id": "seed_sync_whisper_words",
+        "node_id": "sync_audio",
+        "scope": "hard_rule",
+        "title": "Millisecond Whisper Word Alignment",
+        "directive": "Align song lyrics to real audio word timestamps using faster-whisper rather than coarse line interpolation.",
+        "param_overrides": {"alignment_engine": "faster_whisper_small"},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_base_single_take",
+        "node_id": "base_take",
+        "scope": "hard_rule",
+        "title": "Clean Continuous Single Take Default",
+        "directive": "Always select one clean continuous single take unless composite/multi-angle cuts are explicitly requested.",
+        "param_overrides": {"cut_style": "single_take"},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_base_lipsync_rank",
+        "node_id": "base_take",
+        "scope": "hard_rule",
+        "title": "Job-Trimmed Lip-Sync Ranking",
+        "directive": "Evaluate and rank takes strictly by lip-sync accuracy over the exact target reel window, ignoring off-window chatter.",
+        "param_overrides": {"rank_by": "lip_sync_accuracy"},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_base_linger_adlib",
+        "node_id": "base_take",
+        "scope": "brain_preference",
+        "title": "Linger Past Final Ad-Lib",
+        "directive": "Hold the end of a reel right up until the next spoken word begins rather than cutting tightly on the final syllable.",
+        "param_overrides": {"cut_pacing_preference": "hold_takes"},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_matte_raw_1080p",
+        "node_id": "set_matte",
+        "scope": "hard_rule",
+        "title": "Source Mattes From Raw 1080p With Filmic Toe",
+        "directive": "Extract green-screen mattes from raw 1080p camera footage at native 720x1280 using non-clipping filmic S-Log3 normalization.",
+        "param_overrides": {"target_height": 1280, "filmic_slog3_toe": True},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_matte_multiframe_qc",
+        "node_id": "set_matte",
+        "scope": "hard_rule",
+        "title": "Multi-Frame Temporal & VFX Check-Plate Gate",
+        "directive": "Scan full timeline for temporal hood/sleeve flicker (<0.45%), missing non-screen clothing (<0.80%), edge spill, and black crush with 6-frame magenta VFX sheet.",
+        "param_overrides": {"max_flicker_pct": 0.45, "max_missing_fg_pct": 0.80},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_color_no_legacy_luts",
+        "node_id": "color_grade",
+        "scope": "hard_rule",
+        "title": "Programmatic & OCC Brain Looks Only",
+        "directive": "Never pull legacy external .cube LUT files from disk; synthesize looks from OCC Brain parameters and verified references.",
+        "param_overrides": {"allow_external_legacy_luts": False},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_color_filmic_shadow_toe",
+        "node_id": "color_grade",
+        "scope": "hard_rule",
+        "title": "Filmic Black Toe — Preserve Dark Jacket Detail",
+        "directive": "Apply soft filmic toe roll-off below 0.11 so dark puffer jackets and inside-hood folds retain texture instead of crushing to 0% black.",
+        "param_overrides": {"filmic_black_toe": True, "max_black_crush_pct": 6.0},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_color_true_monochrome",
+        "node_id": "color_grade",
+        "scope": "hard_rule",
+        "title": "Honor True Black & White References",
+        "directive": "When a color reference is monochrome (mean HSV saturation < 0.075), output true 0.0 saturation B&W without artificial color floor.",
+        "param_overrides": {"monochrome_threshold": 0.075},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_color_high_fashion_elusive",
+        "node_id": "color_grade",
+        "scope": "brain_preference",
+        "title": "High-Fashion Elusive Editorial Baseline",
+        "directive": "Keep Tex's look restrained, stoic, and high-fashion editorial with natural skin tones and subtle contrast rather than over-saturated pop.",
+        "param_overrides": {"preset_name": "occ_high_fashion_elusive"},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_captions_zero_overlap",
+        "node_id": "captions",
+        "scope": "hard_rule",
+        "title": "Zero Millisecond Caption Overlap",
+        "directive": "Enforce strict monotonic half-open overlay intervals with >=5ms separation so two caption lines never render on the same frame.",
+        "param_overrides": {"min_gap_ms": 5},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_captions_lead_and_safezone",
+        "node_id": "captions",
+        "scope": "brain_preference",
+        "title": "On-Beat Anticipation Lead & 9:16 Safe Zones",
+        "directive": "Highlight 1 word at a time with -80ms visual anticipation lead inside 9:16 TikTok/Reels safe-zone margins.",
+        "param_overrides": {"visual_lead_ms": 80, "words_per_step": 1},
+        "source": "seeded",
+    },
+    {
+        "rule_id": "seed_composite_cross_node_check",
+        "node_id": "final_composite",
+        "scope": "hard_rule",
+        "title": "Cross-Node Matte × Grade × Captions Coherence Check",
+        "directive": "Audit the assembled final video after combining set matte, color grade, and captions to catch shadow crush or edge fringing that only appears downstream.",
+        "param_overrides": {"max_repair_cycles": 1},
+        "source": "seeded",
+    },
+]
+
+SEEDED_TOOL_POLICIES: list[dict[str, Any]] = [
+    {
+        "policy_id": "ops_sync_whisper_small",
+        "node_id": "sync_audio",
+        "context_match": {"language": "en", "genre": "uk_rap"},
+        "preferred_tool": "faster_whisper_small",
+        "default_params": {"word_timestamps": True},
+        "reason": "Aligned 489/522 words on Little history directly to millisecond audio anchors without coarse drift.",
+        "win_count": 3,
+    },
+    {
+        "policy_id": "ops_matte_slog3_resnet50",
+        "node_id": "set_matte",
+        "context_match": {"is_log_profile": True, "is_green_screen": True},
+        "preferred_tool": "rvm_resnet50_adaptive",
+        "default_params": {"target_height": 1280, "downsample_ratio": 0.30, "temporal_smooth": True},
+        "reason": "Eliminated cream-hoodie flicker, bottom-left sleeve cutouts, and fuzzy borders on Sony S-Log3 green screen where MobileNetV3 failed.",
+        "win_count": 4,
+    },
+    {
+        "policy_id": "ops_captions_pillow_halfopen",
+        "node_id": "captions",
+        "context_match": {"aspect_ratio": "9:16"},
+        "preferred_tool": "pillow_kinetic_v3_no_overlap",
+        "default_params": {"visual_lead_ms": 80, "max_overlays": 190},
+        "reason": "Guaranteed zero double-caption overlap frames and crisp 1-word-at-a-time beat highlighting.",
+        "win_count": 3,
+    },
+]
 
 DEFAULT_SLANG_MAPPINGS: list[dict[str, Any]] = [
     {
@@ -163,6 +328,263 @@ class OCCBrain:
         if not self.storage.exists(self.bucket, LEXICON_KEY):
             entries = [SlangParamMapping.model_validate(item).model_dump(mode="json") for item in DEFAULT_SLANG_MAPPINGS]
             self.storage.put_json({"entries": entries}, self.bucket, LEXICON_KEY)
+        self.seed_initial_node_memory()
+
+    # =========================================================================
+    # v2.2 Mirrored Per-Node Memory (Rules, Operational Tool Policies, Learnings)
+    # =========================================================================
+
+    def _node_rules_key(self, node_id: DagNodeId) -> str:
+        return f"nodes/{node_id}/rules.json"
+
+    def _node_ops_key(self, node_id: DagNodeId) -> str:
+        return f"nodes/{node_id}/ops_memory.json"
+
+    def _node_learnings_key(self, node_id: DagNodeId) -> str:
+        return f"nodes/{node_id}/learnings.jsonl"
+
+    def seed_initial_node_memory(self) -> None:
+        """Idempotently seed each node's OCC Brain memory with lessons proven across Little history."""
+        for node_id in ALL_DAG_NODES:
+            r_key = self._node_rules_key(node_id)
+            if not self.storage.exists(self.bucket, r_key):
+                seeded = [
+                    BrainRule.model_validate(item).model_dump(mode="json")
+                    for item in SEEDED_NODE_RULES
+                    if item["node_id"] == node_id
+                ]
+                self.storage.put_json({"rules": seeded}, self.bucket, r_key)
+
+            o_key = self._node_ops_key(node_id)
+            if not self.storage.exists(self.bucket, o_key):
+                policies = [
+                    ToolPolicyEntry.model_validate(item).model_dump(mode="json")
+                    for item in SEEDED_TOOL_POLICIES
+                    if item["node_id"] == node_id
+                ]
+                self.storage.put_json({"policies": policies}, self.bucket, o_key)
+
+    def list_node_rules(
+        self,
+        *,
+        node_id: DagNodeId | None = None,
+        project_id: str | None = None,
+        include_inactive: bool = False,
+    ) -> list[BrainRule]:
+        target_nodes: tuple[DagNodeId, ...] = (node_id,) if node_id else ALL_DAG_NODES
+        out: list[BrainRule] = []
+        for nid in target_nodes:
+            key = self._node_rules_key(nid)
+            if not self.storage.exists(self.bucket, key):
+                continue
+            data = self.storage.get_json(self.bucket, key)
+            for item in data.get("rules", []):
+                rule = BrainRule.model_validate(item)
+                if not include_inactive and not rule.active:
+                    continue
+                if rule.scope == "one_off" and project_id and rule.project_id and rule.project_id != project_id:
+                    continue
+                out.append(rule)
+        return out
+
+    def upsert_node_rule(self, rule: BrainRule) -> BrainRule:
+        key = self._node_rules_key(rule.node_id)
+        existing = self.list_node_rules(node_id=rule.node_id, include_inactive=True)
+        updated_list: list[BrainRule] = []
+        replaced = False
+        now_rule = rule.model_copy(update={"updated_at": utc_now()})
+        for r in existing:
+            if r.rule_id == now_rule.rule_id:
+                updated_list.append(now_rule)
+                replaced = True
+            else:
+                updated_list.append(r)
+        if not replaced:
+            updated_list.append(now_rule)
+        self.storage.put_json(
+            {"rules": [r.model_dump(mode="json") for r in updated_list]},
+            self.bucket,
+            key,
+        )
+        return now_rule
+
+    def update_rule_scope(
+        self,
+        rule_id: str,
+        *,
+        scope: RuleScope | None = None,
+        active: bool | None = None,
+        project_id: str | None = None,
+    ) -> BrainRule | None:
+        for nid in ALL_DAG_NODES:
+            rules = self.list_node_rules(node_id=nid, include_inactive=True)
+            for r in rules:
+                if r.rule_id == rule_id:
+                    patch: dict[str, Any] = {"updated_at": utc_now()}
+                    if scope is not None:
+                        patch["scope"] = scope
+                    if active is not None:
+                        patch["active"] = active
+                    if project_id is not None:
+                        patch["project_id"] = project_id
+                    return self.upsert_node_rule(r.model_copy(update=patch))
+        return None
+
+    def delete_node_rule(self, rule_id: str) -> bool:
+        for nid in ALL_DAG_NODES:
+            rules = self.list_node_rules(node_id=nid, include_inactive=True)
+            kept = [r for r in rules if r.rule_id != rule_id]
+            if len(kept) != len(rules):
+                self.storage.put_json(
+                    {"rules": [r.model_dump(mode="json") for r in kept]},
+                    self.bucket,
+                    self._node_rules_key(nid),
+                )
+                return True
+        return False
+
+    def get_node_ops_memory(self, node_id: DagNodeId) -> list[ToolPolicyEntry]:
+        key = self._node_ops_key(node_id)
+        if not self.storage.exists(self.bucket, key):
+            return []
+        data = self.storage.get_json(self.bucket, key)
+        return [ToolPolicyEntry.model_validate(item) for item in data.get("policies", [])]
+
+    def resolve_preferred_tool(
+        self,
+        node_id: DagNodeId,
+        context: dict[str, Any],
+    ) -> ToolPolicyEntry | None:
+        """Return the highest-confidence matching operational tool policy for this footage context."""
+        policies = self.get_node_ops_memory(node_id)
+        best: tuple[int, ToolPolicyEntry] | None = None
+        for pol in policies:
+            if all(context.get(k) == v for k, v in pol.context_match.items()):
+                specificity = len(pol.context_match) * 100 + pol.win_count
+                if best is None or specificity > best[0]:
+                    best = (specificity, pol)
+        return best[1] if best else None
+
+    def record_tool_win(
+        self,
+        *,
+        node_id: DagNodeId,
+        context_match: dict[str, Any],
+        tool_name: str,
+        default_params: dict[str, Any] | None = None,
+        reason: str = "",
+    ) -> ToolPolicyEntry:
+        """Persist a winning tool/parameter configuration into operational memory."""
+        policies = self.get_node_ops_memory(node_id)
+        for idx, pol in enumerate(policies):
+            if pol.context_match == context_match and pol.preferred_tool == tool_name:
+                updated = pol.model_copy(
+                    update={
+                        "win_count": pol.win_count + 1,
+                        "default_params": {**pol.default_params, **(default_params or {})},
+                        "reason": reason or pol.reason,
+                        "updated_at": utc_now(),
+                    }
+                )
+                policies[idx] = updated
+                self.storage.put_json(
+                    {"policies": [p.model_dump(mode="json") for p in policies]},
+                    self.bucket,
+                    self._node_ops_key(node_id),
+                )
+                return updated
+
+        new_pol = ToolPolicyEntry(
+            policy_id=f"ops_{node_id}_{uuid.uuid4().hex[:6]}",
+            node_id=node_id,
+            context_match=context_match,
+            preferred_tool=tool_name,
+            default_params=default_params or {},
+            reason=reason,
+            win_count=1,
+        )
+        policies.append(new_pol)
+        self.storage.put_json(
+            {"policies": [p.model_dump(mode="json") for p in policies]},
+            self.bucket,
+            self._node_ops_key(node_id),
+        )
+        return new_pol
+
+    def append_node_learning(self, entry: NodeLearningEntry) -> NodeLearningEntry:
+        key = self._node_learnings_key(entry.node_id)
+        existing = (
+            self.storage.get_bytes(self.bucket, key).decode("utf-8")
+            if self.storage.exists(self.bucket, key)
+            else ""
+        )
+        new_content = existing + json.dumps(entry.model_dump(mode="json")) + "\n"
+        self.storage.put_bytes(
+            new_content.encode("utf-8"),
+            self.bucket,
+            key,
+            content_type="application/x-ndjson",
+        )
+        return entry
+
+    def list_node_learnings(self, node_id: DagNodeId, limit: int = 30) -> list[NodeLearningEntry]:
+        key = self._node_learnings_key(node_id)
+        if not self.storage.exists(self.bucket, key):
+            return []
+        raw = self.storage.get_bytes(self.bucket, key).decode("utf-8")
+        items = [
+            NodeLearningEntry.model_validate(json.loads(line))
+            for line in raw.splitlines()
+            if line.strip()
+        ]
+        items.reverse()
+        return items[:limit]
+
+    def record_distillation_event(self, event: FeedbackDistillationEvent) -> FeedbackDistillationEvent:
+        existing = (
+            self.storage.get_bytes(self.bucket, DISTILLATIONS_JSONL_KEY).decode("utf-8")
+            if self.storage.exists(self.bucket, DISTILLATIONS_JSONL_KEY)
+            else ""
+        )
+        new_content = existing + json.dumps(event.model_dump(mode="json")) + "\n"
+        self.storage.put_bytes(
+            new_content.encode("utf-8"),
+            self.bucket,
+            DISTILLATIONS_JSONL_KEY,
+            content_type="application/x-ndjson",
+        )
+        return event
+
+    def list_distillation_events(
+        self,
+        *,
+        project_id: str | None = None,
+        limit: int = 30,
+    ) -> list[FeedbackDistillationEvent]:
+        if not self.storage.exists(self.bucket, DISTILLATIONS_JSONL_KEY):
+            return []
+        raw = self.storage.get_bytes(self.bucket, DISTILLATIONS_JSONL_KEY).decode("utf-8")
+        events = [
+            FeedbackDistillationEvent.model_validate(json.loads(line))
+            for line in raw.splitlines()
+            if line.strip()
+        ]
+        if project_id:
+            events = [e for e in events if e.project_id == project_id]
+        events.reverse()
+        return events[:limit]
+
+    def get_node_memory_bundle(self, node_id: DagNodeId, project_id: str | None = None) -> dict[str, Any]:
+        """Return everything a DAG node sees from OCC Brain: rules, ops policies, and learnings."""
+        return {
+            "node_id": node_id,
+            "rules": [
+                r.model_dump(mode="json")
+                for r in self.list_node_rules(node_id=node_id, project_id=project_id, include_inactive=True)
+            ],
+            "ops_memory": [p.model_dump(mode="json") for p in self.get_node_ops_memory(node_id)],
+            "learnings": [ln.model_dump(mode="json") for ln in self.list_node_learnings(node_id, limit=15)],
+        }
 
     def load_profile(self) -> OCCBrainProfile:
         return OCCBrainProfile.model_validate(self.storage.get_json(self.bucket, PROFILE_KEY))

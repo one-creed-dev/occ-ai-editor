@@ -448,8 +448,10 @@ class StageSnapshot(BaseModel):
     final_sfx_uri: str | None = None
     lut_uri: str | None = None
     captions_ass_uri: str | None = None
+    qc_receipt_uri: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     critique: CritiqueResult = Field(default_factory=CritiqueResult)
+    qc_receipt: NodeQCReceipt | None = None
     decision_trail: StageDecisionTrail | None = None
     parent_ref: dict[str, Any] | None = None
     brain_version: int = 0
@@ -581,3 +583,175 @@ class BrainFeedbackEvent(BaseModel):
     new_lexicon_entries: list[SlangParamMapping] = Field(default_factory=list)
     brain_version_after: int = 1
     created_at: datetime = Field(default_factory=utc_now)
+
+
+# =============================================================================
+# v2.2 Domain-Owned 6-Node DAG, Node QC Receipts, Operational Memory & Rules
+# =============================================================================
+
+DagNodeId = Literal[
+    "sync_audio",
+    "base_take",
+    "set_matte",
+    "color_grade",
+    "captions",
+    "final_composite",
+]
+NodeKind = Literal["operational", "taste"]
+RuleScope = Literal["one_off", "brain_preference", "hard_rule"]
+QCReceiptStatus = Literal["passed", "auto_fixed", "escalated_passed", "failed"]
+
+
+class BrainRule(BaseModel):
+    """Explicitly scoped rule/preference stored inside a node's OCC Brain memory."""
+
+    rule_id: str
+    node_id: DagNodeId
+    scope: RuleScope = "brain_preference"
+    title: str
+    directive: str
+    param_overrides: dict[str, Any] = Field(default_factory=dict)
+    source: Literal["seeded", "human_feedback", "qc_agent", "reference"] = "human_feedback"
+    project_id: str | None = None
+    active: bool = True
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class ToolPolicyEntry(BaseModel):
+    """Persistent operational memory entry mapping footage context -> winning tool & params."""
+
+    policy_id: str
+    node_id: DagNodeId
+    context_match: dict[str, Any] = Field(default_factory=dict)
+    preferred_tool: str
+    default_params: dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+    win_count: int = 1
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class NodeAttemptRecord(BaseModel):
+    """Single bounded attempt executed inside a node's self-healing QC loop."""
+
+    attempt: int = Field(ge=1)
+    tool_name: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    passed: bool = True
+    score: float = Field(default=8.5, ge=0.0, le=10.0)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    failure_reason: str = ""
+    adjustment_made: str = ""
+
+
+class ToolSwitchRecord(BaseModel):
+    """Immutable audit record whenever an operational node escalates to a stronger tool."""
+
+    from_tool: str
+    to_tool: str
+    trigger_metric: str
+    reason: str
+    timestamp: datetime = Field(default_factory=utc_now)
+
+
+class CrossNodeConstraint(BaseModel):
+    """Typed directive sent by the Overall Cross-Node Critic when two nodes clash."""
+
+    constraint_id: str
+    from_node: DagNodeId = "final_composite"
+    to_node: DagNodeId
+    clash_type: str
+    directive: str
+    param_overrides: dict[str, Any] = Field(default_factory=dict)
+    resolved: bool = False
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class NodeLearningEntry(BaseModel):
+    """Structured lesson recorded by a node (translation lesson, operational fix, or clash)."""
+
+    learning_id: str
+    node_id: DagNodeId
+    project_id: str = ""
+    category: Literal["operational_fix", "tool_escalation", "translation_lesson", "cross_node_clash"] = (
+        "operational_fix"
+    )
+    summary: str
+    what_worked: str = ""
+    what_clashed: str = ""
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class NodeQCReceipt(BaseModel):
+    """Structured Node QC & Decision Receipt emitted alongside every DAG node artifact."""
+
+    receipt_id: str
+    project_id: str
+    node_id: DagNodeId
+    node_version: int = Field(default=1, ge=1)
+    node_kind: NodeKind = "operational"
+    status: QCReceiptStatus = "passed"
+    active_tool: str = ""
+    retry_count: int = Field(default=0, ge=0)
+    escalated: bool = False
+    score: float = Field(default=8.5, ge=0.0, le=10.0)
+    plain_english_summary: str = ""
+    params_used: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    attempts: list[NodeAttemptRecord] = Field(default_factory=list)
+    tool_switches: list[ToolSwitchRecord] = Field(default_factory=list)
+    cross_node_constraints_applied: list[CrossNodeConstraint] = Field(default_factory=list)
+    brain_influences: list[str] = Field(default_factory=list)
+    translation_lessons: list[str] = Field(default_factory=list)
+    evidence_uris: dict[str, str] = Field(default_factory=dict)
+    issues: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class DAGCompositeManifest(BaseModel):
+    """Immutable 6-node assembly manifest pinning exact node versions + cross-node audit."""
+
+    manifest_id: str
+    project_id: str
+    composite_version: int = Field(default=1, ge=1)
+    node_versions: dict[str, int] = Field(default_factory=dict)
+    node_receipts: dict[str, NodeQCReceipt] = Field(default_factory=dict)
+    cross_node_constraints: list[CrossNodeConstraint] = Field(default_factory=list)
+    repair_cycles_run: int = 0
+    overall_passed: bool = True
+    overall_score: float = Field(default=9.0, ge=0.0, le=10.0)
+    overall_summary: str = ""
+    final_clean_uri: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class DistilledFeedbackDirective(BaseModel):
+    """Single node-level directive distilled from broad natural-language human feedback."""
+
+    node_id: DagNodeId
+    action_summary: str
+    param_updates: dict[str, Any] = Field(default_factory=dict)
+    rule_title: str = ""
+    rule_directive: str = ""
+    scope: RuleScope = "brain_preference"
+
+
+class FeedbackDistillationEvent(BaseModel):
+    """Audit record showing how broad human feedback was distilled into node updates & Brain rules."""
+
+    distill_id: str
+    project_id: str
+    human_feedback: str
+    overall_rationale: str = ""
+    directives: list[DistilledFeedbackDirective] = Field(default_factory=list)
+    rules_created: list[str] = Field(default_factory=list)
+    reran_nodes: list[str] = Field(default_factory=list)
+    resulting_composite_version: int | None = None
+    brain_version_after: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+# Resolve forward reference on StageSnapshot.qc_receipt
+StageSnapshot.model_rebuild()

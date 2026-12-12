@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Film, Brain, Plus, Sparkles, Loader2, X } from "lucide-react";
+import { Clapperboard, Film, Brain, Plus, Sparkles, Loader2, X, Download } from "lucide-react";
 import {
   api,
   BrainSummary,
   FootageItem,
+  mediaUrl,
   NodePreviewsResponse,
   PresetsResponse,
   ProjectDetail,
@@ -13,7 +14,7 @@ import {
   SongManifest,
 } from "@/lib/api";
 import { ABVideoPlayer } from "@/components/ABVideoPlayer";
-import { DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
+import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
 import { CatalogueTab } from "@/components/CatalogueTab";
 import { BrainTab } from "@/components/BrainTab";
@@ -22,6 +23,7 @@ export default function StudioPage() {
   const [tab, setTab] = useState<"studio" | "catalogue" | "brain">("studio");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exportBanner, setExportBanner] = useState<{ url: string; label: string } | null>(null);
 
   const [songs, setSongs] = useState<SongManifest[]>([]);
   const [footage, setFootage] = useState<FootageItem[]>([]);
@@ -32,8 +34,9 @@ export default function StudioPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [nodePreviews, setNodePreviews] = useState<NodePreviewsResponse | null>(null);
-  const [focusedNode, setFocusedNode] = useState<DagNodeKey>("base_take");
+  const [focusedNode, setFocusedNode] = useState<DagNodeKey>("set_background");
   const [composingLabel, setComposingLabel] = useState<string | null>(null);
+  const [exporting1080p, setExporting1080p] = useState(false);
 
   const [showNewForm, setShowNewForm] = useState(false);
   const [newSongId, setNewSongId] = useState("");
@@ -95,6 +98,7 @@ export default function StudioPage() {
 
   const selectProject = async (pid: string) => {
     setSelectedProjectId(pid);
+    setExportBanner(null);
     setNodePreviews(null);
     await refreshProjectAndPreviews(pid);
   };
@@ -128,19 +132,10 @@ export default function StudioPage() {
     }
   };
 
-  const handleComposeDag = async (
-    payload: {
-      clip_id?: string | null;
-      color_preset?: string | null;
-      caption_style?: string | null;
-      burn_captions?: boolean | null;
-      fade_out_ms?: number | null;
-      color_mood_note?: string;
-    },
-    statusLabel: string
-  ) => {
+  const handleComposeDag = async (payload: ComposePayload, statusLabel: string) => {
     if (!selectedProjectId) return;
     setError(null);
+    setExportBanner(null);
     setComposingLabel(statusLabel);
     try {
       const detail = await api.composeDag(selectedProjectId, payload);
@@ -158,6 +153,57 @@ export default function StudioPage() {
     }
   };
 
+  const handleExport1080p = async () => {
+    if (!selectedProjectId) return;
+    setExporting1080p(true);
+    setError(null);
+    setExportBanner(null);
+    try {
+      const res = await api.export1080p(selectedProjectId);
+      const fullUrl = mediaUrl(res.download_url);
+      if (fullUrl) {
+        setExportBanner({
+          url: fullUrl,
+          label: `${selectedProjectId}_1080p_v${res.stage6_version}.mp4 (${res.resolution})`,
+        });
+      }
+      await refreshProjectAndPreviews(selectedProjectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "1080p export failed");
+    } finally {
+      setExporting1080p(false);
+    }
+  };
+
+  const handleGenerateSet = async (label: string, prompt: string) => {
+    if (!selectedProjectId) return;
+    setError(null);
+    try {
+      await api.generateSet({ label, prompt, subtle_motion: true, light_wrap_strength: 0.22 });
+      const prev = await api.nodePreviews(selectedProjectId).catch(() => null);
+      setNodePreviews(prev);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Set generation failed");
+    }
+  };
+
+  const handleSaveCurrentLook = async (name: string) => {
+    if (!selectedProjectId) return;
+    setError(null);
+    try {
+      const res = await api.saveBrainLook({
+        name,
+        project_id: selectedProjectId,
+        preset_name: nodePreviews?.active_recipe.color_preset || "occ_high_fashion_elusive",
+      });
+      setBrain(res.brain);
+      const prev = await api.nodePreviews(selectedProjectId).catch(() => null);
+      setNodePreviews(prev);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save House LUT");
+    }
+  };
+
   const handleFeedback = async (payload: {
     winner_variant: "A" | "B" | "single";
     human_note: string;
@@ -167,6 +213,7 @@ export default function StudioPage() {
     if (!selectedProjectId) return;
     const stageMap: Record<DagNodeKey, string> = {
       base_take: "stage3_rough",
+      set_background: "stage4_fine",
       color_grade: "stage5_color",
       captions_master: "stage6_captions",
     };
@@ -189,7 +236,6 @@ export default function StudioPage() {
     setBrain(res.brain);
   };
 
-  // Always show the composed Final Output (stage6_captions) in the main player
   const finalSnap =
     projectDetail &&
     ((projectDetail.stages.stage6_captions || []).find(
@@ -212,7 +258,6 @@ export default function StudioPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-zinc-950">
-      {/* Spacious Top Studio Header */}
       <header className="sticky top-0 z-20 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1520px] items-center justify-between px-6 py-3.5">
           <div className="flex items-center gap-3.5">
@@ -224,7 +269,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v0.1 Composable DAG Studio · GCS + Firestore Live · OCC Brain v{brain?.profile.version ?? 1}
+                v2.0 4-Node DAG Studio · Stage 4 RVM Matting + 2D Sets · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -264,9 +309,22 @@ export default function StudioPage() {
           </div>
         )}
 
+        {exportBanner && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+            <span>Full-resolution 1080p master ready: <strong>{exportBanner.label}</strong></span>
+            <a
+              href={exportBanner.url}
+              download={exportBanner.label.split(" ")[0]}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-3 py-1.5 font-bold text-zinc-950 hover:bg-emerald-300"
+            >
+              <Download className="h-3.5 w-3.5" /> Download 1080p MP4
+            </a>
+          </div>
+        )}
+
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v2.0...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -308,7 +366,6 @@ export default function StudioPage() {
               </button>
             </div>
 
-            {/* Collapsible New Reel Edit Drawer (clean single take only) */}
             {showNewForm && (
               <form
                 onSubmit={handleRunNewEdit}
@@ -399,7 +456,7 @@ export default function StudioPage() {
               </form>
             )}
 
-            {/* Main Composable DAG Workspace */}
+            {/* Main 4-Node Composable DAG Workspace */}
             {projectDetail ? (
               <div className="space-y-6">
                 <DagRecipeBar
@@ -408,6 +465,8 @@ export default function StudioPage() {
                   focusedNode={focusedNode}
                   onFocusNode={setFocusedNode}
                   composingLabel={composingLabel}
+                  exporting1080p={exporting1080p}
+                  onExport1080p={handleExport1080p}
                   onCompose={handleComposeDag}
                 />
                 <ABVideoPlayer
@@ -416,6 +475,7 @@ export default function StudioPage() {
                   onSubmitFeedback={handleFeedback}
                 />
                 <NodeGalleryPanel
+                  projectId={projectDetail.head.project_id}
                   focusedNode={focusedNode}
                   onFocusNode={setFocusedNode}
                   baseTakeSnapshot={baseTakeSnap || null}
@@ -423,6 +483,8 @@ export default function StudioPage() {
                   footage={footage}
                   composingLabel={composingLabel}
                   onCompose={handleComposeDag}
+                  onGenerateSet={handleGenerateSet}
+                  onSaveCurrentLook={handleSaveCurrentLook}
                   onLogClipNote={handleLogClipNote}
                 />
               </div>
@@ -435,7 +497,7 @@ export default function StudioPage() {
         ) : tab === "catalogue" ? (
           <CatalogueTab songs={songs} footage={footage} onRefresh={loadAll} />
         ) : (
-          <BrainTab brain={brain} />
+          <BrainTab brain={brain} onBrainUpdated={setBrain} />
         )}
       </main>
     </div>

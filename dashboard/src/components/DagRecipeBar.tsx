@@ -1,10 +1,20 @@
 "use client";
 
 import React from "react";
-import { ArrowRight, Film, Palette, Type, Loader2, Lock, Zap } from "lucide-react";
+import { ArrowRight, Download, Film, Layers, Palette, Type, Loader2, Lock, Zap } from "lucide-react";
 import { DecisionOption, NodePreviewsResponse, ProjectDetail } from "@/lib/api";
 
-export type DagNodeKey = "base_take" | "color_grade" | "captions_master";
+export type DagNodeKey = "base_take" | "set_background" | "color_grade" | "captions_master";
+
+export interface ComposePayload {
+  clip_id?: string | null;
+  set_id?: string | null;
+  color_preset?: string | null;
+  caption_style?: string | null;
+  burn_captions?: boolean | null;
+  fade_out_ms?: number | null;
+  color_mood_note?: string;
+}
 
 interface DagRecipeBarProps {
   project: ProjectDetail;
@@ -12,17 +22,9 @@ interface DagRecipeBarProps {
   focusedNode: DagNodeKey;
   onFocusNode: (node: DagNodeKey) => void;
   composingLabel: string | null;
-  onCompose: (
-    payload: {
-      clip_id?: string | null;
-      color_preset?: string | null;
-      caption_style?: string | null;
-      burn_captions?: boolean | null;
-      fade_out_ms?: number | null;
-      color_mood_note?: string;
-    },
-    statusLabel: string
-  ) => Promise<void>;
+  exporting1080p: boolean;
+  onExport1080p: () => Promise<void>;
+  onCompose: (payload: ComposePayload, statusLabel: string) => Promise<void>;
 }
 
 export function DagRecipeBar({
@@ -31,6 +33,8 @@ export function DagRecipeBar({
   focusedNode,
   onFocusNode,
   composingLabel,
+  exporting1080p,
+  onExport1080p,
   onCompose,
 }: DagRecipeBarProps) {
   const activeS3 = (project.stages.stage3_rough || []).find(
@@ -41,15 +45,16 @@ export function DagRecipeBar({
 
   const activeTakeName =
     recipe?.clip_filename || String(activeS3?.params?.primary_filename || "Base Take");
+  const activeSetLabel = recipe?.set_label || "Original Green Screen";
   const activeColorLabel = recipe?.color_label || "High Fashion Elusive";
-  const activeCaptionLabel = recipe?.caption_label || "Bold Clean";
+  const activeCaptionLabel = recipe?.caption_label || "Bold Clean (Kinetic)";
 
-  const busy = composingLabel !== null;
+  const busy = composingLabel !== null || exporting1080p;
 
   return (
     <div className="space-y-3">
-      {/* 3 Composable DAG Nodes: clicking any option swaps ONLY that node and freezes the other two */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+      {/* 4 Composable DAG Nodes: swap any ONE node, freeze the other three */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
         {/* NODE 1: BASE TAKE */}
         <div
           onClick={() => onFocusNode("base_take")}
@@ -60,18 +65,18 @@ export function DagRecipeBar({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
                 <Film className="h-3.5 w-3.5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                  Node 1 · Base Take (95%)
+                  Node 1 · Base Take
                 </div>
-                <div className="text-sm font-bold text-zinc-100">{activeTakeName}</div>
+                <div className="text-sm font-bold text-zinc-100 truncate">{activeTakeName}</div>
               </div>
             </div>
-            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300">
+            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 shrink-0">
               {takeOptions.length} takes
             </span>
           </div>
@@ -92,11 +97,11 @@ export function DagRecipeBar({
                       if (!isActive && opt.clip_id) {
                         void onCompose(
                           { clip_id: opt.clip_id },
-                          `Swapping base take to ${fname} (keeping ${activeColorLabel} & ${activeCaptionLabel})...`
+                          `Swapping base take to ${fname} (Set, Color & Captions frozen)...`
                         );
                       }
                     }}
-                    className={`rounded-lg px-2.5 py-1 text-[11px] font-mono transition disabled:opacity-40 ${
+                    className={`rounded-lg px-2 py-1 text-[11px] font-mono transition disabled:opacity-40 ${
                       isActive
                         ? "bg-amber-400 text-zinc-950 font-bold"
                         : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
@@ -110,7 +115,64 @@ export function DagRecipeBar({
           )}
         </div>
 
-        {/* NODE 2: COLOR GRADE */}
+        {/* NODE 2: SET / BACKGROUND (STAGE 4 GREEN-SCREEN MATTING & 2D SETS) */}
+        <div
+          onClick={() => onFocusNode("set_background")}
+          className={`cursor-pointer rounded-2xl border p-4 transition space-y-3 ${
+            focusedNode === "set_background"
+              ? "border-amber-400 bg-amber-500/10"
+              : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
+                <Layers className="h-3.5 w-3.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                  Node 2 · Set / Background
+                </div>
+                <div className="text-sm font-bold text-zinc-100 truncate">{activeSetLabel}</div>
+              </div>
+            </div>
+            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 shrink-0">
+              {nodePreviews?.set_options.length ?? 6} sets
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5 pt-2 border-t border-zinc-800/80">
+            {(nodePreviews?.set_options || []).map((s) => (
+              <button
+                key={s.set_id}
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onFocusNode("set_background");
+                  if (!s.active) {
+                    void onCompose(
+                      { set_id: s.set_id },
+                      `Compositing ${activeTakeName} onto ${s.label} (Base Take, Color & Captions frozen)...`
+                    );
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition disabled:opacity-40 ${
+                  s.active
+                    ? "bg-amber-400 text-zinc-950 font-bold"
+                    : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                }`}
+              >
+                {s.label.replace("Original Green Screen", "Green Screen")}
+                {s.cached_video && !s.active && (
+                  <Zap className="h-2.5 w-2.5 text-emerald-400" />
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* NODE 3: COLOR GRADE */}
         <div
           onClick={() => onFocusNode("color_grade")}
           className={`cursor-pointer rounded-2xl border p-4 transition space-y-3 ${
@@ -120,18 +182,18 @@ export function DagRecipeBar({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
                 <Palette className="h-3.5 w-3.5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                  Node 2 · Color Grade
+                  Node 3 · Color Grade
                 </div>
-                <div className="text-sm font-bold text-zinc-100">{activeColorLabel}</div>
+                <div className="text-sm font-bold text-zinc-100 truncate">{activeColorLabel}</div>
               </div>
             </div>
-            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300">
+            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 shrink-0">
               {nodePreviews?.color_options.length ?? 5} looks
             </span>
           </div>
@@ -148,17 +210,17 @@ export function DagRecipeBar({
                   if (!c.active) {
                     void onCompose(
                       { color_preset: c.preset_name },
-                      `Applying ${c.label} on ${activeTakeName} (base take & captions frozen)...`
+                      `Applying ${c.label} on ${activeTakeName} (Base Take, Set & Captions frozen)...`
                     );
                   }
                 }}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-40 ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition disabled:opacity-40 ${
                   c.active
                     ? "bg-amber-400 text-zinc-950 font-bold"
                     : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
                 }`}
               >
-                {c.label}
+                {c.label.replace(" (House LUT)", "")}
                 {c.cached_video && !c.active && (
                   <Zap className="h-2.5 w-2.5 text-emerald-400" />
                 )}
@@ -167,7 +229,7 @@ export function DagRecipeBar({
           </div>
         </div>
 
-        {/* NODE 3: CAPTIONS & MASTER */}
+        {/* NODE 4: CAPTIONS & MASTER */}
         <div
           onClick={() => onFocusNode("captions_master")}
           className={`cursor-pointer rounded-2xl border p-4 transition space-y-3 ${
@@ -177,18 +239,20 @@ export function DagRecipeBar({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-amber-400">
                 <Type className="h-3.5 w-3.5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                  Node 3 · Captions & Master
+                  Node 4 · Captions & Master
                 </div>
-                <div className="text-sm font-bold text-zinc-100">{activeCaptionLabel}</div>
+                <div className="text-sm font-bold text-zinc-100 truncate">
+                  {activeCaptionLabel.replace(" (Kinetic)", "")}
+                </div>
               </div>
             </div>
-            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300">
+            <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 shrink-0">
               {recipe ? `${(recipe.fade_out_ms / 1000).toFixed(1)}s fade` : "1.2s fade"}
             </span>
           </div>
@@ -208,17 +272,17 @@ export function DagRecipeBar({
                         caption_style: cap.caption_style,
                         burn_captions: cap.burn_captions,
                       },
-                      `Applying ${cap.label} on ${activeTakeName} (base take & color frozen)...`
+                      `Applying ${cap.label} (Base Take, Set & Color frozen)...`
                     );
                   }
                 }}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-40 ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition disabled:opacity-40 ${
                   cap.active
                     ? "bg-amber-400 text-zinc-950 font-bold"
                     : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
                 }`}
               >
-                {cap.label.replace(" (Clean Master)", "")}
+                {cap.label.replace(" (Clean Master)", "").replace(" (Kinetic)", "")}
                 {cap.cached_video && !cap.active && (
                   <Zap className="h-2.5 w-2.5 text-emerald-400" />
                 )}
@@ -228,7 +292,7 @@ export function DagRecipeBar({
         </div>
       </div>
 
-      {/* Live DAG Trace Bar */}
+      {/* Live 4-Node DAG Trace Bar + 1-Click 1080p Release Master Export */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-2.5 text-xs">
         {composingLabel ? (
           <div className="flex items-center gap-2.5 text-amber-300 font-medium">
@@ -239,24 +303,39 @@ export function DagRecipeBar({
           <div className="flex flex-wrap items-center gap-2 text-zinc-300">
             <Lock className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
             <span className="text-zinc-500 uppercase text-[10px] font-bold tracking-wider">
-              Active DAG Trace:
+              Active DAG:
             </span>
             <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-amber-200">
               {activeTakeName}
             </span>
             <ArrowRight className="h-3.5 w-3.5 text-zinc-600" />
             <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200">
-              {activeColorLabel}
+              {activeSetLabel}
             </span>
             <ArrowRight className="h-3.5 w-3.5 text-zinc-600" />
             <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200">
-              {activeCaptionLabel}
+              {activeColorLabel.replace(" (House LUT)", "")}
+            </span>
+            <ArrowRight className="h-3.5 w-3.5 text-zinc-600" />
+            <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-200">
+              {activeCaptionLabel.replace(" (Kinetic)", "")}
             </span>
           </div>
         )}
-        <span className="text-[11px] text-zinc-500">
-          Swapping any node freezes the other two · <Zap className="inline h-3 w-3 text-emerald-400" /> = already rendered (instant)
-        </span>
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void onExport1080p()}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition disabled:opacity-40"
+        >
+          {exporting1080p ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {exporting1080p ? "Rendering 1080p..." : "Export 1080p Master"}
+        </button>
       </div>
     </div>
   );

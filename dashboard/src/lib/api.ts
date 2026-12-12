@@ -161,12 +161,23 @@ export interface ProjectHead {
   updated_at: string;
 }
 
+export interface SetPreviewOption {
+  set_id: string;
+  label: string;
+  description: string;
+  subtle_motion: boolean;
+  preview_url: string;
+  active: boolean;
+  cached_video: boolean;
+}
+
 export interface ColorPreviewOption {
   preset_name: string;
   label: string;
   description: string;
   preview_url: string;
   active: boolean;
+  is_saved_look?: boolean;
   cached_video: boolean;
 }
 
@@ -186,6 +197,8 @@ export interface NodePreviewsResponse {
   active_recipe: {
     clip_id: string;
     clip_filename: string;
+    set_id: string;
+    set_label: string;
     color_preset: string;
     color_label: string;
     caption_style: string;
@@ -193,6 +206,7 @@ export interface NodePreviewsResponse {
     caption_label: string;
     fade_out_ms: number;
   };
+  set_options: SetPreviewOption[];
   color_options: ColorPreviewOption[];
   caption_options: CaptionPreviewOption[];
 }
@@ -239,8 +253,40 @@ export interface BrainSummary {
     category: string;
     title: string;
     why_occ_likes_it: string;
+    source_type?: string;
+    source_url?: string | null;
+    conversation_context?: string;
+    extracted_descriptors?: string[];
+    structured_signals?: {
+      palette_hex?: string[];
+      lighting_notes?: string;
+      framing_and_motion_notes?: string;
+      edit_rhythm_notes?: string;
+      tutorial_takeaways?: string[];
+      color_targets?: Record<string, unknown>;
+    };
     tags: string[];
     asset_url?: string | null;
+  }[];
+  tex_character_sheet?: {
+    artist_name: string;
+    brand: string;
+    summary: string;
+    appearance_and_wardrobe: string[];
+    lighting_profile: string[];
+    framing_and_eyeline_rules: string[];
+    skin_tone_and_grading_notes: string[];
+    reference_clip_ids: string[];
+    keyframe_urls?: (string | null)[];
+  } | null;
+  saved_looks?: {
+    look_id: string;
+    name: string;
+    description: string;
+    source_ref_id?: string | null;
+    rec709_cube_url?: string;
+    slog3_cube_url?: string;
+    created_at: string;
   }[];
   recent_feedback: {
     event_id: string;
@@ -345,6 +391,7 @@ export const api = {
     projectId: string,
     payload: {
       clip_id?: string | null;
+      set_id?: string | null;
       color_preset?: string | null;
       caption_style?: string | null;
       burn_captions?: boolean | null;
@@ -356,8 +403,66 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  export1080p: (projectId: string) =>
+    apiFetch<{ project_id: string; stage6_version: number; download_url: string; resolution: string }>(
+      `/api/projects/${projectId}/export-1080p`,
+      { method: "POST" }
+    ),
+  generateSet: (payload: {
+    label: string;
+    prompt: string;
+    description?: string;
+    subtle_motion?: boolean;
+    light_wrap_strength?: number;
+  }) =>
+    apiFetch<{ set_id: string; label: string; asset_url?: string | null }>("/api/sets/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   nodePreviews: (projectId: string) =>
     apiFetch<NodePreviewsResponse>(`/api/projects/${projectId}/node-previews`),
+  uploadBrainReference: async (formData: FormData) => {
+    const res = await fetch(`${API_BASE}/api/brain/references/upload`, {
+      method: "POST",
+      body: formData,
+    });
+    if (!res.ok) {
+      throw new Error(`Upload failed (${res.status})`);
+    }
+    return res.json() as Promise<{ reference: BrainSummary["references"][number]; brain: BrainSummary }>;
+  },
+  addBrainReferenceUrl: (payload: {
+    url: string;
+    title?: string;
+    why_occ_likes_it?: string;
+    category?: string;
+  }) =>
+    apiFetch<{ reference: BrainSummary["references"][number]; brain: BrainSummary }>(
+      "/api/brain/references/url",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  importBrainChatDump: (raw_text: string, max_items = 12) =>
+    apiFetch<{ imported_count: number; brain: BrainSummary }>("/api/brain/references/chat-import", {
+      method: "POST",
+      body: JSON.stringify({ raw_text, max_items }),
+    }),
+  saveBrainLook: (payload: {
+    name: string;
+    description?: string;
+    project_id?: string | null;
+    preset_name?: string | null;
+  }) =>
+    apiFetch<{ look: NonNullable<BrainSummary["saved_looks"]>[number]; brain: BrainSummary }>(
+      "/api/brain/looks/save",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  createLookFromReference: (refId: string) =>
+    apiFetch<{ look: NonNullable<BrainSummary["saved_looks"]>[number]; brain: BrainSummary }>(
+      `/api/brain/looks/from-reference/${refId}`,
+      { method: "POST" }
+    ),
+  lutDownloadUrl: (presetOrLookId: string, format: "rec709" | "slog3" = "slog3") =>
+    `${API_BASE}/api/brain/luts/${encodeURIComponent(presetOrLookId)}/download?format=${format}`,
   brain: () => apiFetch<BrainSummary>("/api/brain"),
   submitFeedback: (payload: {
     project_id: string;

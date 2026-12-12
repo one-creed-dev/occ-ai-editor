@@ -203,11 +203,18 @@ class FasterWhisperTranscriber:
         initial_prompt: str | None = None,
     ) -> TranscriptionResult:
         model = self._load()
+        # Pass 16kHz float32 NumPy array directly to avoid PyAV version incompatibilities
+        _sr, samples = load_wav_mono_float(wav_path)
+        if _sr != 16000:
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="occ_fw_") as td:
+                w16 = extract_audio_wav(wav_path, Path(td) / "a16.wav", sample_rate=16000)
+                _sr, samples = load_wav_mono_float(w16)
         segments, _info = model.transcribe(
-            str(wav_path),
+            samples,
             word_timestamps=True,
             initial_prompt=initial_prompt,
-            vad_filter=True,
+            vad_filter=False,
         )
         words: list[WordTimestamp] = []
         for seg in segments:

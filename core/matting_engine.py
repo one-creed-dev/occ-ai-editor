@@ -72,28 +72,28 @@ def slog3_to_neutral_rec709(rgb_01: np.ndarray) -> np.ndarray:
 def suppress_green_spill(
     fg_rgb_01: np.ndarray,
     alpha_01: np.ndarray,
-    strength: float = 0.92,
+    strength: float = 1.0,
 ) -> np.ndarray:
     """Luminance-preserving green-spill suppression (`despill`) on Rec.709 RGB [0..1].
 
-    Removes green bounce light from hair/dreads, skin edges, and dark jackets without
-    turning skin magenta or crushing brightness.
+    Aggressively neutralizes green bounce light on arms, hands, hair/dreads, and jacket
+    edges without turning skin magenta or crushing brightness.
     """
     r = fg_rgb_01[..., 0]
     g = fg_rgb_01[..., 1]
     b = fg_rgb_01[..., 2]
 
     # Reference ceiling for green channel derived from red/blue balance
-    rb_ref = 0.54 * r + 0.46 * b
+    rb_ref = 0.56 * r + 0.44 * b
     rb_max = np.maximum(r, b)
-    # Stronger suppression along semi-transparent edge band (0 < alpha < 0.95)
     edge_boost = np.clip(1.0 - alpha_01, 0.0, 1.0)
-    spill_limit = rb_ref * (0.75 + 0.25 * (1.0 - edge_boost)) + rb_max * (0.25 * (1.0 - edge_boost))
+    # Tighter ceiling along edges and exposed skin/hands; preserves natural neutral tones inside
+    spill_limit = rb_ref * (0.82 + 0.18 * edge_boost) + rb_max * (0.18 * (1.0 - edge_boost))
 
     excess = np.maximum(0.0, g - spill_limit) * strength
     g_clean = np.clip(g - excess, 0.0, 1.0)
-    # Subtle warm/neutral luminance recovery so despilled edges don't look muddy/purple
-    r_clean = np.clip(r + excess * 0.16, 0.0, 1.0)
+    # Warm/neutral luminance recovery so despilled hands/sleeves keep natural skin/fabric warmth
+    r_clean = np.clip(r + excess * 0.22, 0.0, 1.0)
     b_clean = np.clip(b + excess * 0.10, 0.0, 1.0)
     return np.stack([r_clean, g_clean, b_clean], axis=-1).astype(np.float32)
 
@@ -103,15 +103,30 @@ def refine_greenscreen_alpha(
     rec709_rgb_01: np.ndarray,
     is_green_screen: bool = True,
 ) -> np.ndarray:
-    """Refine RVM neural alpha: protect dark olive clothing, fill interior torso holes, clean green halo."""
+    """Refine RVM neural alpha: protect dark olive jacket sleeves, knock out trapped green gaps (fingers/arms)."""
     alpha = np.clip(rvm_alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape[:2]
 
-    # 1. Fill interior enclosed holes (e.g., dark olive puffer jacket shadows/zippers)
-    #    while preserving 100% of the soft outer RVM hair/dreads edge!
-    #    Any true background pixel is connected to the top/left/right border.
-    bg_seed = (alpha < 0.25).astype(np.uint8)
-    # Flood-fill connected background starting from top, left, and right border pixels
+    r = rec709_rgb_01[..., 0]
+    g = rec709_rgb_01[..., 1]
+    b = rec709_rgb_01[..., 2]
+    green_dom = g - np.maximum(r, b)
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    # 1. Pure green-screen chroma knockout: eliminates trapped bright-green triangles inside cupped
+    #    fingers or between arms/torso that RVM occasionally leaves semi-opaque (never hits dark olive jacket!)
+    if is_green_screen:
+        pure_gs = (g > 0.23) & (green_dom > 0.075)
+        gs_kill = np.clip((green_dom - 0.065) * 9.0, 0.0, 1.0)
+        alpha = np.where(pure_gs, alpha * (1.0 - gs_kill), alpha)
+
+    # 2. Border flood-fill ONLY through genuine background pixels (green-dominant on green-screen shoots),
+    #    so dark olive/black puffer sleeves touching the left/bottom border NEVER get eaten by bg_seed!
+    if is_green_screen:
+        bg_seed = ((alpha < 0.25) & ((green_dom > 0.015) | (alpha < 0.04))).astype(np.uint8)
+    else:
+        bg_seed = (alpha < 0.25).astype(np.uint8)
+
     flood = bg_seed.copy()
     mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
     for x in range(w):
@@ -122,39 +137,39 @@ def refine_greenscreen_alpha(
             cv2.floodFill(flood, mask, (0, y), 2)
         if flood[y, w - 1] == 1:
             cv2.floodFill(flood, mask, (w - 1, y), 2)
-    # Any pixel NOT reached by border background flood-fill (flood != 2) is enclosed interior!
+
     is_true_bg = flood == 2
     interior_fg = (~is_true_bg).astype(np.uint8)
-    # Erode the foreground interior by 6px so we NEVER harden the outer hair/dreadlock edge,
-    # and NEVER fill bright green-screen pockets (e.g., green screen visible between an outstretched hand and torso!)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     deep_interior = cv2.erode(interior_fg, kernel, iterations=1)
 
-    r = rec709_rgb_01[..., 0]
-    g = rec709_rgb_01[..., 1]
-    b = rec709_rgb_01[..., 2]
-    green_dom = g - np.maximum(r, b)
-    is_bright_greenscreen = (g > 0.26) & (green_dom > 0.05)
-
-    # Protect dark olive/black interior jacket pixels while keeping bright green-screen gaps 100% transparent
+    is_bright_greenscreen = (g > 0.23) & (green_dom > 0.055)
+    # Protect dark non-green jacket/torso pixels (including near bottom-left/right sleeve borders)
     safe_interior = (deep_interior > 0) & (~is_bright_greenscreen)
-    alpha = np.where(safe_interior, np.maximum(alpha, 1.0), alpha)
+    dark_jacket_border = (
+        (alpha > 0.12)
+        & (~is_true_bg)
+        & (~is_bright_greenscreen)
+        & (luma < 0.26)
+        & (np.arange(h)[:, None] > int(h * 0.50))
+    )
+    alpha = np.where(safe_interior | dark_jacket_border, np.maximum(alpha, 1.0), alpha)
 
     if is_green_screen:
-        # Knock back bright/mid green-screen halo around dreads/hands (NEVER touching dark olive jackets)
+        # Clean remaining green-screen rim halo around hair/dreads & arms
         edge_zone = (
             (~safe_interior)
+            & (~dark_jacket_border)
             & (alpha > 0.01)
             & (alpha < 0.85)
-            & (g > 0.26)
-            & (green_dom > 0.05)
+            & (g > 0.21)
+            & (green_dom > 0.04)
         )
-        suppression = np.clip((green_dom - 0.05) * 4.8, 0.0, 0.96)
+        suppression = np.clip((green_dom - 0.04) * 5.5, 0.0, 0.98)
         alpha = np.where(edge_zone, alpha * (1.0 - suppression), alpha)
 
-    # Clean noise floor & tiny bright pinholes without destroying soft hair/dreads alpha
-    alpha = np.where(alpha < 0.03, 0.0, alpha)
-    alpha = np.where(alpha > 0.97, 1.0, alpha)
+    alpha = np.where(alpha < 0.04, 0.0, alpha)
+    alpha = np.where(alpha > 0.96, 1.0, alpha)
     return alpha.astype(np.float32)
 
 
@@ -162,10 +177,10 @@ def composite_frame_with_light_wrap(
     fg_despilled_rgb_01: np.ndarray,
     alpha_01: np.ndarray,
     bg_rgb_01: np.ndarray,
-    light_wrap_strength: float = 0.22,
-    light_wrap_blur_px: int = 21,
+    light_wrap_strength: float = 0.12,
+    light_wrap_blur_px: int = 17,
 ) -> np.ndarray:
-    """Composite despilled Rec.709 foreground onto Rec.709 background with ambient edge light-wrap."""
+    """Composite despilled Rec.709 foreground onto Rec.709 background with restrained upper-body edge light-wrap."""
     if bg_rgb_01.shape[:2] != fg_despilled_rgb_01.shape[:2]:
         bg_rgb_01 = cv2.resize(
             bg_rgb_01,
@@ -176,15 +191,18 @@ def composite_frame_with_light_wrap(
     a = alpha_01[..., None] if alpha_01.ndim == 2 else alpha_01
     fg = fg_despilled_rgb_01
 
-    if light_wrap_strength > 0.001:
+    # Cap light-wrap gently and taper it off on lower torso/sleeves so dark arms never get an artificial bright glow
+    eff_wrap = min(light_wrap_strength * 0.55, 0.14)
+    if eff_wrap > 0.001:
+        h = fg.shape[0]
         k = light_wrap_blur_px | 1
-        # Soft blurred background bleeds gently onto foreground edge pixels (classic VFX light-wrap)
         bg_blur = cv2.GaussianBlur(bg_rgb_01, (k, k), 0)
         inv_alpha_blur = cv2.GaussianBlur(1.0 - alpha_01, (k, k), 0)
-        wrap_mask = np.clip(alpha_01 * inv_alpha_blur * 2.2, 0.0, 1.0)[..., None]
-        # Screen-style soft blend preserves shadows while catching bright rim light
+        # Vertical taper: full subtle wrap around head/hair/hood (top 58%), tapering to 0 on lower sleeves
+        y_taper = np.clip((0.72 - np.linspace(0.0, 1.0, h, dtype=np.float32)) / 0.25, 0.0, 1.0)[:, None]
+        wrap_mask = np.clip(alpha_01 * inv_alpha_blur * 1.8 * y_taper, 0.0, 1.0)[..., None]
         fg_wrapped = np.clip(
-            fg + (bg_blur * wrap_mask * light_wrap_strength) * (1.0 - fg * 0.45),
+            fg + (bg_blur * wrap_mask * eff_wrap) * (1.0 - fg * 0.55),
             0.0,
             1.0,
         )

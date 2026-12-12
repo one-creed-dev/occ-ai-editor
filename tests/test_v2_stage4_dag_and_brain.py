@@ -101,6 +101,14 @@ def test_saved_look_dual_33pt_monitor_cube_luts_and_ref_matching(
     assert len(stats["palette_hex"]) == 5
     assert "temperature_shift" in stats["color_targets"]
 
+    # Monochrome / B&W reference MUST produce saturation == 0.0 (never clamped up to 0.65!)
+    bw_img = np.full((120, 80, 3), 110, dtype=np.uint8)
+    bw_img[:60, :, :] = 35
+    bw_png = tmp_path / "bw_ref.png"
+    cv2.imwrite(str(bw_png), bw_img)
+    bw_stats = extract_palette_and_color_stats(bw_png)
+    assert bw_stats["color_targets"]["saturation"] == 0.0
+
     brain = OCCBrain(local_settings)
     ref = brain.add_universal_reference(
         title="Warm Editorial Film Frame",

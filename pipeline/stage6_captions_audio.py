@@ -258,8 +258,10 @@ def render_caption_overlay_pngs(
     safe_w = max(180, width - margin_l - margin_r)
     y_center = max(int(round(120 * scale)), height - int(round(style.margin_bottom_px * scale)))
 
-    # Keep total PNG overlays <= 110 for fast, rock-solid FFmpeg filtergraphs
-    max_overlays = 110
+    # Support true 1-word-at-a-time snappy highlighting across full 40s reels (up to 190 words)
+    # and apply -80ms visual anticipation lead so highlights snap RIGHT on the beat instead of lagging!
+    max_overlays = 190
+    visual_lead_s = 0.08
     total_word_slots = sum(max(1, len(ev.words)) for ev in events)
     step_size = 1 if total_word_slots <= max_overlays else 2
 
@@ -272,15 +274,15 @@ def render_caption_overlay_pngs(
             continue
         display_words = [w.upper() for w in raw_words] if style.uppercase else raw_words
 
-        # Build per-word time slices (exact word timestamps if present, else uniform across event)
+        # Build per-word time slices with -80ms visual lead so eyes catch each word right on impact
         slices: list[tuple[int, float, float]] = []
         if ev.words and len(ev.words) == len(display_words):
             for wi in range(0, len(ev.words), step_size):
-                w_start = ev.words[wi].start_ms / 1000.0
+                w_start = max(0.0, ev.words[wi].start_ms / 1000.0 - visual_lead_s)
                 end_slot = min(wi + step_size - 1, len(ev.words) - 1)
-                w_end = ev.words[end_slot].end_ms / 1000.0
+                w_end = max(w_start + 0.04, ev.words[end_slot].end_ms / 1000.0 - visual_lead_s)
                 if wi + step_size < len(ev.words):
-                    next_s = ev.words[wi + step_size].start_ms / 1000.0
+                    next_s = max(0.0, ev.words[wi + step_size].start_ms / 1000.0 - visual_lead_s)
                     w_end = max(w_end, min(next_s, ev.end_ms / 1000.0))
                 else:
                     w_end = max(w_end, ev.end_ms / 1000.0)

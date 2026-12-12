@@ -349,13 +349,14 @@ class PipelineOrchestrator:
         if s5 is not None:
             reused_stages.append("stage5_color")
         else:
+            # Skip redundant Stage 5 MP4 encode when Stage 6 immediately renders the final graded output (2x faster swaps!)
             s5 = self.stage5.run(
                 project_id=project_id,
                 preset_name=str(target_color),
                 mood_note=color_mood_note.strip() or head.prompt,
                 variant_b_preset=None,
                 stage4_version=s4.version,
-                render_preview=True,
+                render_preview=False,
             )
 
         # Node 4: Captions & Master (stage6_captions)

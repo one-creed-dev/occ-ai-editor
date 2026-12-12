@@ -168,10 +168,18 @@ export default function StudioPage() {
       const res = await api.export1080p(selectedProjectId);
       const fullUrl = mediaUrl(res.download_url);
       if (fullUrl) {
+        const dlFilename = `${selectedProjectId}_1080p_v${res.stage6_version}.mp4`;
         setExportBanner({
           url: fullUrl,
-          label: `${selectedProjectId}_1080p_v${res.stage6_version}.mp4 (${res.resolution})`,
+          label: `${dlFilename} (${res.resolution})`,
         });
+        // Auto-trigger immediate browser download so the MP4 lands directly in Downloads!
+        const link = document.createElement("a");
+        link.href = fullUrl;
+        link.download = dlFilename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
       }
       await refreshProjectAndPreviews(selectedProjectId);
     } catch (err) {

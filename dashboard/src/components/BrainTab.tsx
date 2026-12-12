@@ -397,6 +397,29 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
                           ))}
                         </ul>
                       )}
+                      {ref.structured_signals && (
+                        <div className="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2 text-[10px] text-zinc-400">
+                          {ref.structured_signals.lighting_notes && (
+                            <div>
+                              <span className="text-amber-300 font-semibold">Lighting:</span>{" "}
+                              {ref.structured_signals.lighting_notes}
+                            </div>
+                          )}
+                          {ref.structured_signals.edit_rhythm_notes && (
+                            <div>
+                              <span className="text-amber-300 font-semibold">Edit Rhythm (v0.3):</span>{" "}
+                              {ref.structured_signals.edit_rhythm_notes}
+                            </div>
+                          )}
+                          {ref.structured_signals.tutorial_takeaways &&
+                            ref.structured_signals.tutorial_takeaways.length > 0 && (
+                              <div>
+                                <span className="text-emerald-300 font-semibold">Techniques Stored:</span>{" "}
+                                {ref.structured_signals.tutorial_takeaways.slice(0, 2).join(" · ")}
+                              </div>
+                            )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/80">

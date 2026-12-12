@@ -92,10 +92,16 @@ def extract_palette_and_color_stats(image_path: Path) -> dict[str, Any]:
     green_tint = float(np.mean(rgb[..., 1] - 0.5 * (rgb[..., 0] + rgb[..., 2])))
 
     exposure_ev = round(float(np.clip((mean_luma - 0.42) * 0.7, -0.35, 0.35)), 3)
-    contrast = round(float(np.clip(0.95 + std_luma * 1.15, 0.96, 1.32)), 3)
-    saturation = round(float(np.clip(0.55 + mean_sat * 0.95, 0.65, 1.25)), 3)
-    temp_shift = round(float(np.clip(warmth * 1.4, -0.35, 0.35)), 3)
-    tint_shift = round(float(np.clip(-green_tint * 0.8, -0.10, 0.10)), 3)
+    contrast = round(float(np.clip(0.95 + std_luma * 1.15, 0.96, 1.36)), 3)
+    # Detect monochrome / black-and-white references accurately (never floor B&W up to 0.65!)
+    if mean_sat < 0.075:
+        saturation = 0.0
+        temp_shift = 0.0
+        tint_shift = 0.0
+    else:
+        saturation = round(float(np.clip(mean_sat * 1.45, 0.15, 1.30)), 3)
+        temp_shift = round(float(np.clip(warmth * 1.4, -0.35, 0.35)), 3)
+        tint_shift = round(float(np.clip(-green_tint * 0.8, -0.10, 0.10)), 3)
     shadow_lift = round(float(np.clip((p05 - 0.06) * 0.4, -0.06, 0.05)), 3)
 
     return {

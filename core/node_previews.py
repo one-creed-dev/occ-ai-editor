@@ -1,9 +1,9 @@
-"""Fast, cached visual preview generator for DAG Node Galleries (Color Grade & Captions).
-
-Generates real portrait still previews from the active base take's mid-passage frame:
-  - Color Gallery: applies each COLOR_PRESETS `.cube` 3D LUT + S-Log3 -> Rec.709 curve via FFmpeg.
-  - Captions Gallery: composites a real lyric line from the song manifest onto the active
-    graded frame using Pillow for each CAPTION_STYLES preset + a clean uncaptioned option.
+"""Fast, cached visual preview generator for the 4-Node Composable DAG Galleries:
+  - Node 2 (Set / Background): live matted & despilled frame of Tex composited onto every 2D set.
+  - Node 3 (Color Grade): every built-in preset + Saved OCC House Look applied via real `.cube` LUT
+    onto the active composited Set + Tex frame (WYSIWYG).
+  - Node 4 (Captions & Master): word-highlighted kinetic caption previews + clean uncaptioned master
+    composited onto the active composited + graded frame.
 """
 
 from __future__ import annotations
@@ -13,7 +13,19 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from core.schemas import CaptionStyleSpec, ColorGradeSpec
+import cv2
+import numpy as np
+
+from core.matting_engine import (
+    _create_rvm_session,
+    composite_still_preview,
+    ensure_rvm_model,
+    refine_greenscreen_alpha,
+    slog3_to_neutral_rec709,
+    suppress_green_spill,
+)
+from core.schemas import CaptionStyleSpec, ColorGradeSpec, GeneratedSetAsset, SavedColorLook
+from core.set_generator import BYPASS_SET_ID
 from pipeline.stage5_color_grade import COLOR_PRESETS, bake_cube_lut, build_color_filtergraph
 from pipeline.stage6_captions_audio import CAPTION_STYLES
 
@@ -42,16 +54,16 @@ COLOR_PRESET_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 
 CAPTION_STYLE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "occ_bold_clean": (
-        "Bold Clean",
-        "Uppercase crisp bold white typography in platform safe-zone.",
+        "Bold Clean (Kinetic)",
+        "Uppercase crisp bold typography with active-word amber kinetic highlight.",
     ),
     "occ_gritty_minimal": (
-        "Gritty Minimal",
-        "Lowercase understated Helvetica Neue editorial subtitles.",
+        "Gritty Minimal (Kinetic)",
+        "Lowercase editorial Helvetica Neue with subtle active-word emphasis.",
     ),
     "occ_punchline_impact": (
-        "Punchline Impact",
-        "Heavy condensed Impact typography, punchy 3-word chunks.",
+        "Punchline Impact (Kinetic)",
+        "Heavy condensed Impact typography, 3-word punchline bursts.",
     ),
     "no_captions": (
         "No Captions (Clean Master)",
@@ -66,7 +78,6 @@ def _extract_mid_portrait_frame(video_path: Path, out_png: Path) -> Path:
     if out_png.exists() and out_png.stat().st_size > 1000:
         return out_png
 
-    # Probe duration to seek ~35% in (usually clean mid-verse performance frame)
     probe = subprocess.run(
         [
             "ffprobe",
@@ -110,24 +121,81 @@ def _extract_mid_portrait_frame(video_path: Path, out_png: Path) -> Path:
     return out_png
 
 
-def generate_color_preview_jpg(
+def ensure_single_frame_matte(
     *,
     base_frame_png: Path,
+    models_dir: Path,
+    out_fg_png: Path,
+    out_alpha_png: Path,
+    is_log: bool = True,
+    is_green_screen: bool = True,
+) -> tuple[Path, Path]:
+    """Run fast (~0.2s) single-frame RVM matte + despill for instant Set Gallery thumbnails."""
+    if out_fg_png.exists() and out_alpha_png.exists() and out_alpha_png.stat().st_size > 500:
+        return out_fg_png, out_alpha_png
+
+    bgr = cv2.imread(str(base_frame_png), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise RuntimeError(f"Could not read base frame: {base_frame_png}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    rec709 = slog3_to_neutral_rec709(rgb) if is_log else rgb
+
+    model_path = ensure_rvm_model(models_dir)
+    sess = _create_rvm_session(model_path)
+    src_tensor = np.transpose(rec709, (2, 0, 1))[None, ...]
+    rec = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
+    ds_ratio = np.array([0.5], dtype=np.float32)
+
+    # Run 2 passes to let recurrent states settle cleanly on a single frame
+    pha_out = None
+    for _ in range(2):
+        _fgr, pha_out, rec[0], rec[1], rec[2], rec[3] = sess.run(
+            None,
+            {
+                "src": src_tensor,
+                "r1i": rec[0],
+                "r2i": rec[1],
+                "r3i": rec[2],
+                "r4i": rec[3],
+                "downsample_ratio": ds_ratio,
+            },
+        )
+    assert pha_out is not None
+    alpha = refine_greenscreen_alpha(pha_out[0, 0], rec709, is_green_screen=is_green_screen)
+    fg_clean = suppress_green_spill(rec709, alpha) if is_green_screen else rec709
+
+    out_fg_png.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(
+        str(out_fg_png),
+        cv2.cvtColor(np.clip(fg_clean * 255.0 + 0.5, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR),
+    )
+    cv2.imwrite(str(out_alpha_png), np.clip(alpha * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    return out_fg_png, out_alpha_png
+
+
+def generate_color_preview_jpg(
+    *,
+    base_frame_path: Path,
     preset_name: str,
     is_log: bool,
     out_jpg: Path,
+    custom_spec: ColorGradeSpec | None = None,
 ) -> Path:
-    """Apply a preset's exact `.cube` 3D LUT + S-Log3 curve to the single portrait frame."""
+    """Apply a preset's exact `.cube` 3D LUT (+ S-Log3 curve only when raw log) to a portrait frame."""
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     if out_jpg.exists() and out_jpg.stat().st_size > 1000:
         return out_jpg
 
-    raw_params = dict(COLOR_PRESETS.get(preset_name, COLOR_PRESETS["occ_high_fashion_elusive"]))
-    spec = ColorGradeSpec(
-        preset_name=preset_name,
-        apply_slog3_to_rec709=is_log,
-        **raw_params,  # type: ignore[arg-type]
-    )
+    if custom_spec is not None:
+        spec = custom_spec.model_copy(update={"apply_slog3_to_rec709": is_log})
+    else:
+        raw_params = dict(COLOR_PRESETS.get(preset_name, COLOR_PRESETS["occ_high_fashion_elusive"]))
+        spec = ColorGradeSpec(
+            preset_name=preset_name,
+            apply_slog3_to_rec709=is_log,
+            **raw_params,  # type: ignore[arg-type]
+        )
+
     with tempfile.TemporaryDirectory(prefix="occ_colprev_") as tmp_str:
         lut_path = bake_cube_lut(spec, Path(tmp_str) / f"{preset_name}.cube", size=17)
         vf = build_color_filtergraph(baked_lut=lut_path, external_lut=None, spec=spec)
@@ -138,7 +206,7 @@ def generate_color_preview_jpg(
                 "-v",
                 "error",
                 "-i",
-                str(base_frame_png),
+                str(base_frame_path),
                 "-vf",
                 vf,
                 "-q:v",
@@ -158,7 +226,7 @@ def generate_caption_preview_jpg(
     sample_text: str,
     out_jpg: Path,
 ) -> Path:
-    """Composite a real safe-zone caption preview onto the graded 360x640 portrait frame."""
+    """Composite a real word-highlighted kinetic safe-zone caption preview onto the graded frame."""
     from PIL import Image, ImageDraw, ImageFont
 
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
@@ -174,12 +242,10 @@ def generate_caption_preview_jpg(
     style_cfg = dict(CAPTION_STYLES.get(style_name, CAPTION_STYLES["occ_bold_clean"]))
     spec = CaptionStyleSpec(style_name=style_name, **style_cfg)  # type: ignore[arg-type]
 
-    # Scale font & margins proportionally from 1080x1920 -> 360x640
     scale = h / 1920.0
     font_size = max(14, int(round(spec.font_size * scale)))
     stroke_w = max(1, int(round(spec.outline_width * scale)))
 
-    font_candidates: list[str]
     if "impact" in spec.font_name.lower():
         font_candidates = [
             "/System/Library/Fonts/Supplemental/Impact.ttf",
@@ -209,33 +275,49 @@ def generate_caption_preview_jpg(
         font_obj = ImageFont.load_default()
 
     words = sample_text.strip().split()[: spec.max_words_per_chunk]
-    text = " ".join(words) or "HOW CAN I REASON"
+    if not words:
+        words = ["HOW", "CAN", "I", "REASON"]
     if spec.uppercase:
-        text = text.upper()
+        words = [wd.upper() for wd in words]
+
+    active_word_idx = min(len(words) - 1, max(0, len(words) // 2))
+    highlight_rgb = (251, 191, 36, 255) if style_name != "occ_punchline_impact" else (56, 217, 255, 255)
 
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    bbox = draw.textbbox((0, 0), text, font=font_obj, stroke_width=stroke_w)
+
+    full_text = " ".join(words)
+    bbox = draw.textbbox((0, 0), full_text, font=font_obj, stroke_width=stroke_w)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    x = max(16, (w - tw) // 2)
+    x_start = max(14, (w - tw) // 2)
     y_center = max(60, h - int(round(spec.margin_bottom_px * scale)))
     y = y_center - th // 2
 
-    pad_x, pad_y = 10, 6
+    pad_x, pad_y = 11, 7
     draw.rounded_rectangle(
-        [x - pad_x, y - pad_y, x + tw + pad_x, y + th + pad_y],
-        radius=8,
-        fill=(9, 9, 11, 165),
+        [x_start - pad_x, y - pad_y, x_start + tw + pad_x, y + th + pad_y],
+        radius=9,
+        fill=(9, 9, 11, 170),
     )
-    draw.text(
-        (x, y),
-        text,
-        font=font_obj,
-        fill=(255, 255, 255, 255),
-        stroke_width=stroke_w,
-        stroke_fill=(0, 0, 0, 255),
-    )
+
+    # Draw word-by-word with active-word kinetic highlight
+    cursor_x = x_start
+    space_w = draw.textbbox((0, 0), " ", font=font_obj, stroke_width=stroke_w)[2]
+    for idx, word in enumerate(words):
+        wb = draw.textbbox((0, 0), word, font=font_obj, stroke_width=stroke_w)
+        ww = wb[2] - wb[0]
+        color = highlight_rgb if idx == active_word_idx else (245, 245, 245, 255)
+        draw.text(
+            (cursor_x, y),
+            word,
+            font=font_obj,
+            fill=color,
+            stroke_width=stroke_w,
+            stroke_fill=(0, 0, 0, 255),
+        )
+        cursor_x += ww + max(4, space_w)
+
     composited = Image.alpha_composite(base_img, overlay).convert("RGB")
     composited.save(out_jpg, quality=90)
     return out_jpg
@@ -248,36 +330,131 @@ def build_node_previews_payload(
     clip_id: str,
     clip_filename: str,
     is_log: bool,
+    active_set_id: str,
+    available_sets: list[GeneratedSetAsset],
+    set_local_paths: dict[str, Path],
+    saved_looks: list[SavedColorLook],
     active_color_preset: str,
     active_caption_style: str,
     active_burn_captions: bool,
     active_fade_out_ms: int,
     sample_lyric: str,
-    rendered_combos: set[tuple[str, str, str, bool]],
+    rendered_combos: set[tuple[str, str, str, str, bool]],
     preview_root: Path,
+    models_dir: Path,
+    cached_mid_fg: Path | None = None,
+    cached_mid_alpha: Path | None = None,
 ) -> dict[str, Any]:
-    """Generate/load all Color & Caption visual gallery previews for a project's active base take."""
+    """Generate/load all 4-node DAG visual gallery previews for a project's active base take."""
     proj_dir = preview_root / project_id
     proj_dir.mkdir(parents=True, exist_ok=True)
 
     base_png = _extract_mid_portrait_frame(base_video_path, proj_dir / f"{clip_id}_base.png")
 
+    # Neutral Rec.709 preview for "Original Green Screen" bypass card
+    bypass_jpg = proj_dir / f"{clip_id}_set_{BYPASS_SET_ID}.jpg"
+    if not bypass_jpg.exists():
+        bgr = cv2.imread(str(base_png), cv2.IMREAD_COLOR)
+        if bgr is not None:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            rec = slog3_to_neutral_rec709(rgb) if is_log else rgb
+            cv2.imwrite(
+                str(bypass_jpg),
+                cv2.cvtColor(np.clip(rec * 255.0 + 0.5, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR),
+                [int(cv2.IMWRITE_JPEG_QUALITY), 90],
+            )
+
+    # Ensure single-frame matte for instant Set Gallery compositing
+    if cached_mid_fg and cached_mid_fg.exists() and cached_mid_alpha and cached_mid_alpha.exists():
+        fg_still, alpha_still = cached_mid_fg, cached_mid_alpha
+    else:
+        fg_still, alpha_still = ensure_single_frame_matte(
+            base_frame_png=base_png,
+            models_dir=models_dir,
+            out_fg_png=proj_dir / f"{clip_id}_mid_fg.png",
+            out_alpha_png=proj_dir / f"{clip_id}_mid_alpha.png",
+            is_log=is_log,
+            is_green_screen=True,
+        )
+
+    # NODE 2: SET / BACKGROUND GALLERY
+    set_options: list[dict[str, Any]] = [
+        {
+            "set_id": BYPASS_SET_ID,
+            "label": "Original Green Screen",
+            "description": "Unkeyed original studio footage (no background replacement).",
+            "subtle_motion": False,
+            "preview_url": f"/api/node-preview/{project_id}/{bypass_jpg.name}",
+            "active": active_set_id == BYPASS_SET_ID,
+            "cached_video": (
+                clip_id,
+                BYPASS_SET_ID,
+                active_color_preset,
+                active_caption_style,
+                active_burn_captions,
+            )
+            in rendered_combos,
+        }
+    ]
+
+    active_set_frame: Path = base_png
+    active_set_label = "Original Green Screen"
+    for s in available_sets:
+        bg_local = set_local_paths.get(s.set_id)
+        if bg_local is None or not bg_local.exists():
+            continue
+        fname = f"{clip_id}_set_{s.set_id}.jpg"
+        out_jpg = proj_dir / fname
+        if not out_jpg.exists() or out_jpg.stat().st_size < 1000:
+            composite_still_preview(
+                mid_fg_png=fg_still,
+                mid_alpha_png=alpha_still,
+                background_image_path=bg_local,
+                out_jpg=out_jpg,
+                target_size=(360, 640),
+                light_wrap_strength=s.light_wrap_strength,
+            )
+        if s.set_id == active_set_id:
+            active_set_frame = out_jpg
+            active_set_label = s.label
+        set_options.append(
+            {
+                "set_id": s.set_id,
+                "label": s.label,
+                "description": s.description,
+                "subtle_motion": s.subtle_motion,
+                "preview_url": f"/api/node-preview/{project_id}/{fname}",
+                "active": s.set_id == active_set_id,
+                "cached_video": (
+                    clip_id,
+                    s.set_id,
+                    active_color_preset,
+                    active_caption_style,
+                    active_burn_captions,
+                )
+                in rendered_combos,
+            }
+        )
+
+    # NODE 3: COLOR GRADE GALLERY (WYSIWYG on active Set + Tex frame!)
+    is_log_for_color = is_log and (active_set_id == BYPASS_SET_ID)
     color_options: list[dict[str, Any]] = []
     active_graded_jpg: Path | None = None
+
+    # Built-in presets
     for preset_name in COLOR_PRESETS:
         label, desc = COLOR_PRESET_DESCRIPTIONS.get(
             preset_name, (preset_name.replace("occ_", "").replace("_", " ").title(), "")
         )
-        fname = f"{clip_id}_color_{preset_name}.jpg"
+        fname = f"{clip_id}_{active_set_id}_color_{preset_name}.jpg"
         jpg = generate_color_preview_jpg(
-            base_frame_png=base_png,
+            base_frame_path=active_set_frame,
             preset_name=preset_name,
-            is_log=is_log,
+            is_log=is_log_for_color,
             out_jpg=proj_dir / fname,
         )
         if preset_name == active_color_preset:
             active_graded_jpg = jpg
-        is_cached = (clip_id, preset_name, active_caption_style, active_burn_captions) in rendered_combos
         color_options.append(
             {
                 "preset_name": preset_name,
@@ -285,13 +462,55 @@ def build_node_previews_payload(
                 "description": desc,
                 "preview_url": f"/api/node-preview/{project_id}/{fname}",
                 "active": preset_name == active_color_preset,
-                "cached_video": is_cached,
+                "is_saved_look": False,
+                "cached_video": (
+                    clip_id,
+                    active_set_id,
+                    preset_name,
+                    active_caption_style,
+                    active_burn_captions,
+                )
+                in rendered_combos,
+            }
+        )
+
+    # Saved OCC House Looks from OCC Brain
+    for look in saved_looks:
+        if look.look_id in COLOR_PRESETS:
+            continue
+        fname = f"{clip_id}_{active_set_id}_color_{look.look_id}.jpg"
+        jpg = generate_color_preview_jpg(
+            base_frame_path=active_set_frame,
+            preset_name=look.look_id,
+            is_log=is_log_for_color,
+            out_jpg=proj_dir / fname,
+            custom_spec=look.spec,
+        )
+        if look.look_id == active_color_preset:
+            active_graded_jpg = jpg
+        color_options.append(
+            {
+                "preset_name": look.look_id,
+                "label": look.name,
+                "description": look.description or "Saved OCC house color look",
+                "preview_url": f"/api/node-preview/{project_id}/{fname}",
+                "active": look.look_id == active_color_preset,
+                "is_saved_look": True,
+                "cached_video": (
+                    clip_id,
+                    active_set_id,
+                    look.look_id,
+                    active_caption_style,
+                    active_burn_captions,
+                )
+                in rendered_combos,
             }
         )
 
     if active_graded_jpg is None:
-        active_graded_jpg = proj_dir / f"{clip_id}_color_{next(iter(COLOR_PRESETS))}.jpg"
+        active_graded_jpg = proj_dir / f"{clip_id}_{active_set_id}_color_{next(iter(COLOR_PRESETS))}.jpg"
 
+    # NODE 4: CAPTIONS & MASTER GALLERY (Kinetic active-word preview on active Set + Grade!)
     caption_options: list[dict[str, Any]] = []
     for style_key in [*CAPTION_STYLES.keys(), "no_captions"]:
         label, desc = CAPTION_STYLE_DESCRIPTIONS.get(
@@ -299,7 +518,7 @@ def build_node_previews_payload(
         )
         burn = style_key != "no_captions"
         resolved_style = style_key if burn else active_caption_style
-        fname = f"{clip_id}_{active_color_preset}_cap_{style_key}.jpg"
+        fname = f"{clip_id}_{active_set_id}_{active_color_preset}_cap_{style_key}.jpg"
         generate_caption_preview_jpg(
             graded_frame_jpg=active_graded_jpg,
             style_name=style_key,
@@ -310,7 +529,6 @@ def build_node_previews_payload(
             (not active_burn_captions and style_key == "no_captions")
             or (active_burn_captions and style_key == active_caption_style)
         )
-        is_cached = (clip_id, active_color_preset, resolved_style, burn) in rendered_combos
         caption_options.append(
             {
                 "style_key": style_key,
@@ -320,13 +538,22 @@ def build_node_previews_payload(
                 "description": desc,
                 "preview_url": f"/api/node-preview/{project_id}/{fname}",
                 "active": is_active,
-                "cached_video": is_cached,
+                "cached_video": (
+                    clip_id,
+                    active_set_id,
+                    active_color_preset,
+                    resolved_style,
+                    burn,
+                )
+                in rendered_combos,
             }
         )
 
-    active_color_label = COLOR_PRESET_DESCRIPTIONS.get(
-        active_color_preset, (active_color_preset, "")
-    )[0]
+    saved_map = {lk.look_id: lk.name for lk in saved_looks}
+    active_color_label = (
+        saved_map.get(active_color_preset)
+        or COLOR_PRESET_DESCRIPTIONS.get(active_color_preset, (active_color_preset, ""))[0]
+    )
     active_cap_label = (
         CAPTION_STYLE_DESCRIPTIONS["no_captions"][0]
         if not active_burn_captions
@@ -338,6 +565,8 @@ def build_node_previews_payload(
         "active_recipe": {
             "clip_id": clip_id,
             "clip_filename": clip_filename,
+            "set_id": active_set_id,
+            "set_label": active_set_label,
             "color_preset": active_color_preset,
             "color_label": active_color_label,
             "caption_style": active_caption_style,
@@ -345,6 +574,7 @@ def build_node_previews_payload(
             "caption_label": active_cap_label,
             "fade_out_ms": active_fade_out_ms,
         },
+        "set_options": set_options,
         "color_options": color_options,
         "caption_options": caption_options,
     }

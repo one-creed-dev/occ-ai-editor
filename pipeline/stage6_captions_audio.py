@@ -201,66 +201,156 @@ def render_caption_overlay_pngs(
     height: int,
     output_dir: Path,
 ) -> list[tuple[Path, float, float]]:
-    """Render crisp safe-zone RGBA caption PNG overlays via Pillow (works on any FFmpeg with overlay)."""
+    """Render word-highlighted kinetic safe-zone RGBA caption PNG overlays via Pillow."""
     try:
         from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-untyped]
     except ImportError:
         return []
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Pick a bold system font on macOS/Linux with clean fallback
-    font_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Impact.ttf",
-        "/System/Library/Fonts/HelveticaNeue.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
+    # Respect style-specific typography cleanly on macOS / Linux
+    fname_lower = style.font_name.lower()
+    if "impact" in fname_lower:
+        font_candidates = [
+            "/System/Library/Fonts/Supplemental/Impact.ttf",
+            "/Library/Fonts/Impact.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    elif "helvetica" in fname_lower:
+        font_candidates = [
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    else:
+        font_candidates = [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+
+    # Scale font & margins proportionally to render resolution (reference 1080x1920)
+    scale = height / 1920.0
+    font_size = max(18, int(round(style.font_size * scale)))
+    stroke_w = max(2, int(round(style.outline_width * scale)))
+
     font_obj = None
     for fc in font_candidates:
         if Path(fc).exists():
             try:
-                font_obj = ImageFont.truetype(fc, size=style.font_size)
+                font_obj = ImageFont.truetype(fc, size=font_size)
                 break
             except Exception:
                 continue
     if font_obj is None:
         font_obj = ImageFont.load_default()
 
-    overlays: list[tuple[Path, float, float]] = []
-    safe_w = max(200, width - style.margin_left_px - style.margin_right_px)
-    y_center = max(120, height - style.margin_bottom_px)
+    highlight_rgba = (
+        (56, 217, 255, 255)
+        if style.style_name == "occ_punchline_impact"
+        else (251, 191, 36, 255)
+    )
 
-    for idx, ev in enumerate(events[:40]):
-        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        text = ev.text.strip()
-        if not text:
+    overlays: list[tuple[Path, float, float]] = []
+    margin_l = int(round(style.margin_left_px * scale))
+    margin_r = int(round(style.margin_right_px * scale))
+    safe_w = max(180, width - margin_l - margin_r)
+    y_center = max(int(round(120 * scale)), height - int(round(style.margin_bottom_px * scale)))
+
+    # Keep total PNG overlays <= 110 for fast, rock-solid FFmpeg filtergraphs
+    max_overlays = 110
+    total_word_slots = sum(max(1, len(ev.words)) for ev in events)
+    step_size = 1 if total_word_slots <= max_overlays else 2
+
+    ov_idx = 0
+    for ev in events:
+        if ov_idx >= max_overlays:
+            break
+        raw_words = [w.text.strip() for w in ev.words if w.text.strip()] if ev.words else ev.text.strip().split()
+        if not raw_words:
             continue
-        bbox = draw.textbbox((0, 0), text, font=font_obj, stroke_width=int(round(style.outline_width)))
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        x = max(style.margin_left_px, (width - tw) // 2)
-        if tw > safe_w:
-            x = style.margin_left_px
-        y = y_center - th // 2
-        # Subtle pill backdrop + crisp outlined bold typography
-        pad_x, pad_y = 22, 12
-        draw.rounded_rectangle(
-            [x - pad_x, y - pad_y, x + tw + pad_x, y + th + pad_y],
-            radius=14,
-            fill=(9, 9, 11, 155),
-        )
-        draw.text(
-            (x, y),
-            text,
-            font=font_obj,
-            fill=(255, 255, 255, 255),
-            stroke_width=max(2, int(round(style.outline_width))),
-            stroke_fill=(0, 0, 0, 255),
-        )
-        png_path = output_dir / f"cap_{idx:03d}.png"
-        img.save(png_path)
-        overlays.append((png_path, ev.start_ms / 1000.0, ev.end_ms / 1000.0))
+        display_words = [w.upper() for w in raw_words] if style.uppercase else raw_words
+
+        # Build per-word time slices (exact word timestamps if present, else uniform across event)
+        slices: list[tuple[int, float, float]] = []
+        if ev.words and len(ev.words) == len(display_words):
+            for wi in range(0, len(ev.words), step_size):
+                w_start = ev.words[wi].start_ms / 1000.0
+                end_slot = min(wi + step_size - 1, len(ev.words) - 1)
+                w_end = ev.words[end_slot].end_ms / 1000.0
+                if wi + step_size < len(ev.words):
+                    next_s = ev.words[wi + step_size].start_ms / 1000.0
+                    w_end = max(w_end, min(next_s, ev.end_ms / 1000.0))
+                else:
+                    w_end = max(w_end, ev.end_ms / 1000.0)
+                if w_end > w_start + 0.02:
+                    slices.append((wi, w_start, w_end))
+        if not slices:
+            slices = [(0, ev.start_ms / 1000.0, ev.end_ms / 1000.0)]
+
+        # Measure full line width & wrap to 2 lines if wider than safe_w
+        probe_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        probe_draw = ImageDraw.Draw(probe_img)
+        space_w = max(6, probe_draw.textbbox((0, 0), " ", font=font_obj, stroke_width=stroke_w)[2])
+        word_widths = [
+            probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[2]
+            - probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[0]
+            for wd in display_words
+        ]
+        total_w = sum(word_widths) + space_w * max(0, len(display_words) - 1)
+        if total_w > safe_w and len(display_words) >= 3:
+            split_at = len(display_words) // 2
+            lines_idx = [list(range(0, split_at)), list(range(split_at, len(display_words)))]
+        else:
+            lines_idx = [list(range(len(display_words)))]
+
+        line_h = int(round(font_size * 1.28))
+        pad_x = max(12, int(round(22 * scale)))
+        pad_y = max(7, int(round(12 * scale)))
+
+        for active_wi, s_sec, e_sec in slices:
+            if ov_idx >= max_overlays:
+                break
+            active_set = set(range(active_wi, min(active_wi + step_size, len(display_words))))
+            img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+
+            block_h = line_h * len(lines_idx)
+            max_line_w = max(
+                sum(word_widths[i] for i in ln) + space_w * max(0, len(ln) - 1)
+                for ln in lines_idx
+            )
+            bx0 = max(margin_l, (width - max_line_w) // 2)
+            by0 = y_center - block_h // 2
+
+            draw.rounded_rectangle(
+                [bx0 - pad_x, by0 - pad_y, bx0 + max_line_w + pad_x, by0 + block_h + pad_y],
+                radius=max(8, int(round(14 * scale))),
+                fill=(9, 9, 11, 168),
+            )
+
+            for li, ln in enumerate(lines_idx):
+                lw = sum(word_widths[i] for i in ln) + space_w * max(0, len(ln) - 1)
+                cx = max(margin_l, (width - lw) // 2)
+                cy = by0 + li * line_h
+                for wi in ln:
+                    fill_col = highlight_rgba if wi in active_set else (248, 248, 250, 255)
+                    draw.text(
+                        (cx, cy),
+                        display_words[wi],
+                        font=font_obj,
+                        fill=fill_col,
+                        stroke_width=stroke_w,
+                        stroke_fill=(0, 0, 0, 255),
+                    )
+                    cx += word_widths[wi] + space_w
+
+            png_path = output_dir / f"cap_{ov_idx:03d}.png"
+            img.save(png_path)
+            overlays.append((png_path, s_sec, e_sec))
+            ov_idx += 1
+
     return overlays
 
 

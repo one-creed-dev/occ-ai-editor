@@ -81,12 +81,18 @@ def render_timeline_video(
 
     cmd: list[str] = ["ffmpeg", "-y", "-v", "error"]
     clip_paths: list[Path] = []
-    for clip in timeline.clips:
-        src_path = storage.materialize_uri(clip.source_uri, cache_dir)
-        clip_paths.append(src_path)
-        s_in = max(0.0, clip.source_in_ms / 1000.0)
-        seg_dur = max((clip.source_out_ms - clip.source_in_ms) / 1000.0, 0.1)
-        cmd.extend(["-ss", f"{s_in:.3f}", "-t", f"{seg_dur:.3f}", "-i", str(src_path)])
+    # When Stage 4 has produced a matted+composited video, use it directly as the single video track!
+    if timeline.background_set and timeline.background_set.composited_video_uri:
+        comp_path = storage.materialize_uri(timeline.background_set.composited_video_uri, cache_dir)
+        clip_paths.append(comp_path)
+        cmd.extend(["-t", f"{total_dur_s:.3f}", "-i", str(comp_path)])
+    else:
+        for clip in timeline.clips:
+            src_path = storage.materialize_uri(clip.source_uri, cache_dir)
+            clip_paths.append(src_path)
+            s_in = max(0.0, clip.source_in_ms / 1000.0)
+            seg_dur = max((clip.source_out_ms - clip.source_in_ms) / 1000.0, 0.1)
+            cmd.extend(["-ss", f"{s_in:.3f}", "-t", f"{seg_dur:.3f}", "-i", str(src_path)])
 
     # Next input: exact master audio slice
     audio_input_idx = len(clip_paths)

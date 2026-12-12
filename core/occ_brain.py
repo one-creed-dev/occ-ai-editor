@@ -13,6 +13,8 @@ in local mode). NEVER deletes history:
 from __future__ import annotations
 
 import json
+import re
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -25,8 +27,11 @@ from core.gemini_client import GeminiRouter
 from core.schemas import (
     BrainFeedbackEvent,
     BrainReference,
+    ColorGradeSpec,
     OCCBrainProfile,
+    SavedColorLook,
     SlangParamMapping,
+    TexCharacterSheet,
     utc_now,
 )
 from core.storage import StorageBackend, build_storage
@@ -35,6 +40,8 @@ BRAIN_EVENTS_COLLECTION = "brain_events"
 PROFILE_KEY = "profile/taste_profile.json"
 LEXICON_KEY = "lexicon/slang_to_params.json"
 EVENTS_JSONL_KEY = "feedback_log/events.jsonl"
+TEX_SHEET_KEY = "profile/tex_character_sheet.json"
+SAVED_LOOKS_KEY = "luts/saved_looks.json"
 
 DEFAULT_SLANG_MAPPINGS: list[dict[str, Any]] = [
     {
@@ -240,6 +247,195 @@ class OCCBrain:
         refs.sort(key=lambda r: r.created_at, reverse=True)
         return refs
 
+    def add_universal_reference(
+        self,
+        *,
+        title: str,
+        why_occ_likes_it: str = "",
+        category: str = "",
+        asset_path: Path | None = None,
+        source_url: str | None = None,
+        source_type: Literal["image", "video", "url", "chat_import", "lut"] = "image",
+        conversation_context: str = "",
+        tags: list[str] | None = None,
+    ) -> BrainReference:
+        """Ingest ANY visual reference (image, video, tutorial, URL, chat import) with Gemini decomposition."""
+        from core.reference_engine import decompose_visual_reference, fetch_public_url_preview
+
+        local_asset = Path(asset_path).expanduser().resolve() if asset_path else None
+        resolved_title = title.strip()
+        extra_note = why_occ_likes_it.strip()
+
+        with tempfile.TemporaryDirectory(prefix="occ_uref_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            if local_asset is None and source_url:
+                fetched_path, fetched_title, fetch_note = fetch_public_url_preview(source_url, tmp_dir)
+                if fetched_path is not None:
+                    local_asset = fetched_path
+                if not resolved_title or resolved_title == source_url:
+                    resolved_title = fetched_title[:90]
+                if fetch_note and not extra_note:
+                    extra_note = fetch_note
+
+            decomposed = decompose_visual_reference(
+                settings=self.settings,
+                asset_path=local_asset,
+                title=resolved_title or "OCC Reference",
+                why_occ_likes_it=extra_note,
+                conversation_context=conversation_context,
+                hint_category=category,
+                gemini=self.gemini,
+            )
+            final_cat = decomposed["category"]
+            ref_id = f"{final_cat}_{uuid.uuid4().hex[:8]}"
+            asset_uri = ""
+            if local_asset is not None and local_asset.exists():
+                key = f"references/{final_cat}/{ref_id}/{local_asset.name}"
+                asset_uri = self.storage.upload_file(local_asset, self.bucket, key)
+
+            merged_tags = list(dict.fromkeys([*(tags or []), *decomposed.get("tags", [])]))
+            ref = BrainReference(
+                ref_id=ref_id,
+                category=final_cat,  # type: ignore[arg-type]
+                title=resolved_title or "OCC Reference",
+                asset_uri=asset_uri,
+                source_type=source_type,
+                source_url=source_url,
+                why_occ_likes_it=extra_note,
+                conversation_context=conversation_context,
+                extracted_descriptors=decomposed.get("extracted_descriptors", []),
+                structured_signals=decomposed.get("structured_signals", {}),
+                tags=merged_tags,
+            )
+            self.storage.put_json(
+                ref.model_dump(mode="json"),
+                self.bucket,
+                f"references/{final_cat}/{ref_id}/metadata.json",
+            )
+            return ref
+
+    def import_chat_dump(
+        self,
+        *,
+        raw_text: str,
+        max_items: int = 12,
+    ) -> list[BrainReference]:
+        """Parse an Instagram DM JSON export or plain-text link+notes dump into OCC Brain references."""
+        from core.reference_engine import parse_chat_dump
+
+        parsed = parse_chat_dump(raw_text)[:max_items]
+        created: list[BrainReference] = []
+        for item in parsed:
+            ref = self.add_universal_reference(
+                title=item["title"],
+                why_occ_likes_it=item["context"],
+                source_url=item["url"],
+                source_type="chat_import",
+                conversation_context=item["context"],
+                tags=["chat_import"],
+            )
+            created.append(ref)
+        return created
+
+    # --- Tex Character & Wardrobe Consistency Sheet ---
+    def load_tex_character_sheet(self) -> TexCharacterSheet | None:
+        if not self.storage.exists(self.bucket, TEX_SHEET_KEY):
+            return None
+        return TexCharacterSheet.model_validate(self.storage.get_json(self.bucket, TEX_SHEET_KEY))
+
+    def save_tex_character_sheet(self, sheet: TexCharacterSheet) -> TexCharacterSheet:
+        updated = sheet.model_copy(update={"updated_at": utc_now()})
+        self.storage.put_json(updated.model_dump(mode="json"), self.bucket, TEX_SHEET_KEY)
+        return updated
+
+    # --- Saved OCC House Color Palette & Monitor `.cube` LUTs ---
+    def list_saved_looks(self) -> list[SavedColorLook]:
+        if not self.storage.exists(self.bucket, SAVED_LOOKS_KEY):
+            return []
+        raw = self.storage.get_json(self.bucket, SAVED_LOOKS_KEY)
+        looks = [SavedColorLook.model_validate(item) for item in raw.get("looks", [])]
+        looks.sort(key=lambda lk: lk.created_at, reverse=True)
+        return looks
+
+    def get_saved_look(self, look_id: str) -> SavedColorLook | None:
+        return next((lk for lk in self.list_saved_looks() if lk.look_id == look_id), None)
+
+    def save_color_look(
+        self,
+        *,
+        name: str,
+        spec: ColorGradeSpec,
+        description: str = "",
+        source_ref_id: str | None = None,
+        look_id: str | None = None,
+    ) -> SavedColorLook:
+        """Persist a custom OCC house color look AND bake downloadable 33x33x33 Rec.709 & S-Log3 `.cube` LUTs."""
+        from core.reference_engine import bake_dual_monitor_cube_luts
+
+        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:32] or "custom_look"
+        resolved_id = look_id or f"occ_saved_{slug}_{uuid.uuid4().hex[:5]}"
+        clean_spec = spec.model_copy(update={"preset_name": resolved_id})
+
+        with tempfile.TemporaryDirectory(prefix="occ_lut_bake_") as tmp_str:
+            rec_path, slog_path = bake_dual_monitor_cube_luts(
+                spec=clean_spec,
+                output_dir=Path(tmp_str),
+                look_id=resolved_id,
+                size=33,
+            )
+            rec_uri = self.storage.upload_file(rec_path, self.bucket, f"luts/{resolved_id}/{rec_path.name}")
+            slog_uri = self.storage.upload_file(slog_path, self.bucket, f"luts/{resolved_id}/{slog_path.name}")
+
+        look = SavedColorLook(
+            look_id=resolved_id,
+            name=name.strip(),
+            description=description.strip(),
+            spec=clean_spec,
+            source_ref_id=source_ref_id,
+            rec709_cube_uri=rec_uri,
+            slog3_cube_uri=slog_uri,
+        )
+        existing = [lk for lk in self.list_saved_looks() if lk.look_id != resolved_id]
+        existing.append(look)
+        self.storage.put_json(
+            {"looks": [lk.model_dump(mode="json") for lk in existing]},
+            self.bucket,
+            SAVED_LOOKS_KEY,
+        )
+        return look
+
+    def create_look_from_reference(
+        self,
+        *,
+        ref_id: str,
+        look_name: str | None = None,
+    ) -> SavedColorLook:
+        """Synthesize a SavedColorLook (with 33x33x33 monitor `.cube` LUTs) from an OCC Brain reference."""
+        ref = next((r for r in self.list_references() if r.ref_id == ref_id), None)
+        if ref is None:
+            raise FileNotFoundError(f"Reference '{ref_id}' not found in OCC Brain.")
+
+        targets = dict((ref.structured_signals or {}).get("color_targets") or {})
+        if not targets:
+            targets = {
+                "exposure_ev": 0.0,
+                "contrast": 1.14,
+                "saturation": 0.88,
+                "temperature_shift": -0.05,
+                "tint_shift": 0.0,
+                "shadow_lift": -0.025,
+                "highlight_rolloff": 0.92,
+                "grain_strength": 5.0,
+                "vignette": 0.20,
+            }
+        spec = ColorGradeSpec.model_validate({"preset_name": "ref_matched", **targets})
+        return self.save_color_look(
+            name=look_name or f"Match: {ref.title[:36]}",
+            spec=spec,
+            description=ref.why_occ_likes_it or f"Color-matched from OCC Brain reference '{ref.title}'.",
+            source_ref_id=ref.ref_id,
+        )
+
     def resolve_prompt_deltas(self, prompt_or_notes: str, stage: str) -> dict[str, Any]:
         """Match casual OCC phrases in a prompt/note against the slang-to-param lexicon."""
         lower = prompt_or_notes.lower()
@@ -359,11 +555,14 @@ class OCCBrain:
         return events[:limit]
 
     def get_summary(self) -> dict[str, Any]:
+        sheet = self.load_tex_character_sheet()
         return {
             "profile": self.load_profile().model_dump(mode="json"),
             "lexicon": [e.model_dump(mode="json") for e in self.load_lexicon()],
             "references": [r.model_dump(mode="json") for r in self.list_references()],
             "recent_feedback": [e.model_dump(mode="json") for e in self.list_feedback_events(25)],
+            "tex_character_sheet": sheet.model_dump(mode="json") if sheet else None,
+            "saved_looks": [lk.model_dump(mode="json") for lk in self.list_saved_looks()],
         }
 
     def _translate_feedback(

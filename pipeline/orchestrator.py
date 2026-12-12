@@ -7,6 +7,7 @@ from typing import Any, Literal
 from core.config import OCCSettings
 from core.occ_brain import OCCBrain
 from core.schemas import StageSnapshot
+from core.set_generator import BYPASS_SET_ID, SetLibraryService
 from core.storage import StorageBackend, build_storage
 from core.versioning import StageName, StageVersionManager
 from pipeline.stage1_song_library import SongLibraryService
@@ -29,6 +30,7 @@ class PipelineOrchestrator:
         self.storage = storage or build_storage(settings)
         self.brain = OCCBrain(settings, storage=self.storage)
         self.versioning = StageVersionManager(settings, storage=self.storage)
+        self.set_library = SetLibraryService(settings, storage=self.storage)
         self.stage1 = SongLibraryService(settings, storage=self.storage)
         self.stage2 = FootageCatalogService(
             settings, storage=self.storage, song_service=self.stage1
@@ -46,6 +48,7 @@ class PipelineOrchestrator:
             storage=self.storage,
             versioning=self.versioning,
             brain=self.brain,
+            set_library=self.set_library,
         )
         self.stage5 = Stage5ColorGradeService(
             settings,
@@ -226,13 +229,14 @@ class PipelineOrchestrator:
         *,
         project_id: str,
         clip_id: str | None = None,
+        set_id: str | None = None,
         color_preset: str | None = None,
         caption_style: str | None = None,
         burn_captions: bool | None = None,
         fade_out_ms: int | None = None,
         color_mood_note: str = "",
     ) -> dict[str, Any]:
-        """Compose a 3-node DAG `(Base Take -> Color Grade -> Captions & Master)`.
+        """Compose a 4-node DAG `(Base Take -> Set/Background -> Color Grade -> Captions & Master)`.
 
         Freezes every axis that wasn't changed, reuses any already-rendered immutable
         node snapshots for instant switching, and renders only the minimal downstream
@@ -255,12 +259,20 @@ class PipelineOrchestrator:
             return self.versioning.get_snapshot(project_id, st, v) if v else None
 
         cur_s3 = _active_snap("stage3_rough")
+        cur_s4 = _active_snap("stage4_fine")
         cur_s5 = _active_snap("stage5_color")
         cur_s6 = _active_snap("stage6_captions")
 
         target_clip_id = clip_id or (cur_s3.params.get("primary_clip_id") if cur_s3 else None)
-        target_color = color_preset or (cur_s5.params.get("preset_name") if cur_s5 else "occ_high_fashion_elusive")
-        target_cap_style = caption_style or (cur_s6.params.get("caption_style_name") if cur_s6 else "occ_bold_clean")
+        target_set_id = set_id or (
+            str(cur_s4.params.get("set_id") or BYPASS_SET_ID) if cur_s4 else BYPASS_SET_ID
+        )
+        target_color = color_preset or (
+            cur_s5.params.get("preset_name") if cur_s5 else "occ_high_fashion_elusive"
+        )
+        target_cap_style = caption_style or (
+            cur_s6.params.get("caption_style_name") if cur_s6 else "occ_bold_clean"
+        )
         target_burn = (
             burn_captions
             if burn_captions is not None
@@ -298,22 +310,27 @@ class PipelineOrchestrator:
                 render_preview=True,
             )
 
-        # Internal passthrough node (stage4_fine)
+        # Node 2: Set / Background Matting & Compositing (stage4_fine)
         s4 = next(
             (
                 s
                 for s in reversed(_all_snaps("stage4_fine"))
                 if (s.parent_ref or {}).get("stage") == "stage3_rough"
                 and (s.parent_ref or {}).get("version") == s3.version
+                and str(s.params.get("set_id") or BYPASS_SET_ID) == target_set_id
             ),
             None,
         )
         if s4 is not None:
             reused_stages.append("stage4_fine")
         else:
-            s4 = self.stage4.run(project_id=project_id, stage3_version=s3.version)
+            s4 = self.stage4.run(
+                project_id=project_id,
+                stage3_version=s3.version,
+                set_id=target_set_id,
+            )
 
-        # Node 2: Color Grade (stage5_color)
+        # Node 3: Color Grade (stage5_color)
         s5 = (
             None
             if color_mood_note.strip()
@@ -341,7 +358,7 @@ class PipelineOrchestrator:
                 render_preview=True,
             )
 
-        # Node 3: Captions & Master (stage6_captions)
+        # Node 4: Captions & Master (stage6_captions)
         s6 = next(
             (
                 s
@@ -379,4 +396,32 @@ class PipelineOrchestrator:
                 "stage5_color": s5.version,
                 "stage6_captions": s6.version,
             },
+        }
+
+    def export_1080p_master(self, *, project_id: str) -> dict[str, Any]:
+        """Render a full-resolution 1080x1920 release master of the active 4-node DAG recipe."""
+        head = self.versioning.get_head(project_id)
+        if head is None:
+            raise FileNotFoundError(f"Project '{project_id}' not found.")
+
+        s5_ver = head.active_versions.get("stage5_color")
+        s6_ver = head.active_versions.get("stage6_captions")
+        s6_cur = self.versioning.get_snapshot(project_id, "stage6_captions", s6_ver) if s6_ver else None
+        if s5_ver is None:
+            raise FileNotFoundError(f"No active stage5_color snapshot for '{project_id}'.")
+
+        s6_full = self.stage6.run(
+            project_id=project_id,
+            caption_style_name=(s6_cur.params.get("caption_style_name") if s6_cur else "occ_bold_clean"),
+            burn_captions=bool(s6_cur.params.get("burn_captions", True)) if s6_cur else True,
+            fade_out_ms=int(s6_cur.params.get("fade_out_ms", 1200)) if s6_cur else 1200,
+            stage5_version=s5_ver,
+            export_dual_audio=False,
+            full_resolution=True,
+        )
+        return {
+            "project_id": project_id,
+            "stage6_version": s6_full.version,
+            "final_clean_uri": s6_full.final_clean_uri,
+            "resolution": "1080x1920",
         }

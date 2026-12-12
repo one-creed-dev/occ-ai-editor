@@ -1,0 +1,33 @@
+# Cloud Run Jobs (L4 GPU) worker image for high-throughput RVM green-screen matting.
+# Zero idle cost: deploy with `scripts/deploy_matting_job.sh` only when offloading heavy 4K batches.
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    OCC_STORAGE_MODE=gcs
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip ffmpeg curl ca-certificates libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml /app/
+COPY core /app/core
+COPY pipeline /app/pipeline
+COPY scripts/matting_worker.py /app/scripts/matting_worker.py
+
+RUN pip3 install --no-cache-dir \
+    onnxruntime-gpu \
+    opencv-python-headless \
+    numpy \
+    pydantic \
+    pydantic-settings \
+    google-cloud-storage \
+    google-cloud-firestore
+
+# Pre-bake RVM weights into the container so Cloud Run Jobs start instantaneously
+RUN mkdir -p /app/.occ_workspace/models && \
+    curl -fSL -o /app/.occ_workspace/models/rvm_mobilenetv3_fp32.onnx \
+    "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
+
+ENTRYPOINT ["python3", "/app/scripts/matting_worker.py"]

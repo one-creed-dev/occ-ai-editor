@@ -404,10 +404,18 @@ class Stage5ColorGradeService:
             base_dict.update(COLOR_PRESETS[preset_name])
             base_dict["preset_name"] = preset_name
         elif preset_name:
-            base_dict["preset_name"] = preset_name
+            saved_look = self.brain.get_saved_look(preset_name)
+            if saved_look is not None:
+                base_dict.update(saved_look.spec.model_dump(mode="json"))
+                base_dict["preset_name"] = saved_look.look_id
+            else:
+                base_dict["preset_name"] = preset_name
 
-        # Auto-enable S-Log3 -> Rec.709 when any source clip was flagged as flat log footage
-        has_log = any(c.is_log_profile for c in upstream_tl.clips)
+        # Auto-enable S-Log3 -> Rec.709 ONLY when source footage is raw log and NOT already normalized by Stage 4 matting
+        already_normalized = bool(
+            upstream_tl.background_set and upstream_tl.background_set.normalized_rec709
+        )
+        has_log = (not already_normalized) and any(c.is_log_profile for c in upstream_tl.clips)
         base_dict["apply_slog3_to_rec709"] = has_log
 
         # Apply matched OCC Brain slang deltas (e.g. "more gritty", "colder")

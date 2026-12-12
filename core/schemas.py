@@ -338,6 +338,34 @@ class AudioMixSpec(BaseModel):
     sfx_accent_timestamps_ms: list[int] = Field(default_factory=list)
 
 
+class BackgroundSetSpec(BaseModel):
+    """Stage 4 green-screen matting & 2D background set composite configuration."""
+
+    set_id: str = "bypass_greenscreen"
+    label: str = "Original Green Screen"
+    asset_uri: str | None = None
+    subtle_motion: bool = False
+    light_wrap_strength: float = Field(default=0.22, ge=0.0, le=1.0)
+    matte_key: str | None = None
+    composited_video_uri: str | None = None
+    normalized_rec709: bool = False
+
+
+class GeneratedSetAsset(BaseModel):
+    """Reusable 2D generative/curated studio set stored in OCC Brain."""
+
+    set_id: str
+    label: str
+    description: str = ""
+    prompt: str = ""
+    asset_uri: str
+    subtle_motion: bool = False
+    light_wrap_strength: float = Field(default=0.22, ge=0.0, le=1.0)
+    style_tags: list[str] = Field(default_factory=list)
+    model_used: str = "gemini-2.5-flash-image"
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class EditTimeline(BaseModel):
     schema_version: str = "1.0"
     project_id: str
@@ -354,6 +382,7 @@ class EditTimeline(BaseModel):
     window_end_ms: int = Field(ge=0)
     cut_style: Literal["single_take", "multi_angle", "energy_cuts"] = "single_take"
     clips: list[TimelineClip] = Field(default_factory=list)
+    background_set: BackgroundSetSpec | None = None
     color: ColorGradeSpec | None = None
     caption_style: CaptionStyleSpec | None = None
     captions: list[CaptionEvent] = Field(default_factory=list)
@@ -449,12 +478,58 @@ class ProjectHead(BaseModel):
 
 class BrainReference(BaseModel):
     ref_id: str
-    category: Literal["color", "pacing", "typography", "moodboard", "lut"]
+    category: Literal[
+        "color_grade",
+        "set_design",
+        "lighting",
+        "framing",
+        "captions",
+        "edit_rhythm",
+        "tutorial",
+        "tex_character",
+        "color",
+        "pacing",
+        "typography",
+        "moodboard",
+        "lut",
+    ] = "moodboard"
     title: str
-    asset_uri: str
+    asset_uri: str = ""
+    source_type: Literal["image", "video", "url", "chat_import", "lut"] = "image"
+    source_url: str | None = None
     why_occ_likes_it: str = ""
+    conversation_context: str = ""
     extracted_descriptors: list[str] = Field(default_factory=list)
+    structured_signals: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class TexCharacterSheet(BaseModel):
+    """Consistent character, wardrobe, framing & lighting sheet for Tex across shoots and sets."""
+
+    artist_name: str = "Tex"
+    brand: str = "One Creed Collective (OCC)"
+    summary: str = ""
+    appearance_and_wardrobe: list[str] = Field(default_factory=list)
+    lighting_profile: list[str] = Field(default_factory=list)
+    framing_and_eyeline_rules: list[str] = Field(default_factory=list)
+    skin_tone_and_grading_notes: list[str] = Field(default_factory=list)
+    reference_clip_ids: list[str] = Field(default_factory=list)
+    keyframe_uris: list[str] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class SavedColorLook(BaseModel):
+    """Saved OCC house color look with downloadable 33x33x33 Rec.709 and S-Log3 monitor .cube LUTs."""
+
+    look_id: str
+    name: str
+    description: str = ""
+    spec: ColorGradeSpec
+    source_ref_id: str | None = None
+    rec709_cube_uri: str | None = None
+    slog3_cube_uri: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
 

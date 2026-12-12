@@ -6,10 +6,11 @@ Runs locally on port 8000 for the Next.js dashboard and is Cloud Run-ready.
 from __future__ import annotations
 
 import mimetypes
+import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -17,7 +18,9 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings, get_settings
 from core.media_engine import transcode_proxy
 from core.node_previews import build_node_previews_payload
-from core.schemas import FootageCatalogItem
+from core.reference_engine import bake_dual_monitor_cube_luts
+from core.schemas import ColorGradeSpec, FootageCatalogItem
+from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
@@ -63,11 +66,40 @@ class RerunStageRequest(BaseModel):
 
 class ComposeDagRequest(BaseModel):
     clip_id: str | None = None
+    set_id: str | None = None
     color_preset: str | None = None
     caption_style: str | None = None
     burn_captions: bool | None = None
     fade_out_ms: int | None = None
     color_mood_note: str = ""
+
+
+class GenerateSetRequest(BaseModel):
+    label: str
+    prompt: str
+    description: str = ""
+    subtle_motion: bool = True
+    light_wrap_strength: float = 0.22
+
+
+class ReferenceUrlRequest(BaseModel):
+    url: str
+    title: str = ""
+    why_occ_likes_it: str = ""
+    category: str = ""
+
+
+class ChatImportRequest(BaseModel):
+    raw_text: str
+    max_items: int = 12
+
+
+class SaveLookRequest(BaseModel):
+    name: str
+    description: str = ""
+    project_id: str | None = None
+    preset_name: str | None = None
+    overrides: dict[str, Any] | None = None
 
 
 class FeedbackRequest(BaseModel):
@@ -421,12 +453,13 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     @app.post("/api/projects/{project_id}/compose")
     def compose_dag(project_id: str, body: ComposeDagRequest) -> dict[str, Any]:
-        """Swap ONE node in the DAG `(Base Take -> Color Grade -> Captions & Master)`,
+        """Swap ONE node in the 4-node DAG `(Base Take -> Set/Background -> Color Grade -> Captions & Master)`,
         freezing all other nodes and reusing cached snapshots whenever available."""
         try:
             res = get_orch().compose_dag(
                 project_id=project_id,
                 clip_id=body.clip_id,
+                set_id=body.set_id,
                 color_preset=body.color_preset,
                 caption_style=body.caption_style,
                 burn_captions=body.burn_captions,
@@ -441,9 +474,48 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/export-1080p")
+    def export_1080p(project_id: str) -> dict[str, Any]:
+        """Render and return a downloadable full-resolution 1080x1920 master of the active DAG recipe."""
+        try:
+            res = get_orch().export_1080p_master(project_id=project_id)
+            res["download_url"] = uri_to_media_url(res.get("final_clean_uri"))
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sets")
+    def list_sets() -> list[dict[str, Any]]:
+        orch = get_orch()
+        sets = orch.set_library.list_sets()
+        out = []
+        for s in sets:
+            d = s.model_dump(mode="json")
+            d["asset_url"] = uri_to_media_url(s.asset_uri)
+            out.append(d)
+        return out
+
+    @app.post("/api/sets/generate")
+    def generate_set(body: GenerateSetRequest) -> dict[str, Any]:
+        try:
+            asset = get_orch().set_library.create_or_regenerate_set(
+                label=body.label,
+                prompt=body.prompt,
+                description=body.description,
+                subtle_motion=body.subtle_motion,
+                light_wrap_strength=body.light_wrap_strength,
+            )
+            d = asset.model_dump(mode="json")
+            d["asset_url"] = uri_to_media_url(asset.asset_uri)
+            return d
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/node-previews")
     def get_node_previews(project_id: str) -> dict[str, Any]:
-        """Return cached visual gallery thumbnails for Color Grade & Captions on the active base take."""
+        """Return cached visual gallery thumbnails for Set/Background, Color Grade & Captions."""
         orch = get_orch()
         try:
             detail = orch.versioning.get_project_detail(project_id)
@@ -460,6 +532,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             return next((s for s in stages.get(stage_name, []) if s.get("version") == ver), None)
 
         s3 = _find_snap("stage3_rough", active.get("stage3_rough"))
+        s4 = _find_snap("stage4_fine", active.get("stage4_fine"))
         s5 = _find_snap("stage5_color", active.get("stage5_color"))
         s6 = _find_snap("stage6_captions", active.get("stage6_captions"))
         if not s3:
@@ -467,13 +540,14 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
         clip_id = str(s3.get("params", {}).get("primary_clip_id") or "")
         clip_filename = str(s3.get("params", {}).get("primary_filename") or clip_id)
+        active_set_id = str((s4 or {}).get("params", {}).get("set_id") or BYPASS_SET_ID)
         active_color = str((s5 or {}).get("params", {}).get("preset_name") or "occ_high_fashion_elusive")
         active_cap = str((s6 or {}).get("params", {}).get("caption_style_name") or "occ_bold_clean")
         active_burn = bool((s6 or {}).get("params", {}).get("burn_captions", True))
         active_fade = int((s6 or {}).get("params", {}).get("fade_out_ms", 1200))
 
-        # Collect already-rendered (clip_id, color_preset, caption_style, burn_captions) combos
-        rendered_combos: set[tuple[str, str, str, bool]] = set()
+        # Collect already-rendered 4-node combos: (clip_id, set_id, color_preset, caption_style, burn_captions)
+        rendered_combos: set[tuple[str, str, str, str, bool]] = set()
         for snap6 in stages.get("stage6_captions", []):
             p5_ref = snap6.get("parent_ref") or {}
             snap5 = _find_snap("stage5_color", p5_ref.get("version")) if p5_ref.get("stage") == "stage5_color" else None
@@ -485,14 +559,15 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 rendered_combos.add(
                     (
                         str(snap3.get("params", {}).get("primary_clip_id") or ""),
+                        str((snap4 or {}).get("params", {}).get("set_id") or BYPASS_SET_ID),
                         str(snap5.get("params", {}).get("preset_name") or ""),
                         str(snap6.get("params", {}).get("caption_style_name") or ""),
                         bool(snap6.get("params", {}).get("burn_captions", True)),
                     )
                 )
 
-        # Locate fast local video source for extracting the base portrait frame
         cache_dir = cfg.workspace_dir.resolve() / "cache"
+        models_dir = cfg.workspace_dir.resolve() / "models"
         base_video: Path | None = None
         if s3.get("preview_uri"):
             try:
@@ -506,13 +581,11 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         if base_video is None:
             raise HTTPException(status_code=404, detail="Base take video not available for preview.")
 
-        # Detect S-Log3 from footage catalog item (default True for Sony S-Log3 shoot)
         is_log = True
         doc = orch.stage2.catalog.get(FOOTAGE_COLLECTION, clip_id) if clip_id else None
         if doc:
             is_log = bool(FootageCatalogItem.model_validate(doc).signal_metrics.is_log_profile)
 
-        # Grab a real lyric line from this reel window for accurate caption preview
         sample_lyric = "DOWN NOW IT'S UPWARD FORWARD"
         try:
             manifest = orch.stage1.load_manifest(head["song_id"])
@@ -528,12 +601,35 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception:
             pass
 
+        # Materialize available 2D sets from OCC Brain for live Set Gallery compositing
+        available_sets = orch.set_library.list_sets()
+        set_local_paths: dict[str, Path] = {}
+        for s_asset in available_sets:
+            try:
+                set_local_paths[s_asset.set_id] = orch.storage.materialize_uri(s_asset.asset_uri, cache_dir)
+            except Exception:
+                continue
+
+        # Reuse cached full-video matte mid-frame if already computed for this take
+        matte_key = orch.stage4.matte_cache_key(
+            clip_id=clip_id,
+            window_start_ms=int(head.get("window_start_ms", 0)),
+            window_end_ms=int(head.get("window_end_ms", 0)),
+            height=720,
+        )
+        cached_mid_fg = cache_dir / "mattes" / matte_key / "mid_fg.png"
+        cached_mid_alpha = cache_dir / "mattes" / matte_key / "mid_alpha.png"
+
         return build_node_previews_payload(
             project_id=project_id,
             base_video_path=base_video,
             clip_id=clip_id,
             clip_filename=clip_filename,
             is_log=is_log,
+            active_set_id=active_set_id,
+            available_sets=available_sets,
+            set_local_paths=set_local_paths,
+            saved_looks=orch.brain.list_saved_looks(),
             active_color_preset=active_color,
             active_caption_style=active_cap,
             active_burn_captions=active_burn,
@@ -541,6 +637,9 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             sample_lyric=sample_lyric,
             rendered_combos=rendered_combos,
             preview_root=cache_dir / "node_previews",
+            models_dir=models_dir,
+            cached_mid_fg=cached_mid_fg if cached_mid_fg.exists() else None,
+            cached_mid_alpha=cached_mid_alpha if cached_mid_alpha.exists() else None,
         )
 
     @app.get("/api/node-preview/{project_id}/{filename}")
@@ -552,13 +651,148 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Preview image not found.")
         return FileResponse(path=path, media_type="image/jpeg")
 
-    # --- OCC Brain ---
+    # --- OCC Brain (Universal Reference Library, Tex Sheet, Saved Looks & Monitor .cube LUTs) ---
     @app.get("/api/brain")
     def get_brain() -> dict[str, Any]:
         summary = get_orch().brain.get_summary()
         for ref in summary["references"]:
             ref["asset_url"] = uri_to_media_url(ref.get("asset_uri"))
+        sheet = summary.get("tex_character_sheet")
+        if isinstance(sheet, dict):
+            sheet["keyframe_urls"] = [uri_to_media_url(u) for u in sheet.get("keyframe_uris", [])]
+        for lk in summary.get("saved_looks", []):
+            lk["rec709_cube_url"] = f"/api/brain/luts/{lk['look_id']}/download?format=rec709"
+            lk["slog3_cube_url"] = f"/api/brain/luts/{lk['look_id']}/download?format=slog3"
         return summary
+
+    @app.post("/api/brain/references/upload")
+    async def upload_brain_reference(
+        file: Annotated[UploadFile, File(...)],
+        title: Annotated[str, Form()] = "",
+        why_occ_likes_it: Annotated[str, Form()] = "",
+        category: Annotated[str, Form()] = "",
+    ) -> dict[str, Any]:
+        """Upload an image, video clip, or screen-recorded tutorial directly into OCC Brain."""
+        try:
+            suffix = Path(file.filename or "ref.png").suffix or ".png"
+            is_vid = suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"}
+            with tempfile.TemporaryDirectory(prefix="occ_upref_") as tmp_str:
+                tmp_path = Path(tmp_str) / (file.filename or f"upload{suffix}")
+                tmp_path.write_bytes(await file.read())
+                ref = get_orch().brain.add_universal_reference(
+                    title=title or Path(file.filename or "Reference").stem,
+                    why_occ_likes_it=why_occ_likes_it,
+                    category=category,
+                    asset_path=tmp_path,
+                    source_type="video" if is_vid else "image",
+                )
+            return {"reference": ref.model_dump(mode="json"), "brain": get_brain()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/brain/references/url")
+    def add_brain_reference_url(body: ReferenceUrlRequest) -> dict[str, Any]:
+        try:
+            ref = get_orch().brain.add_universal_reference(
+                title=body.title or body.url,
+                why_occ_likes_it=body.why_occ_likes_it,
+                category=body.category,
+                source_url=body.url,
+                source_type="url",
+            )
+            return {"reference": ref.model_dump(mode="json"), "brain": get_brain()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/brain/references/chat-import")
+    def import_brain_chat_dump(body: ChatImportRequest) -> dict[str, Any]:
+        try:
+            refs = get_orch().brain.import_chat_dump(raw_text=body.raw_text, max_items=body.max_items)
+            return {
+                "imported_count": len(refs),
+                "references": [r.model_dump(mode="json") for r in refs],
+                "brain": get_brain(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/brain/looks/save")
+    def save_brain_color_look(body: SaveLookRequest) -> dict[str, Any]:
+        """Save a studio color look into OCC's permanent House Palette with 33x33x33 monitor .cube LUTs."""
+        orch = get_orch()
+        try:
+            spec_dict: dict[str, Any] = {}
+            if body.project_id:
+                s5_tl = orch.versioning.get_timeline(body.project_id, "stage5_color")
+                if s5_tl and s5_tl.color:
+                    spec_dict = s5_tl.color.model_dump(mode="json")
+            if not spec_dict and body.preset_name and body.preset_name in COLOR_PRESETS:
+                spec_dict = {"preset_name": body.preset_name, **COLOR_PRESETS[body.preset_name]}
+            if not spec_dict:
+                spec_dict = {"preset_name": "occ_custom", **COLOR_PRESETS["occ_high_fashion_elusive"]}
+            if body.overrides:
+                spec_dict.update(body.overrides)
+            spec = ColorGradeSpec.model_validate(spec_dict)
+            look = orch.brain.save_color_look(
+                name=body.name,
+                spec=spec,
+                description=body.description,
+            )
+            return {"look": look.model_dump(mode="json"), "brain": get_brain()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/brain/looks/from-reference/{ref_id}")
+    def create_look_from_brain_reference(ref_id: str) -> dict[str, Any]:
+        try:
+            look = get_orch().brain.create_look_from_reference(ref_id=ref_id)
+            return {"look": look.model_dump(mode="json"), "brain": get_brain()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/brain/luts/{preset_or_look_id}/download")
+    def download_monitor_cube_lut(
+        preset_or_look_id: str,
+        format: Literal["rec709", "slog3"] = "slog3",
+    ) -> FileResponse:
+        """Download a standard 33x33x33 Adobe `.cube` file (Rec.709 or Sony S-Log3 Camera Monitor)."""
+        orch = get_orch()
+        cache_dir = cfg.workspace_dir.resolve() / "cache" / "monitor_luts"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        saved = orch.brain.get_saved_look(preset_or_look_id)
+        if saved is not None:
+            uri = saved.slog3_cube_uri if format == "slog3" else saved.rec709_cube_uri
+            if uri:
+                local_path = orch.storage.materialize_uri(uri, cfg.workspace_dir.resolve() / "cache")
+                return FileResponse(
+                    path=local_path,
+                    media_type="text/plain",
+                    filename=f"{preset_or_look_id}_{format}.cube",
+                )
+            spec = saved.spec
+        elif preset_or_look_id in COLOR_PRESETS:
+            spec = ColorGradeSpec(
+                preset_name=preset_or_look_id,
+                **COLOR_PRESETS[preset_or_look_id],  # type: ignore[arg-type]
+            )
+        else:
+            raise HTTPException(status_code=404, detail=f"Look '{preset_or_look_id}' not found.")
+
+        rec_path, slog_path = bake_dual_monitor_cube_luts(
+            spec=spec,
+            output_dir=cache_dir,
+            look_id=preset_or_look_id,
+            size=33,
+        )
+        chosen = slog_path if format == "slog3" else rec_path
+        return FileResponse(
+            path=chosen,
+            media_type="text/plain",
+            filename=f"{preset_or_look_id}_{format}.cube",
+        )
 
     @app.post("/api/brain/feedback")
     def submit_feedback(body: FeedbackRequest) -> dict[str, Any]:

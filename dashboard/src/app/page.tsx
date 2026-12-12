@@ -48,7 +48,7 @@ export default function StudioPage() {
   const [newPrompt, setNewPrompt] = useState(
     "Clean continuous single take, elusive high-fashion vibe, exact timestamp linger until next word"
   );
-  const [newColorA, setNewColorA] = useState("occ_high_fashion_elusive");
+  const [newColorA, setNewColorA] = useState("french_nocturne_35mm");
   const [newFadeOut, setNewFadeOut] = useState(1200);
   const [runningEdit, setRunningEdit] = useState(false);
 
@@ -221,7 +221,7 @@ export default function StudioPage() {
       const res = await api.saveBrainLook({
         name,
         project_id: selectedProjectId,
-        preset_name: nodePreviews?.active_recipe.color_preset || "occ_high_fashion_elusive",
+        preset_name: nodePreviews?.active_recipe.color_preset || "french_nocturne_35mm",
       });
       setBrain(res.brain);
       const prev = await api.nodePreviews(selectedProjectId).catch(() => null);

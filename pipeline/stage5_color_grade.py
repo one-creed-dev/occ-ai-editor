@@ -12,9 +12,14 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-import numpy as np
 from pydantic import BaseModel, Field
 
+from core.cinema_di import (
+    COLOR_ENGINE_VERSION,
+    FRENCH_CINEMA_PRESETS,
+    bake_cinema_di_cube_lut,
+    resolve_french_preset,
+)
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.media_engine import compute_clip_signal_metrics, extract_keyframes
@@ -29,64 +34,13 @@ from core.schemas import (
 )
 from core.storage import StorageBackend, build_storage
 from core.versioning import StageVersionManager
+from nodes.color_grade.qc import run_colorist_fiend_review_loop
 from pipeline.stage3_rough_cut import render_timeline_video
 
+# Clean French Cinematography baseline presets (5 distinct 35mm DI styles)
 COLOR_PRESETS: dict[str, dict[str, object]] = {
-    "occ_high_fashion_elusive": {
-        "exposure_ev": 0.02,
-        "contrast": 1.14,
-        "saturation": 0.84,
-        "temperature_shift": -0.06,
-        "tint_shift": 0.0,
-        "shadow_lift": -0.025,
-        "highlight_rolloff": 0.90,
-        "grain_strength": 4.0,
-        "vignette": 0.22,
-    },
-    "occ_gritty_clean": {
-        "exposure_ev": 0.05,
-        "contrast": 1.12,
-        "saturation": 0.92,
-        "temperature_shift": -0.04,
-        "tint_shift": 0.0,
-        "shadow_lift": -0.02,
-        "highlight_rolloff": 0.94,
-        "grain_strength": 6.0,
-        "vignette": 0.18,
-    },
-    "occ_cold_night": {
-        "exposure_ev": -0.05,
-        "contrast": 1.18,
-        "saturation": 0.85,
-        "temperature_shift": -0.22,
-        "tint_shift": -0.03,
-        "shadow_lift": -0.03,
-        "highlight_rolloff": 0.92,
-        "grain_strength": 8.0,
-        "vignette": 0.26,
-    },
-    "occ_warm_cinema": {
-        "exposure_ev": 0.08,
-        "contrast": 1.10,
-        "saturation": 1.04,
-        "temperature_shift": 0.16,
-        "tint_shift": 0.02,
-        "shadow_lift": 0.0,
-        "highlight_rolloff": 0.90,
-        "grain_strength": 5.0,
-        "vignette": 0.15,
-    },
-    "occ_high_contrast_hood": {
-        "exposure_ev": 0.0,
-        "contrast": 1.24,
-        "saturation": 0.82,
-        "temperature_shift": -0.08,
-        "tint_shift": 0.0,
-        "shadow_lift": -0.04,
-        "highlight_rolloff": 0.95,
-        "grain_strength": 10.0,
-        "vignette": 0.30,
-    },
+    k: {fk: fv for fk, fv in v.items() if fk not in ("label", "description")}
+    for k, v in FRENCH_CINEMA_PRESETS.items()
 }
 
 
@@ -104,76 +58,9 @@ def _escape_ffmpeg_path(path: Path) -> str:
     return raw.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
-def bake_cube_lut(spec: ColorGradeSpec, output_path: Path, size: int = 17) -> Path:
-    """Synthesize a deterministic Adobe/OCIO `.cube` 3D LUT from declarative `ColorGradeSpec`.
-
-    Includes Sony S-Log3 -> Rec.709 filmic tone-mapping when `spec.apply_slog3_to_rec709` is True,
-    followed by exposure, temperature/tint, shadow lift, S-curve contrast, highlight rolloff,
-    and luminance-preserving saturation.
-    """
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    grid = np.linspace(0.0, 1.0, size, dtype=np.float32)
-
-    lines: list[str] = [
-        f'TITLE "{spec.preset_name}"',
-        f"LUT_3D_SIZE {size}",
-        "DOMAIN_MIN 0.0 0.0 0.0",
-        "DOMAIN_MAX 1.0 1.0 1.0",
-    ]
-
-    # Standard .cube ordering: R varies fastest, then G, then B
-    exp_gain = float(2.0**spec.exposure_ev)
-    r_gain = 1.0 + 0.14 * spec.temperature_shift + 0.06 * spec.tint_shift
-    g_gain = 1.0 - 0.08 * spec.tint_shift
-    b_gain = 1.0 - 0.14 * spec.temperature_shift + 0.06 * spec.tint_shift
-
-    # Vectorize across the entire 3D lattice (B, G, R)
-    bb, gg, rr = np.meshgrid(grid, grid, grid, indexing="ij")
-    rgb = np.stack([rr, gg, bb], axis=-1).reshape(-1, 3)
-
-    # 1. Optional S-Log3 -> Rec.709 filmic base expansion
-    if spec.apply_slog3_to_rec709:
-        # S-Log3 black sits around ~0.093 and 18% grey around ~0.41; expand smoothly to Rec.709
-        x = np.clip((rgb - 0.09) / 0.78, 0.0, 1.0)
-        # Filmic S-curve toe + shoulder
-        rgb = np.clip(x * x * (3.0 - 2.0 * x) * 0.45 + x * 0.55, 0.0, 1.0)
-
-    # 2. Exposure & white balance
-    rgb = rgb * exp_gain
-    rgb[:, 0] *= r_gain
-    rgb[:, 1] *= g_gain
-    rgb[:, 2] *= b_gain
-
-    # 3. Filmic shadow-preserving contrast (deepens contrast smoothly without hard-clipping dark clothing)
-    rgb_c = (rgb - 0.45) * spec.contrast + 0.45 + spec.shadow_lift
-    toe_knee = 0.11
-    below_toe = np.maximum(toe_knee - rgb_c, 0.0)
-    rgb = np.where(
-        rgb_c < toe_knee,
-        toe_knee * np.exp(-below_toe / toe_knee),
-        rgb_c,
-    )
-
-    # 4. Soft highlight roll-off (filmic shoulder)
-    if spec.highlight_rolloff < 1.0:
-        shoulder = spec.highlight_rolloff
-        over = np.maximum(rgb - shoulder, 0.0)
-        rgb = np.where(
-            rgb > shoulder,
-            shoulder + (1.0 - shoulder) * np.tanh(over / max(1.0 - shoulder, 0.05)),
-            rgb,
-        )
-
-    # 5. Rec.709 luma-preserving saturation
-    luma = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
-    rgb = luma[:, None] + (rgb - luma[:, None]) * spec.saturation
-    rgb = np.clip(rgb, 0.0, 1.0)
-
-    for row in rgb:
-        lines.append(f"{row[0]:.6f} {row[1]:.6f} {row[2]:.6f}")
-
-    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return output_path
+def bake_cube_lut(spec: ColorGradeSpec, output_path: Path, size: int = 33) -> Path:
+    """Synthesize a deterministic 33x33x33 Adobe/OCIO `.cube` 3D LUT via the Cinema DI engine."""
+    return bake_cinema_di_cube_lut(spec, output_path, size=size)
 
 
 def build_color_filtergraph(
@@ -276,10 +163,83 @@ class Stage5ColorGradeService:
         preview_uri: str | None = None
         preview_b_uri: str | None = None
         lut_uri: str | None = None
+        qc_sheet_uri: str | None = None
+        fiend_passes: list[dict[str, object]] = []
+        fiend_lessons: list[str] = []
+        scene_stats: dict[str, float] = {}
         critique = CritiqueResult(passed=True, score=8.5, model_used="technical_gate", summary="LUT synthesized.")
+
+        # Materialize upstream composited video (Stage 4 or Stage 3) so the Colorist Fiend inspects real frames!
+        src_video_uri = (
+            upstream_tl.background_set.composited_video_uri
+            if upstream_tl.background_set and upstream_tl.background_set.composited_video_uri
+            else parent_snap.preview_uri
+        )
+        src_video_local: Path | None = None
+        if src_video_uri:
+            try:
+                src_video_local = self.storage.materialize_uri(src_video_uri, cache_dir)
+            except Exception:
+                src_video_local = None
+
+        style_meta = FRENCH_CINEMA_PRESETS.get(spec_a.preset_name)
+        style_label = str(style_meta["label"]) if style_meta else spec_a.preset_name.replace("_", " ").title()
 
         with tempfile.TemporaryDirectory(prefix="occ_s5_") as tmp_str:
             tmp_dir = Path(tmp_str)
+
+            # Iterative Senior DI Colorist Fiend multi-pass visual review & refinement loop!
+            fiend_sheet_local = tmp_dir / "color_qc_contact_sheet.jpg"
+            fiend_res = run_colorist_fiend_review_loop(
+                source_video_path=src_video_local,
+                initial_spec=spec_a,
+                style_label=style_label,
+                mood_note=mood_note or upstream_tl.prompt,
+                contact_sheet_out=fiend_sheet_local,
+                settings=self.settings,
+                gemini=self.gemini,
+                max_passes=3,
+                target_score=8.6,
+            )
+            spec_a = fiend_res.winning_spec
+            scene_stats = fiend_res.scene_stats
+            fiend_lessons = fiend_res.translation_lessons
+            fiend_passes = [
+                {
+                    "pass_num": p.pass_num,
+                    "passed": p.passed,
+                    "score": p.score,
+                    "scopes": p.scopes,
+                    "critique_summary": p.critique_summary,
+                    "what_works": p.what_works,
+                    "what_needs_fix": p.what_needs_fix,
+                    "adjustment_applied": p.adjustment_applied,
+                    "contrast": p.spec.contrast,
+                    "saturation": p.spec.saturation,
+                    "shadow_lift": p.spec.shadow_lift,
+                    "exposure_ev": p.spec.exposure_ev,
+                    "halation_strength": p.spec.halation_strength,
+                    "subtractive_density": p.spec.subtractive_density,
+                }
+                for p in fiend_res.passes
+            ]
+            if fiend_res.contact_sheet_path and fiend_res.contact_sheet_path.exists():
+                qc_sheet_uri = self.storage.upload_file(
+                    fiend_res.contact_sheet_path,
+                    bucket,
+                    f"{prefix}/color_qc_contact_sheet.jpg",
+                )
+            critique = CritiqueResult(
+                passed=fiend_res.passed,
+                score=fiend_res.score,
+                model_used=fiend_res.model_used,
+                summary=(
+                    f"Colorist Fiend verified '{style_label}' in {len(fiend_res.passes)} DI pass(es) "
+                    f"({fiend_res.score:.1f}/10): {fiend_res.passes[-1].critique_summary}"
+                ),
+                issues=fiend_res.issues,
+            )
+
             baked_a = bake_cube_lut(spec_a, tmp_dir / "look_a.cube")
             lut_uri = self.storage.upload_file(baked_a, bucket, f"{prefix}/look.cube")
             spec_a.baked_lut_uri = lut_uri
@@ -293,7 +253,8 @@ class Stage5ColorGradeService:
                     "color": spec_a,
                     "notes": [
                         *upstream_tl.notes,
-                        f"Stage 5 color grade: preset='{spec_a.preset_name}', slog3={spec_a.apply_slog3_to_rec709}, ext_lut={bool(ext_lut_a)}.",
+                        f"Stage 5 French Cinema DI ({COLOR_ENGINE_VERSION}): preset='{spec_a.preset_name}', "
+                        f"passes={len(fiend_res.passes)}, score={fiend_res.score:.1f}/10.",
                     ],
                 }
             )
@@ -309,7 +270,6 @@ class Stage5ColorGradeService:
                     extra_vf=vf_a,
                 )
                 preview_uri = self.storage.upload_file(graded_mp4_a, bucket, f"{prefix}/preview.mp4")
-                critique = self._run_vision_qc(graded_mp4_a, spec_a, brain_ctx)
 
             if spec_b is not None:
                 baked_b = bake_cube_lut(spec_b, tmp_dir / "look_b.cube")
@@ -343,6 +303,12 @@ class Stage5ColorGradeService:
 
         params = {
             **spec_a.model_dump(mode="json"),
+            "color_engine_version": COLOR_ENGINE_VERSION,
+            "style_label": style_label,
+            "color_qc_contact_sheet_uri": qc_sheet_uri,
+            "colorist_fiend_passes": fiend_passes,
+            "colorist_fiend_lessons": fiend_lessons,
+            "scene_stats": scene_stats,
             "mood_note": mood_note,
             "variant_b_params": spec_b.model_dump(mode="json") if spec_b else None,
         }
@@ -416,7 +382,13 @@ class Stage5ColorGradeService:
                 base_dict.update(saved_look.spec.model_dump(mode="json"))
                 base_dict["preset_name"] = saved_look.look_id
             else:
-                base_dict["preset_name"] = preset_name
+                resolved_key, resolved_preset = resolve_french_preset(preset_name)
+                base_dict.update({k: v for k, v in resolved_preset.items() if k not in ("label", "description")})
+                base_dict["preset_name"] = resolved_key
+        else:
+            resolved_key, resolved_preset = resolve_french_preset(str(base_dict.get("preset_name") or ""))
+            base_dict.update({k: v for k, v in resolved_preset.items() if k not in ("label", "description")})
+            base_dict["preset_name"] = resolved_key
 
         # Auto-enable S-Log3 -> Rec.709 ONLY when source footage is raw log and NOT already normalized by Stage 4 matting
         already_normalized = bool(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from core.cinema_di import COLOR_ENGINE_VERSION
 from core.config import OCCSettings
 from core.matting_engine import MATTE_ENGINE_VERSION
 from core.occ_brain import OCCBrain
@@ -184,7 +185,7 @@ class PipelineOrchestrator:
             s4 = self.stage4.run(project_id=project_id, stage3_version=s3.version)
             s5 = self.stage5.run(
                 project_id=project_id,
-                preset_name=prev_s5.get("preset_name") or "occ_high_fashion_elusive",
+                preset_name=prev_s5.get("preset_name") or "french_nocturne_35mm",
                 mood_note=str(prev_s5.get("mood_note") or head.prompt),
                 variant_b_preset=None,
                 stage4_version=s4.version,
@@ -287,7 +288,7 @@ class PipelineOrchestrator:
             str(cur_s4.params.get("set_id") or BYPASS_SET_ID) if cur_s4 else BYPASS_SET_ID
         )
         target_color = color_preset or (
-            cur_s5.params.get("preset_name") if cur_s5 else "occ_high_fashion_elusive"
+            cur_s5.params.get("preset_name") if cur_s5 else "french_nocturne_35mm"
         )
         target_cap_style = caption_style or (
             cur_s6.params.get("caption_style_name") if cur_s6 else "occ_bold_clean"
@@ -353,7 +354,7 @@ class PipelineOrchestrator:
                 set_id=target_set_id,
             )
 
-        # Node 3: Color Grade (stage5_color)
+        # Node 3: Color Grade (stage5_color — require current Cinema DI color_engine_version!)
         s5 = (
             None
             if color_mood_note.strip()
@@ -364,6 +365,7 @@ class PipelineOrchestrator:
                     if (s.parent_ref or {}).get("stage") == "stage4_fine"
                     and (s.parent_ref or {}).get("version") == s4.version
                     and s.params.get("preset_name") == target_color
+                    and s.params.get("color_engine_version") == COLOR_ENGINE_VERSION
                     and not (s.params.get("mood_note") and s.params.get("mood_note") != head.prompt)
                 ),
                 None,

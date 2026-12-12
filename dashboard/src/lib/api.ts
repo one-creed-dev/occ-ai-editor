@@ -397,6 +397,7 @@ export interface DagEvidenceResponse {
   distillation_history: FeedbackDistillationEvent[];
   engine_versions: {
     matte_engine: string;
+    color_engine?: string;
     caption_engine: string;
   };
 }
@@ -696,4 +697,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  transcribeVoice: async (audioBlob: Blob) => {
+    const fd = new FormData();
+    const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";
+    fd.append("audio", audioBlob, `voice_feedback.${ext}`);
+    const res = await fetch(`${API_BASE}/api/transcribe-voice`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      let msg = `Voice transcription failed (${res.status})`;
+      try {
+        const err = await res.json();
+        msg = err.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ text: string; duration_s: number; engine?: string }>;
+  },
 };

@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check, Clock, GitBranch, Loader2 } from "lucide-react";
 import { FeedbackDistillationEvent, mediaUrl, StageSnapshot } from "@/lib/api";
+import { VoiceMicButton } from "@/components/VoiceMicButton";
 
 interface ABVideoPlayerProps {
   projectId: string;
@@ -80,12 +81,12 @@ export function ABVideoPlayer({
         ).replace(/_/g, " ")})`;
 
   const quickFeedbackChips = [
-    "Ends too early — linger longer",
-    "Prefer stoic / elusive vibe",
-    "Want more energy",
+    "More French 35mm Nocturne richness",
+    "Try Hard Silver B&W",
+    "Lift shadow toe slightly",
+    "Warmer amber halation on highlights",
     "Color feels right — lock this",
-    "Make it more high fashion",
-    "Too dark / lift shadows",
+    "Tighter caption phrasing",
   ];
 
   useEffect(() => {
@@ -301,7 +302,13 @@ export function ABVideoPlayer({
             <Sparkles className="h-4 w-4 text-amber-400" />
             <span>Feedback → Overall Orchestrator &amp; OCC Brain</span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <VoiceMicButton
+              disabled={saving}
+              onTranscript={(spoken) =>
+                setNote((prev) => (prev ? `${prev} ${spoken}` : spoken))
+              }
+            />
             <button
               type="button"
               onClick={handlePinTimestamp}

@@ -34,6 +34,7 @@ import {
   ProjectHead,
   RuleScope,
 } from "@/lib/api";
+import { VoiceMicButton } from "@/components/VoiceMicButton";
 
 interface DagEvidenceTabProps {
   projects: ProjectHead[];
@@ -108,8 +109,8 @@ export function DagEvidenceTab({
   onRefreshEvidence,
 }: DagEvidenceTabProps) {
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({
-    set_matte: true,
-    color_grade: false,
+    set_matte: false,
+    color_grade: true,
   });
   const [swappingNode, setSwappingNode] = useState<string | null>(null);
   const [feedbackText, setFeedbackText] = useState("");
@@ -280,6 +281,11 @@ export function DagEvidenceTab({
                 <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1">
                   Matte: {evidence.engine_versions.matte_engine}
                 </span>
+                {evidence.engine_versions.color_engine && (
+                  <span className="rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1 text-purple-200">
+                    Color DI: {evidence.engine_versions.color_engine}
+                  </span>
+                )}
                 <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1">
                   Captions: {evidence.engine_versions.caption_engine}
                 </span>
@@ -318,12 +324,18 @@ export function DagEvidenceTab({
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <VoiceMicButton
+                  disabled={distilling}
+                  onTranscript={(spoken) =>
+                    setFeedbackText((prev) => (prev ? `${prev} ${spoken}` : spoken))
+                  }
+                />
                 <input
                   type="text"
                   value={feedbackText}
                   onChange={(e) => setFeedbackText(e.target.value)}
-                  placeholder="Give broad feedback on the whole reel (e.g., 'make the grade slightly colder, lift jacket shadows, keep captions tighter')..."
+                  placeholder="Speak or type broad feedback on the reel (e.g., 'switch to Hard Silver B&W, lift jacket shadows, keep captions tighter')..."
                   className="flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
                 />
                 <button
@@ -398,6 +410,9 @@ export function DagEvidenceTab({
               const isOpen = !!expandedNodes[node.node_id];
               const contactSheetUrl = rcpt?.evidence_urls?.qc_contact_sheet
                 ? mediaUrl(rcpt.evidence_urls.qc_contact_sheet)
+                : null;
+              const colorContactSheetUrl = rcpt?.evidence_urls?.color_qc_contact_sheet
+                ? mediaUrl(rcpt.evidence_urls.color_qc_contact_sheet)
                 : null;
 
               return (
@@ -614,7 +629,7 @@ export function DagEvidenceTab({
                           </div>
                         )}
 
-                        {/* Embedded 6-Frame VFX Contact Sheet */}
+                        {/* Embedded 6-Frame VFX Contact Sheet (Node 3) */}
                         {contactSheetUrl && (
                           <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5 space-y-2">
                             <div className="flex items-center justify-between">
@@ -633,6 +648,30 @@ export function DagEvidenceTab({
                               src={contactSheetUrl}
                               alt="6-frame VFX contact sheet"
                               onClick={() => setLightboxUrl(contactSheetUrl)}
+                              className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
+                            />
+                          </div>
+                        )}
+
+                        {/* Embedded 4-Frame Before/After DI Colorist Fiend Contact Sheet (Node 4) */}
+                        {colorContactSheetUrl && (
+                          <div className="rounded-xl border border-purple-500/35 bg-zinc-950/80 p-3.5 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-purple-300">
+                                4-Frame Before / After Cinema DI Contact Sheet (Colorist Fiend)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLightboxUrl(colorContactSheetUrl)}
+                                className="text-[11px] text-amber-300 hover:underline"
+                              >
+                                Expand Full Size
+                              </button>
+                            </div>
+                            <img
+                              src={colorContactSheetUrl}
+                              alt="4-frame Before/After Cinema DI colorist contact sheet"
+                              onClick={() => setLightboxUrl(colorContactSheetUrl)}
                               className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
                             />
                           </div>

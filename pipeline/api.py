@@ -15,8 +15,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from core.cinema_di import COLOR_ENGINE_VERSION, FRENCH_CINEMA_PRESETS, resolve_french_preset
 from core.config import OCCSettings, get_settings
-from core.media_engine import transcode_proxy
+from core.media_engine import extract_audio_wav, load_wav_mono_float, transcode_proxy
 from core.node_previews import build_node_previews_payload
 from core.occ_brain import ALL_DAG_NODES
 from core.reference_engine import bake_dual_monitor_cube_luts
@@ -50,7 +51,7 @@ class RunProjectRequest(BaseModel):
     shoot_id: str | None = None
     aspect_ratio: Literal["9:16", "16:9"] | None = "9:16"
     cut_style: Literal["single_take", "multi_angle", "energy_cuts"] | None = "single_take"
-    color_preset: str | None = "occ_high_fashion_elusive"
+    color_preset: str | None = "french_nocturne_35mm"
     lut_path: str | None = None
     variant_b_color_preset: str | None = None
     variant_b_lut_path: str | None = None
@@ -152,6 +153,8 @@ def uri_to_media_url(uri: str | None) -> str | None:
 def _humanize_preset(name: str | None) -> str:
     if not name:
         return "Default"
+    if name in FRENCH_CINEMA_PRESETS:
+        return str(FRENCH_CINEMA_PRESETS[name]["label"])
     cleaned = name.removeprefix("occ_").replace("_", " ").strip()
     return cleaned.title() if cleaned else "Default"
 
@@ -260,11 +263,19 @@ def _decorate_snapshot(
 def create_app(settings: OCCSettings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     _orch_box: list[PipelineOrchestrator] = []
+    _whisper_box: list[Any] = []
 
     def get_orch() -> PipelineOrchestrator:
         if not _orch_box:
             _orch_box.append(PipelineOrchestrator(cfg))
         return _orch_box[0]
+
+    def get_voice_whisper() -> Any:
+        if not _whisper_box:
+            from faster_whisper import WhisperModel
+
+            _whisper_box.append(WhisperModel("small", device="cpu", compute_type="int8"))
+        return _whisper_box[0]
 
     app = FastAPI(
         title="OCC AI Video Editor API",
@@ -568,7 +579,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         clip_id = str(s3.get("params", {}).get("primary_clip_id") or "")
         clip_filename = str(s3.get("params", {}).get("primary_filename") or clip_id)
         active_set_id = str((s4 or {}).get("params", {}).get("set_id") or BYPASS_SET_ID)
-        active_color = str((s5 or {}).get("params", {}).get("preset_name") or "occ_high_fashion_elusive")
+        active_color = str((s5 or {}).get("params", {}).get("preset_name") or "french_nocturne_35mm")
         active_cap = str((s6 or {}).get("params", {}).get("caption_style_name") or "occ_bold_clean")
         active_burn = bool((s6 or {}).get("params", {}).get("burn_captions", True))
         active_fade = int((s6 or {}).get("params", {}).get("fade_out_ms", 1200))
@@ -753,10 +764,12 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 s5_tl = orch.versioning.get_timeline(body.project_id, "stage5_color")
                 if s5_tl and s5_tl.color:
                     spec_dict = s5_tl.color.model_dump(mode="json")
-            if not spec_dict and body.preset_name and body.preset_name in COLOR_PRESETS:
-                spec_dict = {"preset_name": body.preset_name, **COLOR_PRESETS[body.preset_name]}
+            if not spec_dict and body.preset_name:
+                resolved, _ = resolve_french_preset(body.preset_name)
+                if resolved in COLOR_PRESETS:
+                    spec_dict = {"preset_name": resolved, **COLOR_PRESETS[resolved]}
             if not spec_dict:
-                spec_dict = {"preset_name": "occ_custom", **COLOR_PRESETS["occ_high_fashion_elusive"]}
+                spec_dict = {"preset_name": "french_nocturne_35mm", **COLOR_PRESETS["french_nocturne_35mm"]}
             if body.overrides:
                 spec_dict.update(body.overrides)
             spec = ColorGradeSpec.model_validate(spec_dict)
@@ -800,10 +813,11 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                     filename=f"{preset_or_look_id}_{format}.cube",
                 )
             spec = saved.spec
-        elif preset_or_look_id in COLOR_PRESETS:
+        elif preset_or_look_id in COLOR_PRESETS or preset_or_look_id.startswith("occ_"):
+            resolved_id, _ = resolve_french_preset(preset_or_look_id)
             spec = ColorGradeSpec(
-                preset_name=preset_or_look_id,
-                **COLOR_PRESETS[preset_or_look_id],  # type: ignore[arg-type]
+                preset_name=resolved_id,
+                **COLOR_PRESETS[resolved_id],  # type: ignore[arg-type]
             )
         else:
             raise HTTPException(status_code=404, detail=f"Look '{preset_or_look_id}' not found.")
@@ -964,6 +978,41 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             },
             "distillations": [e.model_dump(mode="json") for e in brain.list_distillation_events(limit=30)],
         }
+
+    @app.post("/api/transcribe-voice")
+    async def transcribe_voice_note(audio: Annotated[UploadFile, File(...)]) -> dict[str, Any]:
+        """Transcribe a spoken studio feedback recording locally via faster-whisper (16kHz PCM NumPy)."""
+        raw_bytes = await audio.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio upload.")
+        suffix = Path(audio.filename or "voice.webm").suffix or ".webm"
+        try:
+            with tempfile.TemporaryDirectory(prefix="occ_voice_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                src_path = tmp_dir / f"mic{suffix}"
+                wav_path = tmp_dir / "mic_16k.wav"
+                src_path.write_bytes(raw_bytes)
+                extract_audio_wav(src_path, wav_path, sample_rate=16000, mono=True)
+                _sr, samples = load_wav_mono_float(wav_path)
+                if samples.size < 800:
+                    return {"text": "", "duration_s": round(samples.size / 16000.0, 2)}
+                model = get_voice_whisper()
+                segments, _info = model.transcribe(
+                    samples,
+                    language="en",
+                    beam_size=1,
+                    vad_filter=True,
+                )
+                text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+                return {
+                    "text": text,
+                    "duration_s": round(samples.size / 16000.0, 2),
+                    "engine": f"faster-whisper-small ({COLOR_ENGINE_VERSION})",
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Voice transcription failed: {exc}") from exc
 
     # --- Media Streaming (Range-enabled via Starlette FileResponse) ---
     @app.get("/api/media/{bucket}/{key:path}")

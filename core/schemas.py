@@ -287,18 +287,29 @@ class TimelineClip(BaseModel):
 
 
 class ColorGradeSpec(BaseModel):
-    preset_name: str = "occ_gritty_clean"
+    preset_name: str = "french_nocturne_35mm"
     lut_path: str | None = None
     apply_slog3_to_rec709: bool = False
     exposure_ev: float = Field(default=0.0, ge=-2.0, le=2.0)
-    contrast: float = Field(default=1.08, ge=0.5, le=2.0)
-    saturation: float = Field(default=0.95, ge=0.0, le=2.0)
+    contrast: float = Field(default=1.10, ge=0.5, le=2.0)
+    saturation: float = Field(default=0.88, ge=0.0, le=2.0)
     temperature_shift: float = Field(default=0.0, ge=-1.0, le=1.0)
     tint_shift: float = Field(default=0.0, ge=-1.0, le=1.0)
-    shadow_lift: float = Field(default=-0.02, ge=-0.25, le=0.25)
-    highlight_rolloff: float = Field(default=0.95, ge=0.5, le=1.2)
-    grain_strength: float = Field(default=6.0, ge=0.0, le=30.0)
+    shadow_lift: float = Field(default=0.0, ge=-0.25, le=0.25)
+    highlight_rolloff: float = Field(default=0.92, ge=0.5, le=1.2)
+    grain_strength: float = Field(default=5.0, ge=0.0, le=30.0)
     vignette: float = Field(default=0.18, ge=0.0, le=1.0)
+    # Cinema DI controls (3-way color wheels, subtractive print density, B&W channel mixer, optical halation)
+    lift_rgb: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    gamma_rgb: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    gain_rgb: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0])
+    subtractive_density: float = Field(default=0.20, ge=0.0, le=1.0)
+    skin_protect: float = Field(default=0.65, ge=0.0, le=1.0)
+    bw_mode: bool = False
+    bw_channel_weights: list[float] = Field(default_factory=lambda: [0.52, 0.36, 0.12])
+    bw_split_tint: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    halation_strength: float = Field(default=0.14, ge=0.0, le=1.0)
+    black_floor: float = Field(default=0.0, ge=0.0, le=0.12)
     baked_lut_uri: str | None = None
 
 

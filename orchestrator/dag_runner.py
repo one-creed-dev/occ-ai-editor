@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from core.cinema_di import COLOR_ENGINE_VERSION, FRENCH_CINEMA_PRESETS
 from core.config import OCCSettings
 from core.matting_engine import MATTE_ENGINE_VERSION
 from core.occ_brain import ALL_DAG_NODES, OCCBrain
@@ -222,7 +223,7 @@ class DAGRunner:
                     stage5=self.stage5,
                     project_id=project_id,
                     stage4_version=s4.version,
-                    preset_name=str(s5.params.get("preset_name") or "occ_high_fashion_elusive"),
+                    preset_name=str(s5.params.get("preset_name") or "french_nocturne_35mm"),
                     mood_note=str(s5.params.get("mood_note") or head.prompt),
                     brain=self.brain,
                     constraints=color_constraints,
@@ -430,6 +431,7 @@ class DAGRunner:
             "distillation_history": [d.model_dump(mode="json") for d in distillations],
             "engine_versions": {
                 "matte_engine": MATTE_ENGINE_VERSION,
+                "color_engine": COLOR_ENGINE_VERSION,
                 "caption_engine": CAPTION_ENGINE_VERSION,
             },
         }
@@ -442,7 +444,10 @@ class DAGRunner:
         if node_id == "set_matte":
             return str(p.get("set_label") or p.get("set_id") or f"v{snap.version}")
         if node_id == "color_grade":
-            return str(p.get("preset_name") or f"v{snap.version}").replace("occ_", "").replace("_", " ").title()
+            pname = str(p.get("preset_name") or f"v{snap.version}")
+            if pname in FRENCH_CINEMA_PRESETS:
+                return str(FRENCH_CINEMA_PRESETS[pname]["label"])
+            return pname.replace("occ_", "").replace("_", " ").title()
         if node_id == "captions":
             return str(p.get("caption_style_name") or "Bold Clean").replace("occ_", "").replace("_", " ").title()
         return f"v{snap.version}"

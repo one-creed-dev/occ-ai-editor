@@ -9,14 +9,21 @@
 from __future__ import annotations
 
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
+from core.cinema_di import (
+    COLOR_ENGINE_VERSION,
+    FRENCH_CINEMA_PRESETS,
+    analyze_scene_and_adapt_spec,
+    apply_cinema_di_to_frame,
+    resolve_french_preset,
+)
 from core.matting_engine import (
+    MATTE_ENGINE_VERSION,
     _create_rvm_session,
     composite_still_preview,
     ensure_rvm_model,
@@ -26,30 +33,12 @@ from core.matting_engine import (
 )
 from core.schemas import CaptionStyleSpec, ColorGradeSpec, GeneratedSetAsset, SavedColorLook
 from core.set_generator import BYPASS_SET_ID
-from pipeline.stage5_color_grade import COLOR_PRESETS, bake_cube_lut, build_color_filtergraph
+from pipeline.stage5_color_grade import COLOR_PRESETS
 from pipeline.stage6_captions_audio import CAPTION_STYLES
 
 COLOR_PRESET_DESCRIPTIONS: dict[str, tuple[str, str]] = {
-    "occ_high_fashion_elusive": (
-        "High Fashion Elusive",
-        "Editorial muted palette, subtle cool tone, soft shadow depth.",
-    ),
-    "occ_gritty_clean": (
-        "Gritty Clean",
-        "Balanced punchy contrast, clean natural skin tones, light film grain.",
-    ),
-    "occ_cold_night": (
-        "Cold Night",
-        "Deep cool blue-slate shadows, moody high-contrast night vibe.",
-    ),
-    "occ_warm_cinema": (
-        "Warm Cinema",
-        "Golden warm highlights, filmic rolloff, richer saturation.",
-    ),
-    "occ_high_contrast_hood": (
-        "High Contrast Hood",
-        "Hard crushed blacks, gritty desaturated editorial punch.",
-    ),
+    pid: (str(cfg["label"]), str(cfg["description"]))
+    for pid, cfg in FRENCH_CINEMA_PRESETS.items()
 }
 
 CAPTION_STYLE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
@@ -181,41 +170,36 @@ def generate_color_preview_jpg(
     out_jpg: Path,
     custom_spec: ColorGradeSpec | None = None,
 ) -> Path:
-    """Apply a preset's exact `.cube` 3D LUT (+ S-Log3 curve only when raw log) to a portrait frame."""
+    """Apply the exact Cinema DI engine (scene-adaptive primary balance, 3-way wheels,
+    subtractive film density + I-line skin protection, B&W channel mixer, optical halation,
+    and 35mm grain) directly to the active composited Set + Tex frame (100% honest WYSIWYG)."""
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     if out_jpg.exists() and out_jpg.stat().st_size > 1000:
         return out_jpg
 
+    bgr = cv2.imread(str(base_frame_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise RuntimeError(f"Could not read base frame for color preview: {base_frame_path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
     if custom_spec is not None:
-        spec = custom_spec.model_copy(update={"apply_slog3_to_rec709": is_log})
+        base_spec = custom_spec.model_copy(update={"apply_slog3_to_rec709": is_log})
     else:
-        raw_params = dict(COLOR_PRESETS.get(preset_name, COLOR_PRESETS["occ_high_fashion_elusive"]))
-        spec = ColorGradeSpec(
-            preset_name=preset_name,
+        resolved, _ = resolve_french_preset(preset_name)
+        raw_params = dict(COLOR_PRESETS.get(resolved, COLOR_PRESETS["french_nocturne_35mm"]))
+        base_spec = ColorGradeSpec(
+            preset_name=resolved,
             apply_slog3_to_rec709=is_log,
             **raw_params,  # type: ignore[arg-type]
         )
 
-    with tempfile.TemporaryDirectory(prefix="occ_colprev_") as tmp_str:
-        lut_path = bake_cube_lut(spec, Path(tmp_str) / f"{preset_name}.cube", size=17)
-        vf = build_color_filtergraph(baked_lut=lut_path, external_lut=None, spec=spec)
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(base_frame_path),
-                "-vf",
-                vf,
-                "-q:v",
-                "3",
-                str(out_jpg),
-            ],
-            check=True,
-            capture_output=True,
-        )
+    adapted_spec, _stats = analyze_scene_and_adapt_spec(rgb, base_spec)
+    graded_rgb = apply_cinema_di_to_frame(rgb, adapted_spec, add_grain=True)
+    graded_bgr = cv2.cvtColor(
+        np.clip(graded_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8),
+        cv2.COLOR_RGB2BGR,
+    )
+    cv2.imwrite(str(out_jpg), graded_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return out_jpg
 
 
@@ -364,20 +348,28 @@ def build_node_previews_payload(
                 [int(cv2.IMWRITE_JPEG_QUALITY), 90],
             )
 
-    # Ensure single-frame matte for instant Set Gallery compositing
+    # Ensure single-frame matte for instant Set Gallery compositing (version-keyed to MATTE_ENGINE_VERSION)
     if cached_mid_fg and cached_mid_fg.exists() and cached_mid_alpha and cached_mid_alpha.exists():
         fg_still, alpha_still = cached_mid_fg, cached_mid_alpha
     else:
         fg_still, alpha_still = ensure_single_frame_matte(
             base_frame_png=base_png,
             models_dir=models_dir,
-            out_fg_png=proj_dir / f"{clip_id}_mid_fg.png",
-            out_alpha_png=proj_dir / f"{clip_id}_mid_alpha.png",
+            out_fg_png=proj_dir / f"{clip_id}_{MATTE_ENGINE_VERSION}_mid_fg.png",
+            out_alpha_png=proj_dir / f"{clip_id}_{MATTE_ENGINE_VERSION}_mid_alpha.png",
             is_log=is_log,
             is_green_screen=True,
         )
 
-    # NODE 2: SET / BACKGROUND GALLERY
+    # Resolve legacy preset aliases for matching active highlights cleanly
+    saved_look_ids = {lk.look_id for lk in saved_looks}
+    resolved_active_color = (
+        active_color_preset
+        if active_color_preset in saved_look_ids
+        else resolve_french_preset(active_color_preset)[0]
+    )
+
+    # NODE 2: SET / BACKGROUND GALLERY (keyed by MATTE_ENGINE_VERSION so stale clipped previews never persist)
     set_options: list[dict[str, Any]] = [
         {
             "set_id": BYPASS_SET_ID,
@@ -389,7 +381,7 @@ def build_node_previews_payload(
             "cached_video": (
                 clip_id,
                 BYPASS_SET_ID,
-                active_color_preset,
+                resolved_active_color,
                 active_caption_style,
                 active_burn_captions,
             )
@@ -403,7 +395,7 @@ def build_node_previews_payload(
         bg_local = set_local_paths.get(s.set_id)
         if bg_local is None or not bg_local.exists():
             continue
-        fname = f"{clip_id}_set_{s.set_id}.jpg"
+        fname = f"{clip_id}_{MATTE_ENGINE_VERSION}_set_{s.set_id}.jpg"
         out_jpg = proj_dir / fname
         if not out_jpg.exists() or out_jpg.stat().st_size < 1000:
             composite_still_preview(
@@ -428,7 +420,7 @@ def build_node_previews_payload(
                 "cached_video": (
                     clip_id,
                     s.set_id,
-                    active_color_preset,
+                    resolved_active_color,
                     active_caption_style,
                     active_burn_captions,
                 )
@@ -436,24 +428,24 @@ def build_node_previews_payload(
             }
         )
 
-    # NODE 3: COLOR GRADE GALLERY (WYSIWYG on active Set + Tex frame!)
+    # NODE 3: COLOR GRADE GALLERY (100% honest WYSIWYG Cinema DI on active Set + Tex frame!)
     is_log_for_color = is_log and (active_set_id == BYPASS_SET_ID)
     color_options: list[dict[str, Any]] = []
     active_graded_jpg: Path | None = None
 
-    # Built-in presets
+    # 5 French Cinematography Cinema DI Styles
     for preset_name in COLOR_PRESETS:
         label, desc = COLOR_PRESET_DESCRIPTIONS.get(
-            preset_name, (preset_name.replace("occ_", "").replace("_", " ").title(), "")
+            preset_name, (preset_name.replace("french_", "").replace("_", " ").title(), "")
         )
-        fname = f"{clip_id}_{active_set_id}_color_{preset_name}.jpg"
+        fname = f"{clip_id}_{MATTE_ENGINE_VERSION}_{active_set_id}_{COLOR_ENGINE_VERSION}_color_{preset_name}.jpg"
         jpg = generate_color_preview_jpg(
             base_frame_path=active_set_frame,
             preset_name=preset_name,
             is_log=is_log_for_color,
             out_jpg=proj_dir / fname,
         )
-        if preset_name == active_color_preset:
+        if preset_name == resolved_active_color:
             active_graded_jpg = jpg
         color_options.append(
             {
@@ -461,7 +453,7 @@ def build_node_previews_payload(
                 "label": label,
                 "description": desc,
                 "preview_url": f"/api/node-preview/{project_id}/{fname}",
-                "active": preset_name == active_color_preset,
+                "active": preset_name == resolved_active_color,
                 "is_saved_look": False,
                 "cached_video": (
                     clip_id,
@@ -478,7 +470,7 @@ def build_node_previews_payload(
     for look in saved_looks:
         if look.look_id in COLOR_PRESETS:
             continue
-        fname = f"{clip_id}_{active_set_id}_color_{look.look_id}.jpg"
+        fname = f"{clip_id}_{MATTE_ENGINE_VERSION}_{active_set_id}_{COLOR_ENGINE_VERSION}_color_{look.look_id}.jpg"
         jpg = generate_color_preview_jpg(
             base_frame_path=active_set_frame,
             preset_name=look.look_id,
@@ -486,7 +478,7 @@ def build_node_previews_payload(
             out_jpg=proj_dir / fname,
             custom_spec=look.spec,
         )
-        if look.look_id == active_color_preset:
+        if look.look_id == resolved_active_color:
             active_graded_jpg = jpg
         color_options.append(
             {
@@ -494,7 +486,7 @@ def build_node_previews_payload(
                 "label": look.name,
                 "description": look.description or "Saved OCC house color look",
                 "preview_url": f"/api/node-preview/{project_id}/{fname}",
-                "active": look.look_id == active_color_preset,
+                "active": look.look_id == resolved_active_color,
                 "is_saved_look": True,
                 "cached_video": (
                     clip_id,
@@ -508,9 +500,13 @@ def build_node_previews_payload(
         )
 
     if active_graded_jpg is None:
-        active_graded_jpg = proj_dir / f"{clip_id}_{active_set_id}_color_{next(iter(COLOR_PRESETS))}.jpg"
+        first_preset = next(iter(COLOR_PRESETS))
+        active_graded_jpg = (
+            proj_dir
+            / f"{clip_id}_{MATTE_ENGINE_VERSION}_{active_set_id}_{COLOR_ENGINE_VERSION}_color_{first_preset}.jpg"
+        )
 
-    # NODE 4: CAPTIONS & MASTER GALLERY (Kinetic active-word preview on active Set + Grade!)
+    # NODE 4: CAPTIONS & MASTER GALLERY (Kinetic active-word preview on active Set + Cinema DI Grade!)
     caption_options: list[dict[str, Any]] = []
     for style_key in [*CAPTION_STYLES.keys(), "no_captions"]:
         label, desc = CAPTION_STYLE_DESCRIPTIONS.get(
@@ -518,7 +514,10 @@ def build_node_previews_payload(
         )
         burn = style_key != "no_captions"
         resolved_style = style_key if burn else active_caption_style
-        fname = f"{clip_id}_{active_set_id}_{active_color_preset}_cap_{style_key}.jpg"
+        fname = (
+            f"{clip_id}_{MATTE_ENGINE_VERSION}_{active_set_id}_"
+            f"{COLOR_ENGINE_VERSION}_{resolved_active_color}_cap_{style_key}.jpg"
+        )
         generate_caption_preview_jpg(
             graded_frame_jpg=active_graded_jpg,
             style_name=style_key,
@@ -541,7 +540,7 @@ def build_node_previews_payload(
                 "cached_video": (
                     clip_id,
                     active_set_id,
-                    active_color_preset,
+                    resolved_active_color,
                     resolved_style,
                     burn,
                 )
@@ -551,8 +550,8 @@ def build_node_previews_payload(
 
     saved_map = {lk.look_id: lk.name for lk in saved_looks}
     active_color_label = (
-        saved_map.get(active_color_preset)
-        or COLOR_PRESET_DESCRIPTIONS.get(active_color_preset, (active_color_preset, ""))[0]
+        saved_map.get(resolved_active_color)
+        or COLOR_PRESET_DESCRIPTIONS.get(resolved_active_color, (resolved_active_color, ""))[0]
     )
     active_cap_label = (
         CAPTION_STYLE_DESCRIPTIONS["no_captions"][0]
@@ -567,7 +566,7 @@ def build_node_previews_payload(
             "clip_filename": clip_filename,
             "set_id": active_set_id,
             "set_label": active_set_label,
-            "color_preset": active_color_preset,
+            "color_preset": resolved_active_color,
             "color_label": active_color_label,
             "caption_style": active_caption_style,
             "burn_captions": active_burn_captions,

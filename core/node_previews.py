@@ -169,10 +169,10 @@ def generate_color_preview_jpg(
     is_log: bool,
     out_jpg: Path,
     custom_spec: ColorGradeSpec | None = None,
+    alpha_png_path: Path | None = None,
 ) -> Path:
-    """Apply the exact Cinema DI engine (scene-adaptive primary balance, 3-way wheels,
-    subtractive film density + I-line skin protection, B&W channel mixer, optical halation,
-    and 35mm grain) directly to the active composited Set + Tex frame (100% honest WYSIWYG)."""
+    """Apply the exact v4_resolve_di Cinema DI engine (matte-split + 3-way wheels + HSL +
+    Kodak 2383 matrix + shadow clarity + optical halation + 35mm grain) to the active frame."""
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     if out_jpg.exists() and out_jpg.stat().st_size > 1000:
         return out_jpg
@@ -181,6 +181,12 @@ def generate_color_preview_jpg(
     if bgr is None:
         raise RuntimeError(f"Could not read base frame for color preview: {base_frame_path}")
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+    alpha_01: np.ndarray | None = None
+    if alpha_png_path is not None and alpha_png_path.exists():
+        a_gray = cv2.imread(str(alpha_png_path), cv2.IMREAD_GRAYSCALE)
+        if a_gray is not None:
+            alpha_01 = a_gray.astype(np.float32) / 255.0
 
     if custom_spec is not None:
         base_spec = custom_spec.model_copy(update={"apply_slog3_to_rec709": is_log})
@@ -194,7 +200,7 @@ def generate_color_preview_jpg(
         )
 
     adapted_spec, _stats = analyze_scene_and_adapt_spec(rgb, base_spec)
-    graded_rgb = apply_cinema_di_to_frame(rgb, adapted_spec, add_grain=True)
+    graded_rgb = apply_cinema_di_to_frame(rgb, adapted_spec, alpha_01=alpha_01, add_grain=True)
     graded_bgr = cv2.cvtColor(
         np.clip(graded_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8),
         cv2.COLOR_RGB2BGR,
@@ -444,6 +450,7 @@ def build_node_previews_payload(
             preset_name=preset_name,
             is_log=is_log_for_color,
             out_jpg=proj_dir / fname,
+            alpha_png_path=alpha_still if active_set_id != BYPASS_SET_ID else None,
         )
         if preset_name == resolved_active_color:
             active_graded_jpg = jpg
@@ -477,6 +484,7 @@ def build_node_previews_payload(
             is_log=is_log_for_color,
             out_jpg=proj_dir / fname,
             custom_spec=look.spec,
+            alpha_png_path=alpha_still if active_set_id != BYPASS_SET_ID else None,
         )
         if look.look_id == resolved_active_color:
             active_graded_jpg = jpg

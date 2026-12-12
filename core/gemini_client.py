@@ -241,11 +241,13 @@ class GeminiRouter:
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai
+            from google.genai import types
 
             self._client = genai.Client(
                 vertexai=True,
                 project=self.settings.gcp_project_id,
                 location=self.settings.gcp_vertex_location,
+                http_options=types.HttpOptions(timeout=75_000),
             )
         return self._client
 

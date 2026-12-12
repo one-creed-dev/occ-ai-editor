@@ -310,6 +310,23 @@ class ColorGradeSpec(BaseModel):
     bw_split_tint: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     halation_strength: float = Field(default=0.14, ge=0.0, le=1.0)
     black_floor: float = Field(default=0.0, ge=0.0, le=0.12)
+    # Full Resolve DI Console (v4_resolve_di): Skin Qualifier, 6-Vector Hue-vs-Hue/Sat, Luma-vs-Sat, Shadow Clarity
+    skin_hue_shift: float = Field(default=0.0, ge=-28.0, le=28.0)  # deg: negative = rose-redder, positive = more golden
+    skin_sat_scale: float = Field(default=1.0, ge=0.4, le=1.6)
+    skin_luma_shift: float = Field(default=0.0, ge=-0.18, le=0.18)
+    hue_vs_hue: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])  # [R,Y,G,C,B,M] deg
+    hue_vs_sat: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])  # [R,Y,G,C,B,M] mult
+    shadow_sat_scale: float = Field(default=0.92, ge=0.0, le=1.5)
+    highlight_sat_scale: float = Field(default=0.90, ge=0.0, le=1.5)
+    shadow_clarity: float = Field(default=0.0, ge=-0.3, le=0.75)  # Local lower-mid micro-contrast (puffer/fabric texture)
+    # Tier-2 Matte-Aware Subject (FG) vs Set (BG) Split DI (driven by Node 3 cached alpha matte)
+    use_matte_split: bool = False
+    fg_exposure_ev: float = Field(default=0.0, ge=-0.8, le=0.8)
+    fg_contrast_scale: float = Field(default=1.0, ge=0.75, le=1.35)
+    fg_sat_scale: float = Field(default=1.0, ge=0.4, le=1.5)
+    bg_exposure_ev: float = Field(default=0.0, ge=-1.2, le=0.8)
+    bg_sat_scale: float = Field(default=1.0, ge=0.0, le=1.6)
+    bg_temp_shift: float = Field(default=0.0, ge=-0.4, le=0.4)
     baked_lut_uri: str | None = None
 
 

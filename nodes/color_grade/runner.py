@@ -1,4 +1,4 @@
-"""Node 4 Runner (`color_grade` — Taste Node): Reference-guided candidate critique & NodeQCReceipt."""
+"""Node 4 Runner (`color_grade` — Taste Node): Unchained Resolve DI Colorist Fiend & NodeQCReceipt."""
 
 from __future__ import annotations
 
@@ -13,8 +13,9 @@ from core.schemas import (
     NodeLearningEntry,
     NodeQCReceipt,
     StageSnapshot,
+    ToolSwitchRecord,
 )
-from nodes.color_grade.qc import critique_color_candidates
+from nodes.color_grade.qc import TIER1_TOOL, critique_color_candidates
 from pipeline.stage5_color_grade import Stage5ColorGradeService
 
 
@@ -25,13 +26,24 @@ def build_color_grade_receipt(
     brain: OCCBrain | None = None,
     constraints: list[CrossNodeConstraint] | None = None,
 ) -> NodeQCReceipt:
-    """Build Node 4's Taste QC Receipt surfacing every Colorist Fiend DI pass & before/after proof sheet."""
+    """Build Node 4's Taste QC Receipt surfacing every DI pass, Tier-2 tool switches, learnings & proof sheet."""
     p = snapshot.params
     style_label = str(p.get("style_label") or p.get("preset_name") or "French Nocturne 35mm")
     fiend_passes = list(p.get("colorist_fiend_passes") or [])
     fiend_lessons = list(p.get("colorist_fiend_lessons") or [])
+    raw_switches = list(p.get("colorist_fiend_tool_switches") or [])
+    missing_tools = list(p.get("colorist_fiend_missing_tools") or [])
     scene_stats = dict(p.get("scene_stats") or {})
     qc_sheet_uri = p.get("color_qc_contact_sheet_uri")
+    active_tool = str(p.get("colorist_active_tool") or TIER1_TOOL)
+    escalated = bool(p.get("colorist_escalated", False))
+
+    tool_switches: list[ToolSwitchRecord] = []
+    for sw in raw_switches:
+        try:
+            tool_switches.append(ToolSwitchRecord.model_validate(sw))
+        except Exception:
+            continue
 
     refs = brain.list_references(category="color_grade") if brain else []
     rules = brain.list_node_rules(node_id="color_grade", project_id=project_id) if brain else []
@@ -53,14 +65,14 @@ def build_color_grade_receipt(
         attempts = [
             NodeAttemptRecord(
                 attempt=int(fp.get("pass_num", i + 1)),
-                tool_name="french_cinema_di_colorist_fiend",
+                tool_name=str(fp.get("tool_name") or active_tool),
                 params={
                     "contrast": fp.get("contrast"),
                     "saturation": fp.get("saturation"),
                     "shadow_lift": fp.get("shadow_lift"),
-                    "exposure_ev": fp.get("exposure_ev"),
-                    "density": fp.get("subtractive_density"),
-                    "halation": fp.get("halation_strength"),
+                    "skin_hue_shift": fp.get("skin_hue_shift"),
+                    "shadow_clarity": fp.get("shadow_clarity"),
+                    "matte_split": fp.get("use_matte_split"),
                 },
                 passed=bool(fp.get("passed", True)),
                 score=float(fp.get("score", snapshot.critique.score)),
@@ -71,14 +83,19 @@ def build_color_grade_receipt(
             for i, fp in enumerate(fiend_passes)
         ]
         retry_count = max(0, len(fiend_passes) - 1)
-        status = (
-            "auto_fixed"
-            if (snapshot.critique.passed and retry_count > 0)
-            else ("passed" if snapshot.critique.passed else "failed")
-        )
+        if snapshot.critique.passed and escalated:
+            status = "escalated_passed"
+        elif snapshot.critique.passed and retry_count > 0:
+            status = "auto_fixed"
+        elif snapshot.critique.passed:
+            status = "passed"
+        else:
+            status = "failed"
         score = float(snapshot.critique.score)
         issues = list(snapshot.critique.issues)
-        lessons = fiend_lessons or [snapshot.critique.summary]
+        lessons = list(fiend_lessons or [snapshot.critique.summary])
+        for mt in missing_tools:
+            lessons.append(f"[Capability Gap Requested] {mt}")
         summary = snapshot.critique.summary or (
             f"Colorist Fiend graded '{style_label}' across {len(fiend_passes)} DI pass(es) ({score:.1f}/10)."
         )
@@ -106,7 +123,7 @@ def build_color_grade_receipt(
         attempts = [
             NodeAttemptRecord(
                 attempt=1,
-                tool_name="french_cinema_di_colorist_fiend",
+                tool_name=TIER1_TOOL,
                 params={"preset": base_spec.preset_name, "contrast": base_spec.contrast},
                 passed=not issues,
                 score=score,
@@ -115,7 +132,7 @@ def build_color_grade_receipt(
         ]
         retry_count = 0
         status = "passed" if not issues else "failed"
-        summary = f"Applied '{style_label}' French Cinema DI 33x33x33 LUT ({score:.1f}/10)."
+        summary = f"Applied '{style_label}' Resolve Cinema DI 33x33x33 LUT ({score:.1f}/10)."
 
     return NodeQCReceipt(
         receipt_id=f"rcpt_color_grade_v{snapshot.version}_{uuid.uuid4().hex[:6]}",
@@ -124,9 +141,9 @@ def build_color_grade_receipt(
         node_version=snapshot.version,
         node_kind="taste",
         status=status,  # type: ignore[arg-type]
-        active_tool="french_cinema_di_colorist_fiend",
+        active_tool=active_tool,
         retry_count=retry_count,
-        escalated=False,
+        escalated=escalated,
         score=round(score, 2),
         plain_english_summary=summary,
         params_used={
@@ -136,17 +153,25 @@ def build_color_grade_receipt(
             "contrast": p.get("contrast"),
             "saturation": p.get("saturation"),
             "shadow_lift": p.get("shadow_lift"),
+            "skin_hue_shift": p.get("skin_hue_shift", 0.0),
+            "shadow_clarity": p.get("shadow_clarity", 0.0),
             "subtractive_density": p.get("subtractive_density"),
             "halation_strength": p.get("halation_strength"),
+            "use_matte_split": p.get("use_matte_split", False),
+            "fg_exposure_ev": p.get("fg_exposure_ev", 0.0),
+            "bg_exposure_ev": p.get("bg_exposure_ev", 0.0),
+            "bg_sat_scale": p.get("bg_sat_scale", 1.0),
             "bw_mode": p.get("bw_mode", False),
             "black_floor": p.get("black_floor", 0.0),
         },
         metrics={
             "di_passes_run": len(attempts),
-            "color_engine": p.get("color_engine_version", "v2_french_di"),
+            "color_engine": p.get("color_engine_version", "v4_resolve_di"),
+            "matte_split_active": bool(p.get("use_matte_split", False)),
             **scene_stats,
         },
         attempts=attempts,
+        tool_switches=tool_switches,
         cross_node_constraints_applied=[c.model_copy(update={"resolved": not issues}) for c in (constraints or [])],
         brain_influences=influences,
         translation_lessons=lessons,
@@ -202,17 +227,19 @@ def run_color_grade_node(
         stage5.settings.bucket_proxies,
         f"{stage5.versioning.stage_prefix(project_id, 'stage5_color', snap.version)}/qc_receipt.json",
     )
-    if brain is not None and receipt.translation_lessons:
-        brain.append_node_learning(
-            NodeLearningEntry(
-                learning_id=f"lrn_color_{uuid.uuid4().hex[:8]}",
-                node_id="color_grade",
-                project_id=project_id,
-                category="translation_lesson",
-                summary=receipt.translation_lessons[0],
-                what_worked=receipt.plain_english_summary,
-                what_clashed="; ".join(receipt.issues),
-                metrics=receipt.metrics,
+    if brain is not None:
+        # Persist general reusable process learnings into OCC Brain (separate from this-edit notes!)
+        for gl in list(snap.params.get("colorist_fiend_general_learnings") or [])[:3]:
+            brain.append_node_learning(
+                NodeLearningEntry(
+                    learning_id=f"lrn_color_{uuid.uuid4().hex[:8]}",
+                    node_id="color_grade",
+                    project_id=project_id,
+                    category="general_process_learning",
+                    summary=str(gl),
+                    what_worked=receipt.plain_english_summary,
+                    what_clashed="; ".join(receipt.issues),
+                    metrics=receipt.metrics,
+                )
             )
-        )
     return snap, receipt

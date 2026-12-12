@@ -9,6 +9,7 @@ automated Vision QC before saving an immutable `stage5_color/vN` snapshot.
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from core.cinema_di import (
     COLOR_ENGINE_VERSION,
     FRENCH_CINEMA_PRESETS,
     bake_cinema_di_cube_lut,
+    has_active_matte_split,
     resolve_french_preset,
 )
 from core.config import OCCSettings
@@ -63,24 +65,108 @@ def bake_cube_lut(spec: ColorGradeSpec, output_path: Path, size: int = 33) -> Pa
     return bake_cinema_di_cube_lut(spec, output_path, size=size)
 
 
+def render_matte_split_pregrade_video(
+    *,
+    composited_mp4: Path,
+    alpha_mp4: Path,
+    spec: ColorGradeSpec,
+    output_mp4: Path,
+) -> Path:
+    """Fast FFmpeg Tier-2 Matte-Aware Split Subject (FG) vs Background (BG) pre-grade using `maskedmerge`."""
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    # Approximate EV shift -> FFmpeg eq brightness/gamma smoothly
+    fg_b = round(float(max(-0.35, min(0.35, spec.fg_exposure_ev * 0.24))), 4)
+    fg_c = round(float(max(0.75, min(1.35, spec.fg_contrast_scale))), 4)
+    fg_s = round(float(max(0.30, min(1.60, spec.fg_sat_scale))), 4)
+
+    bg_b = round(float(max(-0.45, min(0.35, spec.bg_exposure_ev * 0.24))), 4)
+    bg_s = round(float(max(0.0, min(1.60, spec.bg_sat_scale))), 4)
+    bg_r = round(float(max(-0.35, min(0.35, spec.bg_temp_shift * 0.45))), 4)
+    bg_bl = round(-bg_r, 4)
+
+    fc = (
+        f"[1:v][0:v]scale2ref[a_sc][v_ref];"
+        f"[a_sc]format=gray,gblur=sigma=3[a_soft];"
+        f"[v_ref]split=2[v_fg][v_bg];"
+        f"[v_fg]eq=brightness={fg_b}:contrast={fg_c}:saturation={fg_s},format=yuv420p[fg_g];"
+        f"[v_bg]eq=brightness={bg_b}:saturation={bg_s},"
+        f"colorbalance=rs={bg_r}:rm={bg_r}:bs={bg_bl}:bm={bg_bl},format=yuv420p[bg_g];"
+        f"[bg_g][fg_g][a_soft]maskedmerge,format=yuv420p[vout]"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(composited_mp4),
+        "-i",
+        str(alpha_mp4),
+        "-filter_complex",
+        fc,
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-shortest",
+        str(output_mp4),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return output_mp4
+
+
 def build_color_filtergraph(
     *,
     baked_lut: Path,
     external_lut: Path | None,
     spec: ColorGradeSpec,
 ) -> str:
-    """Build deterministic FFmpeg video filtergraph applying baked LUT, optional artist .cube LUT,
-    subtle film grain, and vignette."""
-    filters: list[str] = [f"lut3d=file='{_escape_ffmpeg_path(baked_lut)}':interp=tetrahedral"]
+    """Build deterministic FFmpeg Cinema DI filtergraph:
+    33x33x33 .cube LUT + optional artist LUT + subtle mid-shadow clarity + real optical 35mm halation
+    (screen-blended red-orange bloom) + organic film grain + optical vignette.
+    """
+    pre_filters: list[str] = [f"lut3d=file='{_escape_ffmpeg_path(baked_lut)}':interp=tetrahedral"]
     if external_lut is not None and external_lut.exists():
-        filters.append(f"lut3d=file='{_escape_ffmpeg_path(external_lut)}':interp=tetrahedral")
+        pre_filters.append(f"lut3d=file='{_escape_ffmpeg_path(external_lut)}':interp=tetrahedral")
+    if spec.shadow_clarity > 0.08:
+        # Gentle luma local micro-contrast for dark puffer jacket fold definition
+        amt = round(min(max(spec.shadow_clarity * 0.45, 0.05), 0.35), 3)
+        pre_filters.append(f"unsharp=lx=5:ly=5:la={amt}:cx=3:cy=3:ca=0.0")
+
+    post_filters: list[str] = []
     if spec.grain_strength > 0.5:
         strength = int(round(min(max(spec.grain_strength, 1.0), 25.0)))
-        filters.append(f"noise=alls={strength}:allf=t+u")
+        post_filters.append(f"noise=alls={strength}:allf=t+u")
     if spec.vignette > 0.02:
         angle = round(min(max(spec.vignette, 0.05), 0.75) * 1.1, 3)
-        filters.append(f"vignette=angle={angle}")
-    return ",".join(filters)
+        post_filters.append(f"vignette=angle={angle}")
+
+    # Real 35mm Optical Highlight Halation pass directly in FFmpeg!
+    if spec.halation_strength > 0.05:
+        opacity = round(min(max(spec.halation_strength * 0.34, 0.04), 0.24), 3)
+        tint_filter = (
+            "eq=saturation=0"
+            if (spec.bw_mode or spec.saturation <= 0.015)
+            else "colorbalance=rs=0.45:rm=0.40:gs=-0.08:gm=-0.12:bs=-0.42:bm=-0.40"
+        )
+        post_chain = f",{','.join(post_filters)}" if post_filters else ""
+        return (
+            f"{','.join(pre_filters)},format=yuv420p,split=2[di_base][di_hi];"
+            f"[di_hi]lutyuv=y='clip((val-142)*2.2,0,255)':u=128:v=128,gblur=sigma=12,{tint_filter}[di_halo];"
+            f"[di_base][di_halo]blend=all_mode=screen:all_opacity={opacity}{post_chain}"
+        )
+
+    return ",".join([*pre_filters, *post_filters])
 
 
 class Stage5ColorGradeService:
@@ -166,10 +252,15 @@ class Stage5ColorGradeService:
         qc_sheet_uri: str | None = None
         fiend_passes: list[dict[str, object]] = []
         fiend_lessons: list[str] = []
+        fiend_general_learnings: list[str] = []
+        fiend_missing_tools: list[str] = []
+        fiend_tool_switches: list[dict[str, object]] = []
+        fiend_active_tool = "resolve_di_global_35mm"
+        fiend_escalated = False
         scene_stats: dict[str, float] = {}
         critique = CritiqueResult(passed=True, score=8.5, model_used="technical_gate", summary="LUT synthesized.")
 
-        # Materialize upstream composited video (Stage 4 or Stage 3) so the Colorist Fiend inspects real frames!
+        # Materialize upstream composited video + Node 3 cached alpha matte for Tier-2 Subject/Set Split DI!
         src_video_uri = (
             upstream_tl.background_set.composited_video_uri
             if upstream_tl.background_set and upstream_tl.background_set.composited_video_uri
@@ -182,31 +273,68 @@ class Stage5ColorGradeService:
             except Exception:
                 src_video_local = None
 
+        alpha_video_local: Path | None = None
+        matte_key = str(parent_snap.params.get("matte_key") or "")
+        if matte_key:
+            local_alpha = cache_dir / "mattes" / matte_key / "alpha.mp4"
+            if local_alpha.exists():
+                alpha_video_local = local_alpha
+            else:
+                gcs_alpha_key = f"mattes/{matte_key}/alpha.mp4"
+                if self.storage.exists(bucket, gcs_alpha_key):
+                    try:
+                        scheme = "gs://" if self.settings.storage_mode == "gcs" else "local://"
+                        alpha_video_local = self.storage.materialize_uri(
+                            f"{scheme}{bucket}/{gcs_alpha_key}", cache_dir
+                        )
+                    except Exception:
+                        alpha_video_local = None
+
+        # Pull prior general color learnings from OCC Brain so future runs inherit hard-won lessons!
+        prior_learnings: list[str] = []
+        try:
+            mem_bundle = self.brain.get_node_memory_bundle("color_grade", project_id=project_id)
+            prior_learnings = [
+                str(ln.get("summary") or "")
+                for ln in mem_bundle.get("learnings", [])[-6:]
+                if ln.get("summary")
+            ]
+        except Exception:
+            prior_learnings = []
+
         style_meta = FRENCH_CINEMA_PRESETS.get(spec_a.preset_name)
         style_label = str(style_meta["label"]) if style_meta else spec_a.preset_name.replace("_", " ").title()
 
         with tempfile.TemporaryDirectory(prefix="occ_s5_") as tmp_str:
             tmp_dir = Path(tmp_str)
 
-            # Iterative Senior DI Colorist Fiend multi-pass visual review & refinement loop!
+            # Unchained Senior DI Colorist Fiend multi-pass visual review, memory & Tier-2 escalation loop!
             fiend_sheet_local = tmp_dir / "color_qc_contact_sheet.jpg"
             fiend_res = run_colorist_fiend_review_loop(
                 source_video_path=src_video_local,
+                alpha_video_path=alpha_video_local,
                 initial_spec=spec_a,
                 style_label=style_label,
                 mood_note=mood_note or upstream_tl.prompt,
                 contact_sheet_out=fiend_sheet_local,
                 settings=self.settings,
                 gemini=self.gemini,
-                max_passes=3,
+                prior_brain_learnings=prior_learnings,
+                max_passes=6,
                 target_score=8.6,
             )
             spec_a = fiend_res.winning_spec
             scene_stats = fiend_res.scene_stats
             fiend_lessons = fiend_res.translation_lessons
+            fiend_general_learnings = fiend_res.general_learnings
+            fiend_missing_tools = fiend_res.missing_tool_requests
+            fiend_tool_switches = [sw.model_dump(mode="json") for sw in fiend_res.tool_switches]
+            fiend_active_tool = fiend_res.active_tool
+            fiend_escalated = fiend_res.escalated
             fiend_passes = [
                 {
                     "pass_num": p.pass_num,
+                    "tool_name": p.tool_name,
                     "passed": p.passed,
                     "score": p.score,
                     "scopes": p.scopes,
@@ -214,10 +342,16 @@ class Stage5ColorGradeService:
                     "what_works": p.what_works,
                     "what_needs_fix": p.what_needs_fix,
                     "adjustment_applied": p.adjustment_applied,
+                    "this_edit_notes": p.this_edit_notes,
+                    "general_process_learning": p.general_process_learning,
+                    "missing_tool_request": p.missing_tool_request,
                     "contrast": p.spec.contrast,
                     "saturation": p.spec.saturation,
                     "shadow_lift": p.spec.shadow_lift,
                     "exposure_ev": p.spec.exposure_ev,
+                    "skin_hue_shift": p.spec.skin_hue_shift,
+                    "shadow_clarity": p.spec.shadow_clarity,
+                    "use_matte_split": p.spec.use_matte_split,
                     "halation_strength": p.spec.halation_strength,
                     "subtractive_density": p.spec.subtractive_density,
                 }
@@ -234,11 +368,44 @@ class Stage5ColorGradeService:
                 score=fiend_res.score,
                 model_used=fiend_res.model_used,
                 summary=(
-                    f"Colorist Fiend verified '{style_label}' in {len(fiend_res.passes)} DI pass(es) "
-                    f"({fiend_res.score:.1f}/10): {fiend_res.passes[-1].critique_summary}"
+                    f"Colorist Fiend verified '{style_label}' via {fiend_res.active_tool} in "
+                    f"{len(fiend_res.passes)} DI pass(es) ({fiend_res.score:.1f}/10): "
+                    f"{fiend_res.passes[-1].critique_summary}"
                 ),
                 issues=fiend_res.issues,
             )
+
+            # If Tier-2 Matte-Split DI is active, pre-render the split FG(Tex)/BG(Set) intermediate MP4
+            # so BOTH Stage 5 preview AND Stage 6 final/1080p master inherit exact FG/BG separation!
+            timeline_for_grade = upstream_tl
+            if (
+                has_active_matte_split(spec_a)
+                and src_video_local is not None
+                and alpha_video_local is not None
+                and upstream_tl.background_set is not None
+            ):
+                try:
+                    pregrade_mp4 = render_matte_split_pregrade_video(
+                        composited_mp4=src_video_local,
+                        alpha_mp4=alpha_video_local,
+                        spec=spec_a,
+                        output_mp4=tmp_dir / "pregrade_matte_split.mp4",
+                    )
+                    pregrade_uri = self.storage.upload_file(
+                        pregrade_mp4, bucket, f"{prefix}/pregrade_matte_split.mp4"
+                    )
+                    local_mirror = cache_dir / bucket / f"{prefix}/pregrade_matte_split.mp4"
+                    local_mirror.parent.mkdir(parents=True, exist_ok=True)
+                    local_mirror.write_bytes(pregrade_mp4.read_bytes())
+                    timeline_for_grade = upstream_tl.model_copy(
+                        update={
+                            "background_set": upstream_tl.background_set.model_copy(
+                                update={"composited_video_uri": pregrade_uri}
+                            )
+                        }
+                    )
+                except Exception:
+                    timeline_for_grade = upstream_tl
 
             baked_a = bake_cube_lut(spec_a, tmp_dir / "look_a.cube")
             lut_uri = self.storage.upload_file(baked_a, bucket, f"{prefix}/look.cube")
@@ -247,14 +414,14 @@ class Stage5ColorGradeService:
             ext_lut_a = self._resolve_external_lut(spec_a.lut_path, cache_dir)
             vf_a = build_color_filtergraph(baked_lut=baked_a, external_lut=ext_lut_a, spec=spec_a)
 
-            graded_tl_a = upstream_tl.model_copy(
+            graded_tl_a = timeline_for_grade.model_copy(
                 update={
                     "stage": "stage5_color",
                     "color": spec_a,
                     "notes": [
-                        *upstream_tl.notes,
-                        f"Stage 5 French Cinema DI ({COLOR_ENGINE_VERSION}): preset='{spec_a.preset_name}', "
-                        f"passes={len(fiend_res.passes)}, score={fiend_res.score:.1f}/10.",
+                        *timeline_for_grade.notes,
+                        f"Stage 5 Resolve Cinema DI ({COLOR_ENGINE_VERSION} / {fiend_active_tool}): "
+                        f"preset='{spec_a.preset_name}', passes={len(fiend_res.passes)}, score={fiend_res.score:.1f}/10.",
                     ],
                 }
             )
@@ -306,8 +473,13 @@ class Stage5ColorGradeService:
             "color_engine_version": COLOR_ENGINE_VERSION,
             "style_label": style_label,
             "color_qc_contact_sheet_uri": qc_sheet_uri,
+            "colorist_active_tool": fiend_active_tool,
+            "colorist_escalated": fiend_escalated,
             "colorist_fiend_passes": fiend_passes,
+            "colorist_fiend_tool_switches": fiend_tool_switches,
             "colorist_fiend_lessons": fiend_lessons,
+            "colorist_fiend_general_learnings": fiend_general_learnings,
+            "colorist_fiend_missing_tools": fiend_missing_tools,
             "scene_stats": scene_stats,
             "mood_note": mood_note,
             "variant_b_params": spec_b.model_dump(mode="json") if spec_b else None,

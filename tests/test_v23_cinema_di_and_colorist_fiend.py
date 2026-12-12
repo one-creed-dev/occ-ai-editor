@@ -44,7 +44,7 @@ def _make_synthetic_frame(h: int = 160, w: int = 90, dark: bool = False) -> np.n
 
 
 def test_five_french_presets_and_legacy_aliases(tmp_path: Path) -> None:
-    assert COLOR_ENGINE_VERSION == "v3_french_di_2383"
+    assert COLOR_ENGINE_VERSION == "v4_resolve_di"
     assert len(FRENCH_CINEMA_PRESETS) == 5
     expected = {
         "french_nocturne_35mm",
@@ -178,3 +178,106 @@ def test_transcribe_voice_endpoint_validation(tmp_path: Path) -> None:
     )
     assert resp_short.status_code == 200
     assert resp_short.json()["text"] == ""
+
+
+def test_skin_qualifier_and_tier2_matte_split_isolation() -> None:
+    # Build a synthetic frame with distinct warm skin (FG) and cool blue set (BG)
+    frame = _make_synthetic_frame(h=120, w=80, dark=False)
+    frame[:25, :] = [0.15, 0.25, 0.45]  # Cool blue background top strip
+    alpha = np.zeros((120, 80), dtype=np.float32)
+    alpha[25:, 15:65] = 1.0  # Foreground subject mask
+
+    base_spec = ColorGradeSpec(
+        preset_name="french_nocturne_35mm",
+        exposure_ev=0.0,
+        contrast=1.0,
+        saturation=1.0,
+        subtractive_density=0.0,
+        halation_strength=0.0,
+        vignette=0.0,
+        grain_strength=0.0,
+        shadow_clarity=0.0,
+    )
+    # 1. Dedicated skin hue shift rotates skin without shifting blue background
+    skin_shifted_spec = base_spec.model_copy(update={"skin_hue_shift": -12.0})
+    out_base = apply_cinema_di_to_frame(frame, base_spec, add_grain=False)
+    out_skin = apply_cinema_di_to_frame(frame, skin_shifted_spec, add_grain=False)
+    bg_diff = float(np.mean(np.abs(out_skin[:15, :] - out_base[:15, :])))
+    skin_r_minus_g_base = float(np.mean(out_base[35:55, 28:52, 0] - out_base[35:55, 28:52, 1]))
+    skin_r_minus_g_shift = float(np.mean(out_skin[35:55, 28:52, 0] - out_skin[35:55, 28:52, 1]))
+    assert bg_diff < 0.01  # Background untouched
+    assert skin_r_minus_g_shift > skin_r_minus_g_base  # Skin shifted toward richer rose-red
+
+    # 2. Tier-2 Matte Split darkens BG while keeping FG bright
+    split_spec = base_spec.model_copy(
+        update={"use_matte_split": True, "bg_exposure_ev": -0.8, "fg_exposure_ev": 0.15}
+    )
+    out_split = apply_cinema_di_to_frame(frame, split_spec, alpha_01=alpha, add_grain=False)
+    assert float(np.mean(out_split[:15, :])) < float(np.mean(out_base[:15, :])) * 0.72
+    assert float(np.mean(out_split[35:55, 28:52])) > float(np.mean(out_base[35:55, 28:52]))
+
+
+def test_ffmpeg_halation_and_matte_split_filtergraph_executes(tmp_path: Path) -> None:
+    import subprocess
+
+    from pipeline.stage5_color_grade import (
+        build_color_filtergraph,
+        render_matte_split_pregrade_video,
+    )
+
+    vid_path = tmp_path / "src.mp4"
+    alpha_path = tmp_path / "alpha.mp4"
+    w_src = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (96, 160))
+    w_alp = cv2.VideoWriter(str(alpha_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (96, 160))
+    frame_bgr = cv2.cvtColor(
+        np.clip(_make_synthetic_frame(160, 96) * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR
+    )
+    mask_bgr = np.zeros((160, 96, 3), dtype=np.uint8)
+    mask_bgr[30:, 20:76] = 255
+    for _ in range(10):
+        w_src.write(frame_bgr)
+        w_alp.write(mask_bgr)
+    w_src.release()
+    w_alp.release()
+
+    spec = ColorGradeSpec(
+        preset_name="french_nocturne_35mm",
+        **COLOR_PRESETS["french_nocturne_35mm"],
+        use_matte_split=True,
+        bg_exposure_ev=-0.25,
+        fg_exposure_ev=0.10,
+    )
+    pre_mp4 = render_matte_split_pregrade_video(
+        composited_mp4=vid_path,
+        alpha_mp4=alpha_path,
+        spec=spec,
+        output_mp4=tmp_path / "pregrade.mp4",
+    )
+    assert pre_mp4.exists() and pre_mp4.stat().st_size > 1000
+
+    lut_path = bake_cinema_di_cube_lut(spec, tmp_path / "look.cube", size=17)
+    vf = build_color_filtergraph(baked_lut=lut_path, external_lut=None, spec=spec)
+    assert "blend=all_mode=screen" in vf
+    out_mp4 = tmp_path / "graded.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(pre_mp4),
+            "-filter_complex",
+            f"[0:v]{vf}[vout]",
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            str(out_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert out_mp4.exists() and out_mp4.stat().st_size > 1000

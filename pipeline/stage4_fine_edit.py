@@ -25,6 +25,7 @@ from core.matting_engine import (
     extract_video_matte,
 )
 from core.occ_brain import OCCBrain
+from core.qc_reviewer import audit_matte_and_composite
 from core.schemas import (
     BackgroundSetSpec,
     CritiqueResult,
@@ -287,12 +288,25 @@ class Stage4FineEditService:
             local_mirror.parent.mkdir(parents=True, exist_ok=True)
             local_mirror.write_bytes(comp_mp4.read_bytes())
 
-            critique = self._run_compositing_qc(
-                mid_fg_png=matte.mid_fg_png,
-                mid_alpha_png=matte.mid_alpha_png,
-                bg_local=bg_local,
+            qc_sheet_local = Path(tmp_str) / "qc_contact_sheet.jpg"
+            audit_report = audit_matte_and_composite(
+                fg_despilled_mp4=matte.fg_despilled_path,
+                alpha_mp4=matte.alpha_video_path,
+                composited_mp4=comp_mp4,
                 set_label=set_asset.label,
+                contact_sheet_out=qc_sheet_local,
+                settings=self.settings,
+                gemini=self.gemini,
+                is_green_screen=is_gs,
             )
+            qc_sheet_uri: str | None = None
+            if audit_report.contact_sheet_path and audit_report.contact_sheet_path.exists():
+                qc_sheet_uri = self.storage.upload_file(
+                    audit_report.contact_sheet_path,
+                    bucket,
+                    f"{prefix}/qc_contact_sheet.jpg",
+                )
+            critique = audit_report.to_critique()
 
         bg_spec = BackgroundSetSpec(
             set_id=set_asset.set_id,
@@ -326,6 +340,15 @@ class Stage4FineEditService:
                 "set_label": set_asset.label,
                 "matte_key": matte_key,
                 "matte_engine_version": MATTE_ENGINE_VERSION,
+                "qc_contact_sheet_uri": qc_sheet_uri,
+                "qc_metrics": {
+                    "frames_scanned": audit_report.frames_scanned,
+                    "max_temporal_flicker_pct": audit_report.max_temporal_flicker_pct,
+                    "max_missing_subject_pct": audit_report.max_missing_subject_pct,
+                    "max_edge_green_spill": audit_report.max_edge_green_spill,
+                    "foreground_black_crush_pct": audit_report.foreground_black_crush_pct,
+                    "avg_edge_width_px": audit_report.avg_edge_width_px,
+                },
                 "light_wrap_strength": wrap,
                 "subtle_motion": motion,
                 "target_height": target_height,

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from core.config import OCCSettings
 from core.occ_brain import OCCBrain
+from core.qc_reviewer import audit_caption_timing_integrity, audit_final_render_exposure
 from core.schemas import (
     CaptionEvent,
     CaptionStyleSpec,
@@ -578,6 +579,7 @@ class Stage6CaptionsAudioService:
                 add_cut_sfx=False,
             )
             measured_lufs = measure_integrated_lufs(clean_mp4)
+            exposure_audit = audit_final_render_exposure(clean_mp4)
             final_tl.audio_mix.measured_lufs = measured_lufs
             final_clean_uri = self.storage.upload_file(
                 clean_mp4, bucket, f"{prefix}/final_clean.mp4"
@@ -606,6 +608,12 @@ class Stage6CaptionsAudioService:
 
         issues: list[str] = []
         suggestions: list[str] = []
+        issues.extend(audit_caption_timing_integrity(overlay_pngs))
+        if not exposure_audit.get("ok", True):
+            issues.append(
+                f"Final graded frame shows heavy center black-clipping ({exposure_audit.get('black_crush_pct')}% < 1.5% luma)."
+            )
+            suggestions.append("Review Stage 5 shadow lift or contrast so dark clothing retains texture.")
         if burn_captions and not caption_events:
             suggestions.append(
                 "No Stage 1 lyrics were attached yet; add or verify lyrics to burn synced kinetic captions."

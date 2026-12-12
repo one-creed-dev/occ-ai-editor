@@ -218,3 +218,47 @@ def test_refine_greenscreen_alpha_locks_dark_bottom_left_sleeve() -> None:
     assert float(refined[5:25, 0:15].mean()) < 0.05
     # Bottom-left pitch-black jacket sleeve must be fully restored to opaque foreground
     assert float(refined[90:115, 0:18].mean()) > 0.95
+
+
+def test_slog3_to_rec709_does_not_crush_dark_jackets_and_protects_upper_hood() -> None:
+    """Filmic S-Log3 normalization must preserve shadow detail and adaptive Lab keyer must protect upper hoods."""
+    from core.matting_engine import refine_greenscreen_alpha, slog3_to_neutral_rec709
+
+    # Real Sony S-Log3 jacket shadow sits around 0.09..0.14
+    slog3_shadow = np.full((16, 16, 3), 0.11, dtype=np.float32)
+    rec = slog3_to_neutral_rec709(slog3_shadow)
+    assert float(rec.mean()) > 0.06, "S-Log3 dark jacket shadow was crushed to black!"
+
+    # Simulate Tex wearing a cream/beige hoodie in the UPPER half (y=25..45%) against green screen
+    h, w = 120, 80
+    rgb = np.zeros((h, w, 3), dtype=np.float32)
+    rgb[..., 0], rgb[..., 1], rgb[..., 2] = 0.25, 0.36, 0.15  # green screen
+    rgb[20:, 24:56] = [0.22, 0.18, 0.14]  # face + torso
+    rgb[35:52, 12:26] = [0.58, 0.55, 0.48]  # cream hoodie collar in UPPER half (y < 48%!)
+
+    rvm_alpha = np.zeros((h, w), dtype=np.float32)
+    rvm_alpha[20:, 24:56] = 0.98
+    # Simulate RVM hesitating / dropping cream hoodie fold to 0.10
+    rvm_alpha[35:52, 12:26] = 0.10
+
+    refined = refine_greenscreen_alpha(rvm_alpha, rgb, is_green_screen=True)
+    # Upper-half cream hoodie attached to subject MUST be preserved solid!
+    assert float(refined[38:48, 15:24].mean()) > 0.92
+    # Pure green screen stays transparent
+    assert float(refined[5:20, 0:15].mean()) < 0.05
+
+
+def test_qc_reviewer_detects_caption_overlap() -> None:
+    """Programmatic caption timing auditor must catch any overlapping intervals."""
+    from core.qc_reviewer import audit_caption_timing_integrity
+
+    clean_issues = audit_caption_timing_integrity(
+        [(Path("a.png"), 1.0, 1.495), (Path("b.png"), 1.500, 2.000)]
+    )
+    assert clean_issues == []
+
+    bad_issues = audit_caption_timing_integrity(
+        [(Path("a.png"), 1.0, 1.550), (Path("b.png"), 1.500, 2.000)]
+    )
+    assert len(bad_issues) == 1
+    assert "overlap" in bad_issues[0].lower()

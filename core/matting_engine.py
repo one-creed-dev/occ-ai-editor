@@ -22,10 +22,10 @@ import numpy as np
 
 RVM_MODEL_URL = (
     "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/"
-    "rvm_mobilenetv3_fp32.onnx"
+    "rvm_resnet50_fp32.onnx"
 )
-RVM_MODEL_FILENAME = "rvm_mobilenetv3_fp32.onnx"
-MATTE_ENGINE_VERSION = "v6_crisp"
+RVM_MODEL_FILENAME = "rvm_resnet50_fp32.onnx"
+MATTE_ENGINE_VERSION = "v7_adaptive"
 
 
 @dataclass
@@ -54,19 +54,19 @@ def ensure_rvm_model(models_dir: Path) -> Path:
 
 
 def slog3_to_neutral_rec709(rgb_01: np.ndarray) -> np.ndarray:
-    """Convert normalized Sony S-Log3 RGB [0..1] to clean neutral Rec.709 RGB [0..1].
+    """Convert normalized Sony S-Log3 RGB [0..1] to clean filmic Rec.709 RGB [0..1] with ZERO black clipping.
 
-    Matches the exact S-Log3 -> Rec.709 filmic tone-map in Stage 5 so matted foregrounds
-    sit natively in Rec.709 space alongside generative 2D sets before Stage 5 creative LUTs.
+    Anchors the filmic toe smoothly at S-Log3 deep black (~0.038) so dark olive puffer jackets and
+    inside-hood shadows retain rich fabric texture instead of crushing to 0.000 before matting or grading.
     """
-    x = np.clip((rgb_01 - 0.085) * 1.48, 0.0, 1.0)
-    # Soft S-curve + clean gamma lift for natural skin tones
-    x = np.power(x, 0.90)
-    x = np.clip((x - 0.5) * 1.12 + 0.5, 0.0, 1.0)
-    # Slight saturation recovery from flat log chroma
+    x = np.clip((rgb_01 - 0.038) / 0.88, 0.0, 1.0)
+    x = np.power(x, 0.84)
+    # Gentle filmic S-curve preserving endpoints 0->0 and 1->1 without hard-clipping shadows
+    x = np.clip(x + 0.045 * np.sin(2.0 * np.pi * x - np.pi), 0.0, 1.0)
+    # Natural chroma recovery from flat log space
     luma = 0.2126 * x[..., 0] + 0.7152 * x[..., 1] + 0.0722 * x[..., 2]
     luma_3 = luma[..., None]
-    out = np.clip(luma_3 + (x - luma_3) * 1.24, 0.0, 1.0)
+    out = np.clip(luma_3 + (x - luma_3) * 1.28, 0.0, 1.0)
     return out.astype(np.float32)
 
 
@@ -140,38 +140,90 @@ def _fast_guided_filter_gray(
     return np.clip(mean_a * guide_gray + mean_b, 0.0, 1.0).astype(np.float32)
 
 
+def estimate_adaptive_screen_prob(
+    rec709_rgb_01: np.ndarray,
+    rvm_alpha: np.ndarray,
+    prev_stats: tuple[float, ...] | None = None,
+) -> tuple[np.ndarray, tuple[float, ...] | None]:
+    """Estimate per-pixel probability of belonging to THIS clip's measured green screen in CIE Lab.
+
+    Automatically samples the actual green-screen wall from high-confidence background pixels
+    (zero hardcoded spatial zones or brittle RGB cutoffs). Cream hoodies, inside-hood shadows,
+    and dark puffer sleeves sit miles away from the measured screen cluster in Lab (a*, b*, L*).
+    """
+    lab = cv2.cvtColor(
+        (np.clip(rec709_rgb_01, 0.0, 1.0) * 255.0).astype(np.uint8),
+        cv2.COLOR_RGB2LAB,
+    ).astype(np.float32)
+    l_ch, a_ch, b_ch = lab[..., 0], lab[..., 1], lab[..., 2]
+
+    # Sample genuine lit green-screen pixels (confident RVM bg AND green side of Lab a* < 124).
+    # Require >= 35% of confident neural background to be green so non-GS / tiny-strip frames fall back cleanly.
+    conf_bg = rvm_alpha < 0.04
+    gs_sample = conf_bg & (a_ch < 124.0) & (l_ch > 40.0)
+    gs_count = int(gs_sample.sum())
+    bg_count = max(1, int(conf_bg.sum()))
+    stats: tuple[float, ...] | None = prev_stats
+    if gs_count >= 50 and (gs_count / float(bg_count)) >= 0.35:
+        med_l = float(np.median(l_ch[gs_sample]))
+        med_a = float(np.median(a_ch[gs_sample]))
+        med_b = float(np.median(b_ch[gs_sample]))
+        std_a = max(3.5, float(np.percentile(np.abs(a_ch[gs_sample] - med_a), 90)))
+        std_b = max(4.5, float(np.percentile(np.abs(b_ch[gs_sample] - med_b), 90)))
+        std_l = max(18.0, float(np.percentile(np.abs(l_ch[gs_sample] - med_l), 90)))
+        cur = (med_l, med_a, med_b, std_l, std_a, std_b)
+        stats = tuple(0.8 * p + 0.2 * c for p, c in zip(prev_stats, cur, strict=True)) if prev_stats else cur
+
+    if stats is None:
+        return np.zeros(rvm_alpha.shape[:2], dtype=np.float32), None
+
+    med_l, med_a, med_b, std_l, std_a, std_b = stats
+    da = (a_ch - med_a) / (std_a * 1.65)
+    db = (b_ch - med_b) / (std_b * 1.90)
+    dl = np.maximum(0.0, (med_l - l_ch) - std_l * 1.1) / (std_l * 1.1)
+    dist = np.sqrt(da * da + db * db + dl * dl)
+    screen_prob = np.clip(1.0 - (dist - 0.85) / 1.35, 0.0, 1.0).astype(np.float32)
+    screen_prob = np.where(a_ch >= 126.0, 0.0, screen_prob)
+    return screen_prob.astype(np.float32), stats
+
+
 def refine_greenscreen_alpha(
     rvm_alpha: np.ndarray,
     rec709_rgb_01: np.ndarray,
     is_green_screen: bool = True,
-) -> np.ndarray:
-    """Refine RVM neural alpha: protect dark olive jacket sleeves, knock out trapped green gaps & finger fringes."""
+    prev_screen_stats: tuple[float, ...] | None = None,
+    return_stats: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[float, ...] | None]:
+    """Principled clip-adaptive Lab chroma + ResNet50 neural matte fusion (zero spatial y-cutoff hacks)."""
     alpha = np.clip(rvm_alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape[:2]
 
     r = rec709_rgb_01[..., 0]
     g = rec709_rgb_01[..., 1]
     b = rec709_rgb_01[..., 2]
-    green_dom = g - np.maximum(r, b)
     luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
 
-    # 1. Pure green-screen chroma knockout: eliminates trapped bright-green triangles inside cupped
-    #    fingers or between arms/torso that RVM occasionally leaves semi-opaque (never hits dark olive jacket!)
-    if is_green_screen:
-        pure_gs = (g > 0.22) & (green_dom > 0.068)
-        gs_kill = np.clip((green_dom - 0.058) * 9.5, 0.0, 1.0)
-        alpha = np.where(pure_gs, alpha * (1.0 - gs_kill), alpha)
+    screen_prob, stats = (
+        estimate_adaptive_screen_prob(rec709_rgb_01, alpha, prev_stats=prev_screen_stats)
+        if is_green_screen
+        else (np.zeros((h, w), dtype=np.float32), None)
+    )
+    has_measured_screen = is_green_screen and stats is not None
 
-    # 2. Border flood-fill: in the upper frame any alpha < 0.25 seeds background (handles dark studio corners);
-    #    in the lower torso/sleeve region on green-screen shoots, ONLY lit green-screen pixels seed background
-    #    so pitch-black shadow puffer sleeves touching the left/right border NEVER enter bg_seed!
-    y_grid = np.arange(h)[:, None]
-    lower_half = y_grid > int(h * 0.48)
-    if is_green_screen:
-        bg_seed = (
-            ((~lower_half) & (alpha < 0.25))
-            | (lower_half & (alpha < 0.35) & (g > 0.16) & (green_dom > 0.015))
-        ).astype(np.uint8)
+    # 1. Pure measured green-screen knockout (eliminates trapped green triangles inside cupped fingers
+    #    or between dreads/cheeks without ever touching beige hoods or dark olive sleeves)
+    if has_measured_screen:
+        pure_screen = screen_prob > 0.72
+        alpha = np.where(
+            pure_screen,
+            alpha * (1.0 - np.clip((screen_prob - 0.72) / 0.22, 0.0, 1.0)),
+            alpha,
+        )
+
+    # 2. Uniform border flood-fill across ALL heights (no brittle y>48% split!):
+    #    on measured green-screen clips, ONLY pixels matching the measured backdrop chroma seed bg.
+    if has_measured_screen:
+        bg_seed = ((alpha < 0.35) & (screen_prob > 0.20)).astype(np.uint8)
     else:
         bg_seed = (alpha < 0.25).astype(np.uint8)
 
@@ -187,63 +239,50 @@ def refine_greenscreen_alpha(
             cv2.floodFill(flood, mask, (w - 1, y), 2)
 
     is_true_bg = flood == 2
-    interior_fg = (~is_true_bg).astype(np.uint8)
-    # Keep only non-background regions connected to confident neural foreground (alpha > 0.5)
-    # so isolated dark studio props near borders never turn opaque while dark sleeves attached to torso do.
-    num_labels, labels = cv2.connectedComponents(interior_fg, connectivity=8)
-    confident_fg = alpha > 0.5
-    connected_fg = np.zeros((h, w), dtype=np.uint8)
+    non_bg = (~is_true_bg).astype(np.uint8)
+
+    # Keep only non-background components connected to confident neural foreground (alpha > 0.50)
+    num_labels, labels = cv2.connectedComponents(non_bg, connectivity=8)
+    confident_fg = alpha > 0.50
+    subject_region = np.zeros((h, w), dtype=bool)
     for lbl in range(1, num_labels):
         comp = labels == lbl
         if np.any(comp & confident_fg):
-            connected_fg[comp] = 1
+            subject_region |= comp
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    deep_interior = cv2.erode(connected_fg, kernel, iterations=1)
+    # 3. Protect ANY non-screen subject pixel attached to Tex (cream hoodies, inside-hood shadows,
+    #    dark bottom-left sleeves, torso pinholes) with a 1px erosion so outer silhouette stays smooth.
+    if has_measured_screen:
+        non_screen_subject = subject_region & (screen_prob < 0.08)
+        core_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        non_screen_core = cv2.erode(non_screen_subject.astype(np.uint8), core_kernel) > 0
+        alpha = np.where(non_screen_core, np.maximum(alpha, 1.0), alpha)
 
-    is_bright_greenscreen = (g > 0.22) & (green_dom > 0.050)
-    # Protect dark non-green jacket/torso pixels attached to the subject even if RVM drops raw alpha to 0.0
-    safe_interior = (deep_interior > 0) & (~is_bright_greenscreen)
-    dark_jacket_border = (
-        (connected_fg > 0)
-        & (~is_bright_greenscreen)
-        & (luma < 0.32)
-        & (green_dom < 0.015)
-        & lower_half
-    )
-    alpha = np.where(safe_interior | dark_jacket_border, np.maximum(alpha, 1.0), alpha)
+        # 4. Gentle screen-tinted edge choke strictly on pixels carrying actual screen chroma
+        edge_screen = (~non_screen_core) & (alpha > 0.01) & (alpha < 0.90) & (screen_prob > 0.25)
+        alpha = np.where(edge_screen, alpha * (1.0 - np.clip((screen_prob - 0.25) * 1.4, 0.0, 0.95)), alpha)
 
-    if is_green_screen:
-        # Tightly choke remaining 1-2px green-contaminated motion-blur rim halos around fingers, arms & dreads
-        edge_zone = (
-            (~safe_interior)
-            & (~dark_jacket_border)
-            & (alpha > 0.01)
-            & (alpha < 0.90)
-            & (g > 0.17)
-            & (green_dom > 0.015)
-        )
-        suppression = np.clip((green_dom - 0.015) * 8.0, 0.0, 0.98)
-        alpha = np.where(edge_zone, alpha * (1.0 - suppression), alpha)
-
-        # Edge-preserving guided filter snaps soft neural alpha directly onto crisp high-res RGB edges
-        guide = np.clip(luma * 0.60 + np.clip(green_dom * 3.5, 0.0, 1.0) * 0.40, 0.0, 1.0).astype(
-            np.float32
-        )
-        guided = _fast_guided_filter_gray(guide, alpha, radius=3, eps=1.2e-3)
+        # 5. Edge-preserving guided filter (radius=2) snapping neural edges onto crisp high-res RGB + Lab edges
+        guide = np.clip(luma * 0.55 + (1.0 - screen_prob) * 0.45, 0.0, 1.0).astype(np.float32)
+        guided = _fast_guided_filter_gray(guide, alpha, radius=2, eps=1.0e-3)
         edge_band = (alpha > 0.01) & (alpha < 0.99)
         eb_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         eb_dilated = cv2.dilate(edge_band.astype(np.uint8), eb_kernel) > 0
-        alpha = np.where(eb_dilated & (~safe_interior) & (~dark_jacket_border), 0.25 * alpha + 0.75 * guided, alpha)
+        alpha = np.where(eb_dilated & (~non_screen_core), 0.30 * alpha + 0.70 * guided, alpha)
 
-        # Crisp optical matte contrast tightening (Nuke Clip Black/White 0.16..0.86 + smoothstep)
-        # Converts wide 4-5px fuzzy neural feather into a clean 1-1.5px camera-sharp anti-aliased edge.
-        alpha = np.clip((alpha - 0.16) / (0.86 - 0.16), 0.0, 1.0).astype(np.float32)
+        # 6. Clean gentle optical edge contrast (0.08..0.92 — crisp without chewing into hoods or dreads)
+        alpha = np.clip((alpha - 0.08) / (0.92 - 0.08), 0.0, 1.0).astype(np.float32)
         alpha = (alpha * alpha * (3.0 - 2.0 * alpha)).astype(np.float32)
+    else:
+        # Fallback when no green screen exists (e.g. non-GS shoot or synthetic neutral test frame)
+        deep_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        deep_interior = cv2.erode(subject_region.astype(np.uint8), deep_kernel, iterations=1) > 0
+        alpha = np.where(deep_interior, np.maximum(alpha, 1.0), alpha)
 
-    alpha = np.where(alpha < 0.03, 0.0, alpha)
-    alpha = np.where(alpha > 0.97, 1.0, alpha)
-    return alpha.astype(np.float32)
+    alpha = np.where(alpha < 0.02, 0.0, alpha)
+    alpha = np.where(alpha > 0.98, 1.0, alpha)
+    out_alpha = alpha.astype(np.float32)
+    return (out_alpha, stats) if return_stats else out_alpha
 
 
 def composite_frame_with_light_wrap(
@@ -364,8 +403,8 @@ def extract_video_matte(
     model_path = ensure_rvm_model(models_dir)
     sess = _create_rvm_session(model_path)
 
-    # Downsample ratio tuned for crisp hair/dreadlock/finger detail at native 720x1280
-    ds_ratio = np.array([0.40 if out_h <= 1280 else 0.30], dtype=np.float32)
+    # Studio-grade ResNet50 backbone downsample ratio tuned for native 720x1280 crisp detail
+    ds_ratio = np.array([0.30 if out_h <= 1280 else 0.25], dtype=np.float32)
     rec = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
 
     # Stream raw frames directly into FFmpeg encoders (fast, tiny memory footprint, browser-safe H.264)
@@ -437,6 +476,9 @@ def extract_video_matte(
     mid_idx = max(1, int(total_frames * 0.35)) if total_frames > 10 else 0
     saved_mid = False
     idx = 0
+    prev_screen_stats: tuple[float, ...] | None = None
+    prev_alpha: np.ndarray | None = None
+    prev_rgb: np.ndarray | None = None
     try:
         while True:
             ok, bgr = cap.read()
@@ -447,7 +489,7 @@ def extract_video_matte(
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
             rec709 = slog3_to_neutral_rec709(rgb) if is_log_profile else rgb
 
-            # Feed normalized Rec.709 frame to RVM so dark hair/shadows have crisp contrast
+            # Feed uncrushed filmic Rec.709 frame to ResNet50 RVM so dark hoods & sleeves stay intact
             src_tensor = np.transpose(rec709, (2, 0, 1))[None, ...]
             fgr_out, pha_out, rec[0], rec[1], rec[2], rec[3] = sess.run(
                 None,
@@ -462,7 +504,21 @@ def extract_video_matte(
             )
             del fgr_out
             raw_alpha = pha_out[0, 0]
-            alpha = refine_greenscreen_alpha(raw_alpha, rec709, is_green_screen=is_green_screen)
+            alpha, prev_screen_stats = refine_greenscreen_alpha(
+                raw_alpha,
+                rec709,
+                is_green_screen=is_green_screen,
+                prev_screen_stats=prev_screen_stats,
+                return_stats=True,
+            )
+            # Motion-aware temporal alpha smoothing: suppresses frame-to-frame hood/edge flicker
+            # strictly where raw camera RGB barely moved while staying 100% crisp on fast hand gestures.
+            if prev_alpha is not None and prev_rgb is not None:
+                rgb_diff = np.mean(np.abs(rec709 - prev_rgb), axis=-1)
+                static_w = np.clip(1.0 - rgb_diff / 0.04, 0.0, 0.45)
+                alpha = (alpha * (1.0 - static_w) + prev_alpha * static_w).astype(np.float32)
+            prev_alpha = alpha
+            prev_rgb = rec709
             fg_clean = (
                 suppress_green_spill(rec709, alpha, strength=despill_strength)
                 if is_green_screen

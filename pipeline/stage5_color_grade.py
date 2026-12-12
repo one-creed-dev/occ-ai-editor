@@ -144,8 +144,15 @@ def bake_cube_lut(spec: ColorGradeSpec, output_path: Path, size: int = 17) -> Pa
     rgb[:, 1] *= g_gain
     rgb[:, 2] *= b_gain
 
-    # 3. Shadow lift & contrast around 0.5 pivot
-    rgb = (rgb - 0.5) * spec.contrast + 0.5 + spec.shadow_lift
+    # 3. Filmic shadow-preserving contrast (deepens contrast smoothly without hard-clipping dark clothing)
+    rgb_c = (rgb - 0.45) * spec.contrast + 0.45 + spec.shadow_lift
+    toe_knee = 0.11
+    below_toe = np.maximum(toe_knee - rgb_c, 0.0)
+    rgb = np.where(
+        rgb_c < toe_knee,
+        toe_knee * np.exp(-below_toe / toe_knee),
+        rgb_c,
+    )
 
     # 4. Soft highlight roll-off (filmic shoulder)
     if spec.highlight_rolloff < 1.0:

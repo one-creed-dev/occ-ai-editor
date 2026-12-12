@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Dashboard
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
+dashboard/tsconfig.tsbuildinfo
+
+# Secrets & Environment
+.env
+.env.local
+.env.*.local
+*.json.key
+*service-account*.json
+credentials/
+
+# Local OCC workspace cache & media (never commit raw video/audio)
+.occ_workspace/
+*.mp4
+*.mov
+*.mxf
+*.mkv
+*.avi
+*.wav
+*.mp3
+*.flac
+*.aiff
+*.cube
+
+# OS
+.DS_Store
+Thumbs.db

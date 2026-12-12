@@ -1,0 +1,443 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import { Clapperboard, Film, Brain, Plus, Sparkles, Loader2, X } from "lucide-react";
+import {
+  api,
+  BrainSummary,
+  FootageItem,
+  NodePreviewsResponse,
+  PresetsResponse,
+  ProjectDetail,
+  ProjectHead,
+  SongManifest,
+} from "@/lib/api";
+import { ABVideoPlayer } from "@/components/ABVideoPlayer";
+import { DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
+import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
+import { CatalogueTab } from "@/components/CatalogueTab";
+import { BrainTab } from "@/components/BrainTab";
+
+export default function StudioPage() {
+  const [tab, setTab] = useState<"studio" | "catalogue" | "brain">("studio");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [songs, setSongs] = useState<SongManifest[]>([]);
+  const [footage, setFootage] = useState<FootageItem[]>([]);
+  const [projects, setProjects] = useState<ProjectHead[]>([]);
+  const [presets, setPresets] = useState<PresetsResponse | null>(null);
+  const [brain, setBrain] = useState<BrainSummary | null>(null);
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
+  const [nodePreviews, setNodePreviews] = useState<NodePreviewsResponse | null>(null);
+  const [focusedNode, setFocusedNode] = useState<DagNodeKey>("base_take");
+  const [composingLabel, setComposingLabel] = useState<string | null>(null);
+
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [newSongId, setNewSongId] = useState("");
+  const [newWindow, setNewWindow] = useState("");
+  const [newPrompt, setNewPrompt] = useState(
+    "Clean continuous single take, elusive high-fashion vibe, exact timestamp linger until next word"
+  );
+  const [newColorA, setNewColorA] = useState("occ_high_fashion_elusive");
+  const [newFadeOut, setNewFadeOut] = useState(1200);
+  const [runningEdit, setRunningEdit] = useState(false);
+
+  const refreshProjectAndPreviews = useCallback(async (pid: string) => {
+    const [detail, prev] = await Promise.all([
+      api.projectDetail(pid),
+      api.nodePreviews(pid).catch(() => null),
+    ]);
+    setProjectDetail(detail);
+    setNodePreviews(prev);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    try {
+      setError(null);
+      const [s, f, p, pr, br] = await Promise.all([
+        api.songs(),
+        api.footage(),
+        api.projects(),
+        api.presets(),
+        api.brain(),
+      ]);
+      setSongs(s);
+      setFootage(f);
+      setProjects(p);
+      setPresets(pr);
+      setBrain(br);
+
+      const defaultSong =
+        s.find((x) => x.title.toLowerCase().includes("little history")) || s[0];
+      if (defaultSong && !newSongId) {
+        setNewSongId(defaultSong.song_id);
+        setNewWindow(defaultSong.reel_windows[0]?.label || "reel_1");
+      }
+
+      if (p.length > 0) {
+        const pid = selectedProjectId || p[0].project_id;
+        setSelectedProjectId(pid);
+        await refreshProjectAndPreviews(pid);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to connect to OCC API on :8000");
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedProjectId, newSongId, refreshProjectAndPreviews]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const selectProject = async (pid: string) => {
+    setSelectedProjectId(pid);
+    setNodePreviews(null);
+    await refreshProjectAndPreviews(pid);
+  };
+
+  const handleRunNewEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSongId) return;
+    setRunningEdit(true);
+    setError(null);
+    try {
+      const detail = await api.runProject({
+        song_id: newSongId,
+        prompt: newPrompt,
+        window_spec: newWindow || null,
+        aspect_ratio: "9:16",
+        cut_style: "single_take",
+        color_preset: newColorA,
+        variant_b_color_preset: null,
+        fade_out_ms: newFadeOut,
+      });
+      setSelectedProjectId(detail.head.project_id);
+      setProjectDetail(detail);
+      setShowNewForm(false);
+      await refreshProjectAndPreviews(detail.head.project_id);
+      const updatedProjects = await api.projects();
+      setProjects(updatedProjects);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Edit run failed");
+    } finally {
+      setRunningEdit(false);
+    }
+  };
+
+  const handleComposeDag = async (
+    payload: {
+      clip_id?: string | null;
+      color_preset?: string | null;
+      caption_style?: string | null;
+      burn_captions?: boolean | null;
+      fade_out_ms?: number | null;
+      color_mood_note?: string;
+    },
+    statusLabel: string
+  ) => {
+    if (!selectedProjectId) return;
+    setError(null);
+    setComposingLabel(statusLabel);
+    try {
+      const detail = await api.composeDag(selectedProjectId, payload);
+      setProjectDetail(detail);
+      const [prev, updatedProjects] = await Promise.all([
+        api.nodePreviews(selectedProjectId).catch(() => null),
+        api.projects(),
+      ]);
+      setNodePreviews(prev);
+      setProjects(updatedProjects);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to compose DAG node");
+    } finally {
+      setComposingLabel(null);
+    }
+  };
+
+  const handleFeedback = async (payload: {
+    winner_variant: "A" | "B" | "single";
+    human_note: string;
+    option_a_params?: Record<string, unknown>;
+    option_b_params?: Record<string, unknown>;
+  }) => {
+    if (!selectedProjectId) return;
+    const stageMap: Record<DagNodeKey, string> = {
+      base_take: "stage3_rough",
+      color_grade: "stage5_color",
+      captions_master: "stage6_captions",
+    };
+    const res = await api.submitFeedback({
+      project_id: selectedProjectId,
+      stage: stageMap[focusedNode],
+      ...payload,
+    });
+    setBrain(res.brain);
+  };
+
+  const handleLogClipNote = async (clipId: string, filename: string, note: string) => {
+    const res = await api.submitFeedback({
+      project_id: selectedProjectId || "tex_green_screen_01",
+      stage: "stage2_catalog",
+      winner_variant: "single",
+      human_note: `[${filename}] ${note}`,
+      option_a_params: { clip_id: clipId },
+    });
+    setBrain(res.brain);
+  };
+
+  // Always show the composed Final Output (stage6_captions) in the main player
+  const finalSnap =
+    projectDetail &&
+    ((projectDetail.stages.stage6_captions || []).find(
+      (s) => s.version === projectDetail.head.active_versions.stage6_captions
+    ) ||
+      (projectDetail.stages.stage5_color || []).find(
+        (s) => s.version === projectDetail.head.active_versions.stage5_color
+      ) ||
+      (projectDetail.stages.stage3_rough || []).find(
+        (s) => s.version === projectDetail.head.active_versions.stage3_rough
+      ));
+
+  const baseTakeSnap =
+    projectDetail &&
+    (projectDetail.stages.stage3_rough || []).find(
+      (s) => s.version === projectDetail.head.active_versions.stage3_rough
+    );
+
+  const selectedNewSong = songs.find((s) => s.song_id === newSongId);
+
+  return (
+    <div className="min-h-screen flex flex-col bg-zinc-950">
+      {/* Spacious Top Studio Header */}
+      <header className="sticky top-0 z-20 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur">
+        <div className="mx-auto flex max-w-[1520px] items-center justify-between px-6 py-3.5">
+          <div className="flex items-center gap-3.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400 text-zinc-950 font-black text-sm">
+              OCC
+            </div>
+            <div>
+              <h1 className="text-sm font-bold tracking-tight text-zinc-100">
+                One Creed Collective — AI Video Editor
+              </h1>
+              <p className="text-xs text-zinc-500">
+                v0.1 Composable DAG Studio · GCS + Firestore Live · OCC Brain v{brain?.profile.version ?? 1}
+              </p>
+            </div>
+          </div>
+
+          <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
+            {[
+              { id: "studio", label: "Review Studio", icon: Clapperboard },
+              { id: "catalogue", label: "Catalogue & Takes", icon: Film },
+              { id: "brain", label: "OCC Brain", icon: Brain },
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id as "studio" | "catalogue" | "brain")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+                    active
+                      ? "bg-amber-400 text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-[1520px] flex-1 px-6 py-6 space-y-6">
+        {error && (
+          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
+            {error}
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio...
+          </div>
+        ) : tab === "studio" ? (
+          <div className="space-y-6">
+            {/* Horizontal Reel Selector Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500 mr-1">
+                  Reels:
+                </span>
+                {projects.map((p) => {
+                  const active = p.project_id === selectedProjectId;
+                  return (
+                    <button
+                      key={p.project_id}
+                      type="button"
+                      onClick={() => void selectProject(p.project_id)}
+                      className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs transition ${
+                        active
+                          ? "border-amber-400 bg-amber-400/15 text-amber-200 font-semibold"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                      }`}
+                    >
+                      <span>{p.project_id.replace(/_/g, " ")}</span>
+                      <span className="font-mono text-[11px] text-zinc-400">
+                        {(p.window_start_ms / 1000).toFixed(1)}s–{(p.window_end_ms / 1000).toFixed(1)}s
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowNewForm((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition"
+              >
+                {showNewForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                {showNewForm ? "Close" : "New Reel Edit"}
+              </button>
+            </div>
+
+            {/* Collapsible New Reel Edit Drawer (clean single take only) */}
+            {showNewForm && (
+              <form
+                onSubmit={handleRunNewEdit}
+                className="rounded-2xl border border-amber-500/40 bg-zinc-900/80 p-5 grid grid-cols-1 md:grid-cols-12 gap-4 text-xs"
+              >
+                <div className="md:col-span-3 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-400">Song</label>
+                  <select
+                    value={newSongId}
+                    onChange={(e) => setNewSongId(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                  >
+                    {songs.map((s) => (
+                      <option key={s.song_id} value={s.song_id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="md:col-span-3 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-400">Reel Window / Exact Timestamps</label>
+                  <input
+                    type="text"
+                    value={newWindow}
+                    onChange={(e) => setNewWindow(e.target.value)}
+                    placeholder="reel_1 or 00:20-00:48.5"
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                  />
+                  {selectedNewSong && selectedNewSong.reel_windows.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {selectedNewSong.reel_windows.map((w) => (
+                        <button
+                          key={w.window_id}
+                          type="button"
+                          onClick={() => setNewWindow(w.label)}
+                          className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700"
+                        >
+                          {w.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="md:col-span-4 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-400">Creative Brief</label>
+                  <input
+                    type="text"
+                    value={newPrompt}
+                    onChange={(e) => setNewPrompt(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                  />
+                </div>
+                <div className="md:col-span-2 flex flex-col justify-end">
+                  <button
+                    type="submit"
+                    disabled={runningEdit}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 py-2.5 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
+                  >
+                    {runningEdit ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    {runningEdit ? "Rendering..." : "Generate Reel"}
+                  </button>
+                </div>
+                <div className="md:col-span-12 flex flex-wrap gap-4 pt-1 border-t border-zinc-800">
+                  <div className="flex items-center gap-2">
+                    <span className="text-zinc-400">Starting Color Look:</span>
+                    <select
+                      value={newColorA}
+                      onChange={(e) => setNewColorA(e.target.value)}
+                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1"
+                    >
+                      {(presets?.color_presets || ["occ_high_fashion_elusive"]).map((p) => (
+                        <option key={p} value={p}>
+                          {p.replace("occ_", "").replace(/_/g, " ")}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-zinc-400">End Fade-Out (ms):</span>
+                    <input
+                      type="number"
+                      value={newFadeOut}
+                      onChange={(e) => setNewFadeOut(Number(e.target.value))}
+                      className="w-20 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono"
+                    />
+                  </div>
+                </div>
+              </form>
+            )}
+
+            {/* Main Composable DAG Workspace */}
+            {projectDetail ? (
+              <div className="space-y-6">
+                <DagRecipeBar
+                  project={projectDetail}
+                  nodePreviews={nodePreviews}
+                  focusedNode={focusedNode}
+                  onFocusNode={setFocusedNode}
+                  composingLabel={composingLabel}
+                  onCompose={handleComposeDag}
+                />
+                <ABVideoPlayer
+                  projectId={projectDetail.head.project_id}
+                  snapshot={finalSnap || null}
+                  onSubmitFeedback={handleFeedback}
+                />
+                <NodeGalleryPanel
+                  focusedNode={focusedNode}
+                  onFocusNode={setFocusedNode}
+                  baseTakeSnapshot={baseTakeSnap || null}
+                  nodePreviews={nodePreviews}
+                  footage={footage}
+                  composingLabel={composingLabel}
+                  onCompose={handleComposeDag}
+                  onLogClipNote={handleLogClipNote}
+                />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-16 text-center text-sm text-zinc-400">
+                No active project selected. Click <strong>New Reel Edit</strong> to render your first cut.
+              </div>
+            )}
+          </div>
+        ) : tab === "catalogue" ? (
+          <CatalogueTab songs={songs} footage={footage} onRefresh={loadAll} />
+        ) : (
+          <BrainTab brain={brain} />
+        )}
+      </main>
+    </div>
+  );
+}

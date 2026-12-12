@@ -1,0 +1,508 @@
+"""Pydantic v2 data contracts for OCC AI Video Editor stages, versioning, and OCC Brain."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# =============================================================================
+# Stage 1: Song & Lyric Library Schemas
+# =============================================================================
+
+
+class WordTimestamp(BaseModel):
+    text: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    corrected: bool = False
+
+
+class LyricLine(BaseModel):
+    line_id: str
+    index: int = Field(ge=0)
+    text: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    section_label: str | None = None
+    words: list[WordTimestamp] = Field(default_factory=list)
+
+
+class SongSection(BaseModel):
+    label: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    energy_avg: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class ReelWindow(BaseModel):
+    window_id: str
+    label: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    source_spec: str = Field(
+        description="Original specification string, e.g. '00:34-01:07', 'Hook 1', or 'line:4-12'"
+    )
+    section_labels: list[str] = Field(default_factory=list)
+    lyric_preview: str = ""
+    notes: str = ""
+
+
+class LyricCorrection(BaseModel):
+    timestamp: datetime = Field(default_factory=utc_now)
+    line_index: int
+    auto_text: str
+    verified_text: str
+
+
+class AudioMetadata(BaseModel):
+    duration_ms: int = Field(ge=0)
+    sample_rate: int = Field(gt=0)
+    channels: int = Field(ge=1)
+    bpm: float = Field(default=0.0, ge=0.0)
+    beat_timestamps_ms: list[int] = Field(default_factory=list)
+    onset_timestamps_ms: list[int] = Field(default_factory=list)
+    energy_hop_ms: int = Field(default=500, gt=0)
+    energy_curve: list[float] = Field(default_factory=list)
+    overall_energy: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class SongManifest(BaseModel):
+    schema_version: str = "1.0"
+    song_id: str
+    title: str
+    artist: str = "Tex"
+    version: str = "v1"
+    master_uri: str
+    sha256: str
+    mood_tags: list[str] = Field(default_factory=list)
+    audio: AudioMetadata
+    transcription_status: Literal["draft", "verified"] = "draft"
+    transcription_engine: str = "unknown"
+    words: list[WordTimestamp] = Field(default_factory=list)
+    lines: list[LyricLine] = Field(default_factory=list)
+    sections: list[SongSection] = Field(default_factory=list)
+    reel_windows: list[ReelWindow] = Field(default_factory=list)
+    lyric_corrections: list[LyricCorrection] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+# =============================================================================
+# Stage 2: Footage Ingestion & Content Catalogue Schemas
+# =============================================================================
+
+
+class ClipTechnicalMetadata(BaseModel):
+    duration_ms: int = Field(ge=0)
+    width: int = Field(ge=0)
+    height: int = Field(ge=0)
+    fps: float = Field(ge=0.0)
+    video_codec: str = "unknown"
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
+    has_audio: bool = False
+    is_4k: bool = False
+    aspect_ratio: str = "unknown"
+
+
+class SyncResult(BaseModel):
+    matched: bool = False
+    song_id: str | None = None
+    song_title: str | None = None
+    # master_ms = clip_ms + sync_offset_ms
+    sync_offset_ms: int | None = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    peak_to_noise_ratio: float = Field(default=0.0, ge=0.0)
+    covered_start_ms: int | None = None
+    covered_end_ms: int | None = None
+    covered_line_ids: list[str] = Field(default_factory=list)
+    covered_sections: list[str] = Field(default_factory=list)
+
+
+class ClipSignalMetrics(BaseModel):
+    """Fast deterministic frame-level signal diagnostics computed before Vision LLM tagging."""
+
+    sampled_frames: int = 0
+    avg_luma: float = Field(default=0.0, ge=0.0, le=255.0)
+    clipped_highlights_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    crushed_blacks_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    sharpness_score: float = Field(default=0.0, ge=0.0)
+    green_chroma_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    green_uniformity_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    auto_green_screen_detected: bool = False
+    is_log_profile: bool = False
+
+
+class GreenScreenAssessment(BaseModel):
+    """Easy-win green-screen diagnostics to prepare takes for Stage 3 cuts and v0.2 keying."""
+
+    is_green_screen: bool = False
+    keyable: bool = False
+    lighting_uniformity_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    spill_risk: Literal["none", "low", "medium", "high"] = "none"
+    wrinkle_or_shadow_issues: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class SubjectAnnotation(BaseModel):
+    role: Literal["foreground", "background"]
+    description: str
+    action: str = ""
+    position_hint: str = ""
+    viable_4k_punch_in: bool = False
+
+
+class QualityDefect(BaseModel):
+    defect_type: Literal[
+        "missed_word",
+        "lip_sync_drift",
+        "focus_blur",
+        "camera_shake",
+        "framing_cut_off",
+        "lighting_flicker",
+        "green_screen_spill",
+        "other",
+    ]
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    severity: Literal["minor", "moderate", "severe"] = "moderate"
+    note: str = ""
+
+
+PerformanceVibe = Literal[
+    "stoic_minimal",
+    "controlled_confident",
+    "high_energy",
+    "mixed",
+    "unknown",
+]
+
+
+class SubClipMoment(BaseModel):
+    moment_id: str
+    in_ms: int = Field(ge=0)
+    out_ms: int = Field(ge=0)
+    master_in_ms: int | None = None
+    master_out_ms: int | None = None
+    foreground_subjects: list[SubjectAnnotation] = Field(default_factory=list)
+    background_subjects: list[SubjectAnnotation] = Field(default_factory=list)
+    shot_type: str = "medium"
+    camera_motion: str = "static"
+    performance_vibe: PerformanceVibe = "unknown"
+    lip_sync_accuracy: float = Field(default=0.0, ge=0.0, le=1.0)
+    energy_score: float = Field(default=5.0, ge=0.0, le=10.0)
+    delivery_score: float = Field(default=5.0, ge=0.0, le=10.0)
+    delivery_notes: str = ""
+    defects: list[QualityDefect] = Field(default_factory=list)
+    is_clean: bool = True
+    composite_candidate: bool = False
+
+
+class FootageCatalogItem(BaseModel):
+    schema_version: str = "1.0"
+    clip_id: str
+    shoot_id: str
+    filename: str
+    raw_uri: str
+    proxy_uri: str | None = None
+    scratch_audio_uri: str | None = None
+    keyframe_uris: list[str] = Field(default_factory=list)
+    sha256: str
+    technical: ClipTechnicalMetadata
+    classification: Literal["performance", "b_roll"] = "b_roll"
+    sync: SyncResult = Field(default_factory=SyncResult)
+    signal_metrics: ClipSignalMetrics = Field(default_factory=ClipSignalMetrics)
+    green_screen: GreenScreenAssessment = Field(default_factory=GreenScreenAssessment)
+    moments: list[SubClipMoment] = Field(default_factory=list)
+    summary_tags: list[str] = Field(default_factory=list)
+    performance_vibe: PerformanceVibe = "unknown"
+    active_performance_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    is_usable_performance: bool = True
+    rejection_reason: str = ""
+    overall_delivery_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    overall_lip_sync_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    overall_energy_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    vision_model_used: str = "local_heuristics"
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class TakeRankingEntry(BaseModel):
+    clip_id: str
+    filename: str
+    rank: int = Field(ge=1)
+    status: Literal["primary", "alternate", "composite_candidate", "deprioritized"]
+    composite_score: float = Field(ge=0.0, le=10.0)
+    covered_ratio: float = Field(ge=0.0, le=1.0)
+    is_uninterrupted_clean: bool = False
+    clean_segments_master_ms: list[tuple[int, int]] = Field(default_factory=list)
+    shot_types: list[str] = Field(default_factory=list)
+    performance_vibe: PerformanceVibe = "unknown"
+    lip_sync_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    passage_clip_uri: str | None = None
+    is_green_screen: bool = False
+    keyable: bool = False
+    reach_for_rationale: str
+
+
+class PassageShortlist(BaseModel):
+    schema_version: str = "1.0"
+    shortlist_id: str
+    song_id: str
+    passage_label: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    ranked_takes: list[TakeRankingEntry] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+# =============================================================================
+# Stages 3-6: Declarative Timeline-as-Code, Critique & Stage Versioning Schemas
+# =============================================================================
+
+
+class TimelineClip(BaseModel):
+    clip_id: str
+    filename: str
+    source_uri: str
+    source_in_ms: int = Field(ge=0)
+    source_out_ms: int = Field(ge=0)
+    timeline_in_ms: int = Field(ge=0)
+    timeline_out_ms: int = Field(ge=0)
+    master_in_ms: int = Field(ge=0)
+    master_out_ms: int = Field(ge=0)
+    shot_type: str = "medium"
+    angle_label: str = "angle_1"
+    is_log_profile: bool = False
+    is_green_screen: bool = False
+    cut_reason: str = ""
+
+
+class ColorGradeSpec(BaseModel):
+    preset_name: str = "occ_gritty_clean"
+    lut_path: str | None = None
+    apply_slog3_to_rec709: bool = False
+    exposure_ev: float = Field(default=0.0, ge=-2.0, le=2.0)
+    contrast: float = Field(default=1.08, ge=0.5, le=2.0)
+    saturation: float = Field(default=0.95, ge=0.0, le=2.0)
+    temperature_shift: float = Field(default=0.0, ge=-1.0, le=1.0)
+    tint_shift: float = Field(default=0.0, ge=-1.0, le=1.0)
+    shadow_lift: float = Field(default=-0.02, ge=-0.25, le=0.25)
+    highlight_rolloff: float = Field(default=0.95, ge=0.5, le=1.2)
+    grain_strength: float = Field(default=6.0, ge=0.0, le=30.0)
+    vignette: float = Field(default=0.18, ge=0.0, le=1.0)
+    baked_lut_uri: str | None = None
+
+
+class CaptionStyleSpec(BaseModel):
+    style_name: str = "occ_bold_clean"
+    font_name: str = "Arial"
+    font_size: int = Field(default=58, ge=18, le=140)
+    primary_color_ass: str = "&H00FFFFFF"  # BGR ASS format (white)
+    highlight_color_ass: str = "&H0038D9FF"  # Warm amber/gold highlight
+    outline_color_ass: str = "&H00000000"
+    outline_width: float = 3.5
+    shadow_depth: float = 1.5
+    uppercase: bool = True
+    # 9:16 safe zone margins (pixels on 1080x1920 reference PlayRes)
+    margin_bottom_px: int = Field(default=440, ge=80, le=900)
+    margin_left_px: int = Field(default=80, ge=20, le=240)
+    margin_right_px: int = Field(default=150, ge=20, le=280)
+    max_words_per_chunk: int = Field(default=4, ge=1, le=10)
+
+
+class CaptionEvent(BaseModel):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    text: str
+    words: list[WordTimestamp] = Field(default_factory=list)
+
+
+class AudioMixSpec(BaseModel):
+    master_uri: str
+    master_start_ms: int = Field(ge=0)
+    master_end_ms: int = Field(ge=0)
+    mute_camera_scratch: bool = True
+    fade_in_ms: int = Field(default=120, ge=0, le=5000)
+    fade_out_ms: int = Field(default=1200, ge=0, le=8000)
+    target_lufs: float = -14.0
+    measured_lufs: float | None = None
+    sfx_accent_timestamps_ms: list[int] = Field(default_factory=list)
+
+
+class EditTimeline(BaseModel):
+    schema_version: str = "1.0"
+    project_id: str
+    variant_id: str = "A"
+    song_id: str
+    song_title: str
+    prompt: str
+    stage: Literal["stage3_rough", "stage4_fine", "stage5_color", "stage6_captions"]
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    width: int = 1080
+    height: int = 1920
+    fps: float = 25.0
+    window_start_ms: int = Field(ge=0)
+    window_end_ms: int = Field(ge=0)
+    cut_style: Literal["single_take", "multi_angle", "energy_cuts"] = "single_take"
+    clips: list[TimelineClip] = Field(default_factory=list)
+    color: ColorGradeSpec | None = None
+    caption_style: CaptionStyleSpec | None = None
+    captions: list[CaptionEvent] = Field(default_factory=list)
+    audio_mix: AudioMixSpec
+    notes: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class CritiqueResult(BaseModel):
+    passed: bool = True
+    score: float = Field(default=8.0, ge=0.0, le=10.0)
+    model_used: str = "local_heuristics"
+    summary: str = ""
+    issues: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    checked_at: datetime = Field(default_factory=utc_now)
+
+
+class StageArtifactRef(BaseModel):
+    stage: str
+    version: int = Field(ge=1)
+    uri: str
+    sha256: str
+    parent_ref: dict[str, Any] | None = None
+    brain_version: int = 0
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class DecisionOption(BaseModel):
+    option_id: str
+    label: str
+    category: str = ""
+    clip_id: str | None = None
+    preset_name: str | None = None
+    score: float = 0.0
+    lip_sync_score: float | None = None
+    passage_clip_uri: str | None = None
+    rationale: str = ""
+    selected: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class StageDecisionTrail(BaseModel):
+    question: str
+    evaluated_count: int = 0
+    filtered_out_count: int = 0
+    filtered_out_summary: list[str] = Field(default_factory=list)
+    considered_options: list[DecisionOption] = Field(default_factory=list)
+    selected_option_id: str = ""
+    why_selected: str = ""
+    has_distinct_ab: bool = False
+
+
+class StageSnapshot(BaseModel):
+    project_id: str
+    stage: Literal["stage3_rough", "stage4_fine", "stage5_color", "stage6_captions"]
+    version: int = Field(ge=1)
+    timeline_uri: str
+    preview_uri: str | None = None
+    variant_b_timeline_uri: str | None = None
+    variant_b_preview_uri: str | None = None
+    final_clean_uri: str | None = None
+    final_sfx_uri: str | None = None
+    lut_uri: str | None = None
+    captions_ass_uri: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    critique: CritiqueResult = Field(default_factory=CritiqueResult)
+    decision_trail: StageDecisionTrail | None = None
+    parent_ref: dict[str, Any] | None = None
+    brain_version: int = 0
+    sha256: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ProjectHead(BaseModel):
+    project_id: str
+    song_id: str
+    song_title: str = ""
+    prompt: str
+    window_label: str = ""
+    window_start_ms: int = 0
+    window_end_ms: int = 0
+    active_versions: dict[str, int] = Field(default_factory=dict)
+    stale_stages: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+# =============================================================================
+# OCC Brain Schemas (Portable Brand Taste & Feedback Store)
+# =============================================================================
+
+
+class BrainReference(BaseModel):
+    ref_id: str
+    category: Literal["color", "pacing", "typography", "moodboard", "lut"]
+    title: str
+    asset_uri: str
+    why_occ_likes_it: str = ""
+    extracted_descriptors: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class SlangParamMapping(BaseModel):
+    phrase: str
+    target_stage: Literal["stage3_rough", "stage5_color", "stage6_captions", "global"]
+    param_deltas: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class OCCBrainProfile(BaseModel):
+    schema_version: str = "1.0"
+    version: int = 1
+    brand: str = "One Creed Collective (OCC)"
+    artist: str = "Tex"
+    cut_pacing_preference: Literal["hold_takes", "balanced", "fast_cuts"] = "balanced"
+    preferred_aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    default_fade_out_ms: int = 1200
+    tolerate_minor_slip_ms: int = 2000
+    color_defaults: ColorGradeSpec = Field(default_factory=ColorGradeSpec)
+    caption_defaults: CaptionStyleSpec = Field(default_factory=CaptionStyleSpec)
+    taste_principles: list[str] = Field(
+        default_factory=lambda: [
+            "Raw UK rap authenticity over over-polished commercial sheen",
+            "Prefer confident eye contact and punchline holds over frantic random cuts",
+            "Preserve natural skin tones while keeping moody contrast and subtle film grain",
+            "Respect 9:16 TikTok/Reels safe zones so captions never collide with platform UI",
+        ]
+    )
+    tex_slang_lexicon: list[str] = Field(
+        default_factory=lambda: ["mandem", "ends", "One Creed", "pandering", "shook"]
+    )
+    preferred_luts: dict[str, str] = Field(default_factory=dict)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class BrainFeedbackEvent(BaseModel):
+    event_id: str
+    project_id: str
+    stage: str
+    winner_variant: Literal["A", "B", "single"] = "single"
+    human_note: str
+    option_a_params: dict[str, Any] = Field(default_factory=dict)
+    option_b_params: dict[str, Any] = Field(default_factory=dict)
+    computed_diff: dict[str, Any] = Field(default_factory=dict)
+    translated_deltas: dict[str, Any] = Field(default_factory=dict)
+    new_lexicon_entries: list[SlangParamMapping] = Field(default_factory=list)
+    brain_version_after: int = 1
+    created_at: datetime = Field(default_factory=utc_now)

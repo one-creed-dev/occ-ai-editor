@@ -1,0 +1,339 @@
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check } from "lucide-react";
+import { mediaUrl, StageSnapshot } from "@/lib/api";
+
+interface ABVideoPlayerProps {
+  projectId: string;
+  snapshot: StageSnapshot | null;
+  onSubmitFeedback: (payload: {
+    winner_variant: "A" | "B" | "single";
+    human_note: string;
+    option_a_params?: Record<string, unknown>;
+    option_b_params?: Record<string, unknown>;
+  }) => Promise<void>;
+}
+
+export function ABVideoPlayer({ projectId, snapshot, onSubmitFeedback }: ABVideoPlayerProps) {
+  const videoARef = useRef<HTMLVideoElement | null>(null);
+  const videoBRef = useRef<HTMLVideoElement | null>(null);
+
+  const [playing, setPlaying] = useState(false);
+  const [audioSource, setAudioSource] = useState<"A" | "B">("A");
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  const [winner, setWinner] = useState<"A" | "B" | "single">("single");
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const urlA = mediaUrl(snapshot?.final_clean_url || snapshot?.preview_url);
+  // Only offer B comparison when Stage 3 or Stage 5 explicitly produced a distinct variant B (never fake cut-SFX B on single-take Stage 6)
+  const rawUrlB =
+    snapshot?.stage === "stage6_captions" ? null : mediaUrl(snapshot?.variant_b_preview_url);
+  const hasDistinctAB = Boolean(rawUrlB) && Boolean(snapshot?.decision_trail?.has_distinct_ab);
+  const [forceCompare, setForceCompare] = useState(false);
+  const hasB = hasDistinctAB || (forceCompare && Boolean(rawUrlB));
+  const urlB = hasB ? rawUrlB : null;
+
+  const baseName =
+    snapshot?.base_take_filename ||
+    String(snapshot?.params?.primary_filename || "Base Take");
+
+  const labelA =
+    snapshot?.stage === "stage6_captions"
+      ? `Final Reel — ${baseName} (Clean Single Take)`
+      : snapshot?.stage === "stage5_color"
+      ? `Color Grade — ${baseName} · ${String(snapshot.params?.preset_name || "Selected Grade").replace("occ_", "").replace(/_/g, " ")}`
+      : `Base Single Take — ${baseName}`;
+
+  const labelB =
+    snapshot?.stage === "stage6_captions"
+      ? "Option B — Master + Subtle Cut SFX"
+      : snapshot?.stage === "stage5_color"
+      ? `Alternate Look — ${String(
+          (snapshot.params?.variant_b_params as Record<string, unknown> | undefined)?.preset_name ||
+            "Alternate Look"
+        ).replace("occ_", "").replace(/_/g, " ")}`
+      : `Option B — ${String(snapshot?.params?.variant_b_filename || "Alternate Take")} (${String(
+          snapshot?.params?.variant_b_vibe || snapshot?.params?.variant_b_cut_style || "distinct vibe"
+        ).replace(/_/g, " ")})`;
+
+  const quickFeedbackChips = [
+    "Ends too early — linger longer",
+    "Prefer stoic / elusive vibe",
+    "Want more energy",
+    "Color feels right — lock this",
+    "Make it more high fashion",
+    "Too dark / lift shadows",
+  ];
+
+  useEffect(() => {
+    setPlaying(false);
+    setCurrentTime(0);
+    setAudioSource("A");
+    setSavedMsg(null);
+  }, [urlA, urlB, projectId]);
+
+  useEffect(() => {
+    if (videoARef.current) videoARef.current.muted = audioSource !== "A";
+    if (videoBRef.current) videoBRef.current.muted = audioSource !== "B";
+  }, [audioSource, urlA, urlB]);
+
+  const togglePlay = async () => {
+    const a = videoARef.current;
+    const b = videoBRef.current;
+    if (!a) return;
+    if (playing) {
+      a.pause();
+      b?.pause();
+      setPlaying(false);
+    } else {
+      if (b) b.currentTime = a.currentTime;
+      try {
+        await Promise.all([a.play(), b ? b.play() : Promise.resolve()]);
+        setPlaying(true);
+      } catch {
+        setPlaying(false);
+      }
+    }
+  };
+
+  const handleRestart = () => {
+    const a = videoARef.current;
+    const b = videoBRef.current;
+    if (a) a.currentTime = 0;
+    if (b) b.currentTime = 0;
+    setCurrentTime(0);
+  };
+
+  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const t = parseFloat(e.target.value);
+    if (videoARef.current) videoARef.current.currentTime = t;
+    if (videoBRef.current) videoBRef.current.currentTime = t;
+    setCurrentTime(t);
+  };
+
+  const handleLogFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!note.trim() && winner === "single") return;
+    setSaving(true);
+    setSavedMsg(null);
+    try {
+      const optAParams = snapshot?.params || {};
+      const optBParams =
+        (snapshot?.params?.variant_b_params as Record<string, unknown> | undefined) || {};
+      await onSubmitFeedback({
+        winner_variant: winner,
+        human_note: note.trim() || `Preferred Option ${winner}`,
+        option_a_params: optAParams,
+        option_b_params: optBParams,
+      });
+      setNote("");
+      setSavedMsg("Logged to OCC Brain — taste profile updated!");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!snapshot || !urlA) {
+    return (
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-10 text-center text-zinc-400">
+        Select a project stage or generate a new reel edit to preview renders here.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Side-by-side monitors */}
+      <div className={`grid gap-4 ${hasB ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1 max-w-md mx-auto"}`}>
+        {/* Monitor A */}
+        <div
+          className={`rounded-xl border p-3 transition ${
+            winner === "A"
+              ? "border-amber-400 bg-amber-500/5"
+              : "border-zinc-800 bg-zinc-900/70"
+          }`}
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-zinc-200">
+              {labelA}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAudioSource("A")}
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs ${
+                audioSource === "A"
+                  ? "bg-amber-400 text-zinc-950 font-semibold"
+                  : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {audioSource === "A" ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+              Audio A
+            </button>
+          </div>
+          <div className="relative flex justify-center overflow-hidden rounded-lg bg-black">
+            <video
+              ref={videoARef}
+              src={urlA}
+              playsInline
+              onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onEnded={() => setPlaying(false)}
+              className="max-h-[460px] w-auto object-contain"
+            />
+          </div>
+        </div>
+
+        {/* Monitor B */}
+        {hasB && urlB && (
+          <div
+            className={`rounded-xl border p-3 transition ${
+              winner === "B"
+                ? "border-amber-400 bg-amber-500/5"
+                : "border-zinc-800 bg-zinc-900/70"
+            }`}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wide text-zinc-200">
+                {labelB}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAudioSource("B")}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs ${
+                  audioSource === "B"
+                    ? "bg-amber-400 text-zinc-950 font-semibold"
+                    : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {audioSource === "B" ? (
+                  <Volume2 className="h-3 w-3" />
+                ) : (
+                  <VolumeX className="h-3 w-3" />
+                )}
+                Audio B
+              </button>
+            </div>
+            <div className="relative flex justify-center overflow-hidden rounded-lg bg-black">
+              <video
+                ref={videoBRef}
+                src={urlB}
+                playsInline
+                muted
+                className="max-h-[460px] w-auto object-contain"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Lockstep transport bar */}
+      <div className="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/80 px-4 py-2.5">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-amber-400 text-zinc-950 hover:bg-amber-300 transition"
+          title={playing ? "Pause" : "Play synced"}
+        >
+          {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={handleRestart}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+          title="Restart"
+        >
+          <RotateCcw className="h-4 w-4" />
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={duration || 1}
+          step={0.04}
+          value={currentTime}
+          onChange={handleSeek}
+          className="flex-1 accent-amber-400 cursor-pointer"
+        />
+        <span className="font-mono text-xs text-zinc-400 tabular-nums w-24 text-right">
+          {currentTime.toFixed(1)}s / {duration.toFixed(1)}s
+        </span>
+        {rawUrlB && !hasDistinctAB && (
+          <button
+            type="button"
+            onClick={() => setForceCompare((v) => !v)}
+            className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:text-zinc-100"
+          >
+            {forceCompare ? "Single View" : "Compare Alternate"}
+          </button>
+        )}
+      </div>
+
+      {/* Granular OCC Brain Quick Feedback Bar */}
+      <form
+        onSubmit={handleLogFeedback}
+        className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <Sparkles className="h-4 w-4 text-amber-400" />
+            <span>Granular Stage Feedback → OCC Brain</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {(["A", "B", "single"] as const).map((choice) => {
+              if (choice === "B" && !hasB) return null;
+              const active = winner === choice;
+              return (
+                <button
+                  key={choice}
+                  type="button"
+                  onClick={() => setWinner(choice)}
+                  className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
+                    active
+                      ? "bg-amber-400 text-zinc-950"
+                      : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                  }`}
+                >
+                  {choice === "single" ? "Stage Note" : `Option ${choice} Wins`}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {quickFeedbackChips.map((chip) => (
+            <button
+              key={chip}
+              type="button"
+              onClick={() => setNote((prev) => (prev ? `${prev}; ${chip}` : chip))}
+              className="rounded-full border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-amber-400/60 hover:text-amber-200 transition"
+            >
+              + {chip}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder='Drop casual feedback (e.g. "Option B feels colder / more gritty", "hold that punchline longer")'
+            className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={saving || (!note.trim() && winner === "single")}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 transition"
+          >
+            <Check className="h-4 w-4" />
+            {saving ? "Learning..." : "Save to OCC Brain"}
+          </button>
+        </div>
+        {savedMsg && <p className="text-xs text-emerald-400">{savedMsg}</p>}
+      </form>
+    </div>
+  );
+}

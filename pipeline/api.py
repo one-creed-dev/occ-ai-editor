@@ -1,0 +1,598 @@
+"""FastAPI Backend serving the OCC AI Video Editor pipeline, media previews, and OCC Brain.
+
+Runs locally on port 8000 for the Next.js dashboard and is Cloud Run-ready.
+"""
+
+from __future__ import annotations
+
+import mimetypes
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from core.config import OCCSettings, get_settings
+from core.media_engine import transcode_proxy
+from core.node_previews import build_node_previews_payload
+from core.schemas import FootageCatalogItem
+from core.versioning import StageName
+from pipeline.orchestrator import PipelineOrchestrator
+from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
+from pipeline.stage5_color_grade import COLOR_PRESETS
+from pipeline.stage6_captions_audio import CAPTION_STYLES
+
+
+class ReelWindowRequest(BaseModel):
+    label: str
+    spec: str
+    notes: str = ""
+
+
+class ShortlistRequest(BaseModel):
+    song_id: str
+    passage_spec: str
+    passage_label: str | None = None
+    shoot_id: str | None = None
+
+
+class RunProjectRequest(BaseModel):
+    song_id: str
+    prompt: str
+    project_id: str | None = None
+    window_spec: str | None = None
+    shoot_id: str | None = None
+    aspect_ratio: Literal["9:16", "16:9"] | None = "9:16"
+    cut_style: Literal["single_take", "multi_angle", "energy_cuts"] | None = "single_take"
+    color_preset: str | None = "occ_high_fashion_elusive"
+    lut_path: str | None = None
+    variant_b_color_preset: str | None = None
+    variant_b_lut_path: str | None = None
+    caption_style: str | None = "occ_bold_clean"
+    burn_captions: bool = True
+    fade_out_ms: int | None = 1200
+    full_resolution: bool = False
+
+
+class RerunStageRequest(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    cascade: bool = False
+
+
+class ComposeDagRequest(BaseModel):
+    clip_id: str | None = None
+    color_preset: str | None = None
+    caption_style: str | None = None
+    burn_captions: bool | None = None
+    fade_out_ms: int | None = None
+    color_mood_note: str = ""
+
+
+class FeedbackRequest(BaseModel):
+    project_id: str
+    stage: str
+    winner_variant: Literal["A", "B", "single"] = "single"
+    human_note: str
+    option_a_params: dict[str, Any] = Field(default_factory=dict)
+    option_b_params: dict[str, Any] = Field(default_factory=dict)
+
+
+def uri_to_media_url(uri: str | None) -> str | None:
+    """Convert `local://bucket/key` or `gs://bucket/key` into a streamable `/api/media/...` URL."""
+    if not uri:
+        return None
+    for scheme in ("local://", "gs://"):
+        if uri.startswith(scheme):
+            rest = uri[len(scheme) :]
+            return f"/api/media/{rest}"
+    return None
+
+
+def _humanize_preset(name: str | None) -> str:
+    if not name:
+        return "Default"
+    cleaned = name.removeprefix("occ_").replace("_", " ").strip()
+    return cleaned.title() if cleaned else "Default"
+
+
+def _resolve_base_take(
+    snap: dict[str, Any],
+    stages_map: dict[str, list[dict[str, Any]]],
+) -> str | None:
+    """Follow parent_ref chain back to stage3_rough to find the base take filename."""
+    cur: dict[str, Any] | None = snap
+    for _ in range(5):
+        if not cur:
+            return None
+        params = cur.get("params") or {}
+        if params.get("primary_filename"):
+            return str(params["primary_filename"])
+        pref = cur.get("parent_ref") or {}
+        p_stage = pref.get("stage")
+        p_ver = pref.get("version")
+        if not p_stage or not p_ver:
+            return None
+        cur = next(
+            (s for s in stages_map.get(str(p_stage), []) if s.get("version") == p_ver),
+            None,
+        )
+    return None
+
+
+def _decorate_snapshot(
+    snap_dict: dict[str, Any],
+    stages_map: dict[str, list[dict[str, Any]]] | None = None,
+    prev_snap: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    enriched = dict(snap_dict)
+    for field in (
+        "preview_uri",
+        "variant_b_preview_uri",
+        "final_clean_uri",
+        "final_sfx_uri",
+        "lut_uri",
+        "captions_ass_uri",
+    ):
+        url_key = field.replace("_uri", "_url")
+        enriched[url_key] = uri_to_media_url(enriched.get(field))
+    trail = enriched.get("decision_trail")
+    if isinstance(trail, dict) and isinstance(trail.get("considered_options"), list):
+        for opt in trail["considered_options"]:
+            if isinstance(opt, dict) and opt.get("passage_clip_uri"):
+                opt["passage_clip_url"] = uri_to_media_url(opt.get("passage_clip_uri"))
+
+    stage_name = str(enriched.get("stage", ""))
+    params = enriched.get("params") or {}
+    base_take = _resolve_base_take(enriched, stages_map or {}) if stages_map else params.get("primary_filename")
+    enriched["base_take_filename"] = base_take
+
+    prev_params = (prev_snap or {}).get("params") or {}
+    prev_base = (
+        _resolve_base_take(prev_snap, stages_map or {})
+        if (prev_snap and stages_map)
+        else prev_params.get("primary_filename")
+    )
+
+    if stage_name == "stage3_rough":
+        fname = str(params.get("primary_filename") or "Single Take")
+        lip = params.get("primary_lip_sync_score")
+        lip_txt = f" ({round(float(lip) * 100)}% lip-sync)" if lip is not None else ""
+        enriched["version_label"] = fname
+        if prev_snap is None:
+            enriched["diff_summary"] = f"Base single take: {fname}{lip_txt}"
+        elif prev_base and prev_base != fname:
+            enriched["diff_summary"] = f"Switched base take: {prev_base} → {fname}{lip_txt}"
+        else:
+            enriched["diff_summary"] = f"Re-rendered {fname}{lip_txt}"
+    elif stage_name == "stage5_color":
+        look = _humanize_preset(params.get("preset_name"))
+        enriched["version_label"] = f"{base_take} · {look}" if base_take else look
+        prev_look = _humanize_preset(prev_params.get("preset_name")) if prev_snap else None
+        if prev_snap is None:
+            enriched["diff_summary"] = f"Color grade: {look}" + (f" on {base_take}" if base_take else "")
+        elif prev_base and base_take and prev_base != base_take:
+            enriched["diff_summary"] = f"Applied {look} to new base take ({prev_base} → {base_take})"
+        elif prev_look and prev_look != look:
+            enriched["diff_summary"] = f"Changed color look: {prev_look} → {look}"
+        else:
+            enriched["diff_summary"] = f"Color look: {look}"
+    elif stage_name == "stage6_captions":
+        style = _humanize_preset(params.get("caption_style_name"))
+        enriched["version_label"] = f"{base_take}" if base_take else style
+        prev_style = _humanize_preset(prev_params.get("caption_style_name")) if prev_snap else None
+        if prev_snap is None:
+            enriched["diff_summary"] = (
+                f"Final reel using {base_take or 'base take'} · {style} captions"
+            )
+        elif prev_base and base_take and prev_base != base_take:
+            enriched["diff_summary"] = f"Switched base take: {prev_base} → {base_take}"
+        elif prev_style and prev_style != style:
+            enriched["diff_summary"] = f"Changed captions: {prev_style} → {style}"
+        else:
+            enriched["diff_summary"] = f"Updated final master ({base_take or style})"
+    else:
+        enriched["version_label"] = "Passthrough"
+        enriched["diff_summary"] = "v0.1 passthrough"
+    return enriched
+
+
+def create_app(settings: OCCSettings | None = None) -> FastAPI:
+    cfg = settings or get_settings()
+    _orch_box: list[PipelineOrchestrator] = []
+
+    def get_orch() -> PipelineOrchestrator:
+        if not _orch_box:
+            _orch_box.append(PipelineOrchestrator(cfg))
+        return _orch_box[0]
+
+    app = FastAPI(
+        title="OCC AI Video Editor API",
+        version="0.1.0",
+        description="One Creed Collective autonomous video editor, modular stage store, and OCC Brain API.",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "*",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": "0.1.0",
+            "project_id": cfg.gcp_project_id,
+            "storage_mode": cfg.storage_mode,
+            "flash_model": cfg.gemini_model_flash,
+            "pro_model": cfg.gemini_model_pro,
+        }
+
+    @app.get("/api/presets")
+    def get_presets() -> dict[str, Any]:
+        profile = get_orch().brain.load_profile()
+        return {
+            "color_presets": list(COLOR_PRESETS.keys()),
+            "color_preset_details": COLOR_PRESETS,
+            "caption_styles": list(CAPTION_STYLES.keys()),
+            "caption_style_details": CAPTION_STYLES,
+            "registered_luts": profile.preferred_luts,
+        }
+
+    # --- Stage 1: Songs ---
+    @app.get("/api/songs")
+    def list_songs() -> list[dict[str, Any]]:
+        songs = get_orch().stage1.list_songs()
+        return [s.model_dump(mode="json") for s in songs]
+
+    @app.post("/api/songs/{song_id}/reel-windows")
+    def add_reel_window(song_id: str, body: ReelWindowRequest) -> dict[str, Any]:
+        try:
+            manifest = get_orch().stage1.add_reel_window(
+                song_id, label=body.label, spec=body.spec, notes=body.notes
+            )
+            return manifest.model_dump(mode="json")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Stage 2: Footage & Shortlists ---
+    @app.get("/api/footage")
+    def list_footage(
+        song_id: str | None = None,
+        shoot_id: str | None = None,
+        classification: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clips = get_orch().stage2.list_clips(
+            shoot_id=shoot_id, song_id=song_id, classification=classification
+        )
+        results: list[dict[str, Any]] = []
+        for clip in clips:
+            d = clip.model_dump(mode="json")
+            d["proxy_url"] = uri_to_media_url(clip.proxy_uri)
+            d["video_url"] = f"/api/footage/{clip.clip_id}/video"
+            d["keyframe_urls"] = [u for u in (uri_to_media_url(k) for k in clip.keyframe_uris) if u]
+            results.append(d)
+        results.sort(key=lambda c: c.get("filename", ""))
+        return results
+
+    @app.get("/api/footage/{clip_id}/video")
+    def stream_footage_clip(clip_id: str) -> FileResponse:
+        """Stream a browser-compatible H.264/AAC 360p proxy instantly from local cache (transcoding once if absent)."""
+        orch = get_orch()
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        fast_local_proxy = cache_dir / "browser_proxies" / f"{clip_id}_360p.mp4"
+        if fast_local_proxy.exists():
+            return FileResponse(path=fast_local_proxy, media_type="video/mp4")
+
+        doc = orch.stage2.catalog.get(FOOTAGE_COLLECTION, clip_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Clip '{clip_id}' not found.")
+        clip = FootageCatalogItem.model_validate(doc)
+
+        # Serve existing GCS/local proxy if present
+        if clip.proxy_uri:
+            try:
+                proxy_local = orch.storage.materialize_uri(clip.proxy_uri, cache_dir)
+                return FileResponse(path=proxy_local, media_type="video/mp4")
+            except FileNotFoundError:
+                pass
+
+        # Lazily transcode a fast 360p H.264/AAC proxy straight into fast_local_proxy (no blocking GCS upload!)
+        try:
+            raw_local = orch.storage.materialize_uri(clip.raw_uri, cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Raw video file not found for {clip.filename}: {clip.raw_uri}",
+            ) from exc
+
+        transcode_proxy(
+            raw_local,
+            fast_local_proxy,
+            height_px=cfg.proxy_height_px,
+            crf=cfg.proxy_crf,
+        )
+        return FileResponse(path=fast_local_proxy, media_type="video/mp4")
+
+    @app.post("/api/shortlists")
+    def compute_shortlist(body: ShortlistRequest) -> dict[str, Any]:
+        try:
+            sl = get_orch().stage2.shortlist_passage(
+                song_id=body.song_id,
+                passage_spec=body.passage_spec,
+                passage_label=body.passage_label,
+                shoot_id=body.shoot_id,
+            )
+            data = sl.model_dump(mode="json")
+            for t in data.get("ranked_takes", []):
+                if t.get("passage_clip_uri"):
+                    t["passage_clip_url"] = uri_to_media_url(t["passage_clip_uri"])
+            return data
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Stages 3-6: Projects & Surgical Re-runs ---
+    @app.get("/api/projects")
+    def list_projects() -> list[dict[str, Any]]:
+        heads = get_orch().versioning.list_projects()
+        return [h.model_dump(mode="json") for h in heads]
+
+    @app.get("/api/projects/{project_id}")
+    def get_project(project_id: str) -> dict[str, Any]:
+        try:
+            detail = get_orch().versioning.get_project_detail(project_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raw_stages = detail["stages"]
+        decorated_stages: dict[str, list[dict[str, Any]]] = {}
+        for stage_name, snaps in raw_stages.items():
+            out_snaps: list[dict[str, Any]] = []
+            for idx, s in enumerate(snaps):
+                prev_s = snaps[idx - 1] if idx > 0 else None
+                out_snaps.append(_decorate_snapshot(s, raw_stages, prev_s))
+            decorated_stages[stage_name] = out_snaps
+        return {"head": detail["head"], "stages": decorated_stages}
+
+    @app.post("/api/projects/run")
+    def run_project(body: RunProjectRequest) -> dict[str, Any]:
+        try:
+            res = get_orch().run_full_edit(
+                song_id=body.song_id,
+                prompt=body.prompt,
+                project_id=body.project_id,
+                window_spec=body.window_spec,
+                shoot_id=body.shoot_id,
+                aspect_ratio=body.aspect_ratio,
+                cut_style=body.cut_style,
+                color_preset=body.color_preset,
+                lut_path=body.lut_path,
+                variant_b_color_preset=body.variant_b_color_preset,
+                variant_b_lut_path=body.variant_b_lut_path,
+                caption_style=body.caption_style,
+                burn_captions=body.burn_captions,
+                fade_out_ms=body.fade_out_ms,
+                full_resolution=body.full_resolution,
+            )
+            return get_project(res["project_id"])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/rerun/{stage}")
+    def rerun_stage(
+        project_id: str,
+        stage: StageName,
+        body: RerunStageRequest,
+    ) -> dict[str, Any]:
+        try:
+            snap = get_orch().rerun_stage(
+                project_id=project_id,
+                stage=stage,
+                params=body.params,
+                cascade=body.cascade,
+            )
+            detail = get_project(project_id)
+            detail["rerun_snapshot"] = _decorate_snapshot(snap.model_dump(mode="json"))
+            return detail
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/activate/{stage}/{version}")
+    def activate_stage_version(
+        project_id: str,
+        stage: StageName,
+        version: int,
+    ) -> dict[str, Any]:
+        try:
+            get_orch().versioning.set_active_version(project_id, stage, version)
+            return get_project(project_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/compose")
+    def compose_dag(project_id: str, body: ComposeDagRequest) -> dict[str, Any]:
+        """Swap ONE node in the DAG `(Base Take -> Color Grade -> Captions & Master)`,
+        freezing all other nodes and reusing cached snapshots whenever available."""
+        try:
+            res = get_orch().compose_dag(
+                project_id=project_id,
+                clip_id=body.clip_id,
+                color_preset=body.color_preset,
+                caption_style=body.caption_style,
+                burn_captions=body.burn_captions,
+                fade_out_ms=body.fade_out_ms,
+                color_mood_note=body.color_mood_note,
+            )
+            detail = get_project(project_id)
+            detail["compose_meta"] = res
+            return detail
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/node-previews")
+    def get_node_previews(project_id: str) -> dict[str, Any]:
+        """Return cached visual gallery thumbnails for Color Grade & Captions on the active base take."""
+        orch = get_orch()
+        try:
+            detail = orch.versioning.get_project_detail(project_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        head = detail["head"]
+        stages = detail["stages"]
+        active = head.get("active_versions", {})
+
+        def _find_snap(stage_name: str, ver: int | None) -> dict[str, Any] | None:
+            if not ver:
+                return None
+            return next((s for s in stages.get(stage_name, []) if s.get("version") == ver), None)
+
+        s3 = _find_snap("stage3_rough", active.get("stage3_rough"))
+        s5 = _find_snap("stage5_color", active.get("stage5_color"))
+        s6 = _find_snap("stage6_captions", active.get("stage6_captions"))
+        if not s3:
+            raise HTTPException(status_code=404, detail="No active stage3_rough snapshot found.")
+
+        clip_id = str(s3.get("params", {}).get("primary_clip_id") or "")
+        clip_filename = str(s3.get("params", {}).get("primary_filename") or clip_id)
+        active_color = str((s5 or {}).get("params", {}).get("preset_name") or "occ_high_fashion_elusive")
+        active_cap = str((s6 or {}).get("params", {}).get("caption_style_name") or "occ_bold_clean")
+        active_burn = bool((s6 or {}).get("params", {}).get("burn_captions", True))
+        active_fade = int((s6 or {}).get("params", {}).get("fade_out_ms", 1200))
+
+        # Collect already-rendered (clip_id, color_preset, caption_style, burn_captions) combos
+        rendered_combos: set[tuple[str, str, str, bool]] = set()
+        for snap6 in stages.get("stage6_captions", []):
+            p5_ref = snap6.get("parent_ref") or {}
+            snap5 = _find_snap("stage5_color", p5_ref.get("version")) if p5_ref.get("stage") == "stage5_color" else None
+            p4_ref = (snap5 or {}).get("parent_ref") or {}
+            snap4 = _find_snap("stage4_fine", p4_ref.get("version")) if p4_ref.get("stage") == "stage4_fine" else None
+            p3_ref = (snap4 or snap5 or {}).get("parent_ref") or {}
+            snap3 = _find_snap("stage3_rough", p3_ref.get("version")) if p3_ref.get("stage") == "stage3_rough" else None
+            if snap3 and snap5:
+                rendered_combos.add(
+                    (
+                        str(snap3.get("params", {}).get("primary_clip_id") or ""),
+                        str(snap5.get("params", {}).get("preset_name") or ""),
+                        str(snap6.get("params", {}).get("caption_style_name") or ""),
+                        bool(snap6.get("params", {}).get("burn_captions", True)),
+                    )
+                )
+
+        # Locate fast local video source for extracting the base portrait frame
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        base_video: Path | None = None
+        if s3.get("preview_uri"):
+            try:
+                base_video = orch.storage.materialize_uri(str(s3["preview_uri"]), cache_dir)
+            except Exception:
+                base_video = None
+        if base_video is None and clip_id:
+            proxy_path = cache_dir / "browser_proxies" / f"{clip_id}_360p.mp4"
+            if proxy_path.exists():
+                base_video = proxy_path
+        if base_video is None:
+            raise HTTPException(status_code=404, detail="Base take video not available for preview.")
+
+        # Detect S-Log3 from footage catalog item (default True for Sony S-Log3 shoot)
+        is_log = True
+        doc = orch.stage2.catalog.get(FOOTAGE_COLLECTION, clip_id) if clip_id else None
+        if doc:
+            is_log = bool(FootageCatalogItem.model_validate(doc).signal_metrics.is_log_profile)
+
+        # Grab a real lyric line from this reel window for accurate caption preview
+        sample_lyric = "DOWN NOW IT'S UPWARD FORWARD"
+        try:
+            manifest = orch.stage1.load_manifest(head["song_id"])
+            w_start = int(head.get("window_start_ms", 0))
+            w_end = int(head.get("window_end_ms", 0))
+            in_win = [
+                ln.text.strip()
+                for ln in manifest.lyrics
+                if ln.end_ms > w_start and ln.start_ms < w_end and ln.text.strip()
+            ]
+            if in_win:
+                sample_lyric = in_win[min(2, len(in_win) - 1)]
+        except Exception:
+            pass
+
+        return build_node_previews_payload(
+            project_id=project_id,
+            base_video_path=base_video,
+            clip_id=clip_id,
+            clip_filename=clip_filename,
+            is_log=is_log,
+            active_color_preset=active_color,
+            active_caption_style=active_cap,
+            active_burn_captions=active_burn,
+            active_fade_out_ms=active_fade,
+            sample_lyric=sample_lyric,
+            rendered_combos=rendered_combos,
+            preview_root=cache_dir / "node_previews",
+        )
+
+    @app.get("/api/node-preview/{project_id}/{filename}")
+    def stream_node_preview(project_id: str, filename: str) -> FileResponse:
+        if "/" in filename or ".." in filename or "/" in project_id or ".." in project_id:
+            raise HTTPException(status_code=400, detail="Invalid preview path.")
+        path = cfg.workspace_dir.resolve() / "cache" / "node_previews" / project_id / filename
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Preview image not found.")
+        return FileResponse(path=path, media_type="image/jpeg")
+
+    # --- OCC Brain ---
+    @app.get("/api/brain")
+    def get_brain() -> dict[str, Any]:
+        summary = get_orch().brain.get_summary()
+        for ref in summary["references"]:
+            ref["asset_url"] = uri_to_media_url(ref.get("asset_uri"))
+        return summary
+
+    @app.post("/api/brain/feedback")
+    def submit_feedback(body: FeedbackRequest) -> dict[str, Any]:
+        try:
+            event = get_orch().brain.record_feedback(
+                project_id=body.project_id,
+                stage=body.stage,
+                winner_variant=body.winner_variant,
+                human_note=body.human_note,
+                option_a_params=body.option_a_params,
+                option_b_params=body.option_b_params,
+            )
+            return {
+                "event": event.model_dump(mode="json"),
+                "brain": get_brain(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Media Streaming (Range-enabled via Starlette FileResponse) ---
+    @app.get("/api/media/{bucket}/{key:path}")
+    def stream_media(bucket: str, key: str) -> FileResponse:
+        scheme = "gs://" if cfg.storage_mode == "gcs" else "local://"
+        uri = f"{scheme}{bucket}/{key}"
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        try:
+            local_path: Path = get_orch().storage.materialize_uri(uri, cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Media not found: {bucket}/{key}") from exc
+
+        media_type, _ = mimetypes.guess_type(str(local_path))
+        return FileResponse(path=local_path, media_type=media_type or "application/octet-stream")
+
+    return app
+
+
+app = create_app()

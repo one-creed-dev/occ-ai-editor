@@ -1,0 +1,573 @@
+"""Stage 6: Typography, Safe-Zone Kinetic Captions & Master Audio Lock.
+
+Consumes a locked Stage 5 graded timeline, generates `9:16` platform-safe ASS/libass
+kinetic captions synced to Stage 1 word/line timestamps, locks the uncompressed song
+master with configurable end-of-reel audio fade-out (muting camera scratch), checks
+integrated loudness (LUFS via FFmpeg ebur128), and exports BOTH:
+  - `final_clean.mp4` (pure locked master audio)
+  - `final_sfx.mp4`   (master audio + subtle cut accents when multi-cut)
+into `gs://occ-final-renders` (or local workspace mirror).
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+from functools import lru_cache
+from pathlib import Path
+
+from core.config import OCCSettings
+from core.occ_brain import OCCBrain
+from core.schemas import (
+    CaptionEvent,
+    CaptionStyleSpec,
+    CritiqueResult,
+    DecisionOption,
+    SongManifest,
+    StageDecisionTrail,
+    StageSnapshot,
+    WordTimestamp,
+)
+from core.storage import StorageBackend, build_storage
+from core.versioning import StageVersionManager
+from pipeline.stage1_song_library import SongLibraryService
+from pipeline.stage3_rough_cut import render_timeline_video
+from pipeline.stage5_color_grade import bake_cube_lut, build_color_filtergraph
+
+CAPTION_STYLES: dict[str, dict[str, object]] = {
+    "occ_bold_clean": {
+        "font_name": "Arial",
+        "font_size": 60,
+        "primary_color_ass": "&H00FFFFFF",
+        "highlight_color_ass": "&H0038D9FF",
+        "outline_color_ass": "&H00000000",
+        "outline_width": 3.5,
+        "shadow_depth": 1.5,
+        "uppercase": True,
+        "margin_bottom_px": 440,
+        "max_words_per_chunk": 4,
+    },
+    "occ_gritty_minimal": {
+        "font_name": "Helvetica Neue",
+        "font_size": 52,
+        "primary_color_ass": "&H00E8E8E8",
+        "highlight_color_ass": "&H00455BFF",
+        "outline_color_ass": "&H00080808",
+        "outline_width": 2.5,
+        "shadow_depth": 2.0,
+        "uppercase": False,
+        "margin_bottom_px": 460,
+        "max_words_per_chunk": 5,
+    },
+    "occ_punchline_impact": {
+        "font_name": "Impact",
+        "font_size": 68,
+        "primary_color_ass": "&H00FFFFFF",
+        "highlight_color_ass": "&H0026FFCC",
+        "outline_color_ass": "&H00000000",
+        "outline_width": 4.5,
+        "shadow_depth": 2.0,
+        "uppercase": True,
+        "margin_bottom_px": 480,
+        "max_words_per_chunk": 3,
+    },
+}
+
+
+def _ms_to_ass_time(ms: int) -> str:
+    ms = max(0, ms)
+    cs = (ms // 10) % 100
+    secs = (ms // 1000) % 60
+    mins = (ms // 60_000) % 60
+    hrs = ms // 3_600_000
+    return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
+
+
+def _escape_ass_text(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def _escape_ffmpeg_path(path: Path) -> str:
+    raw = str(path.resolve())
+    return raw.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def build_caption_events(
+    manifest: SongManifest,
+    window_start_ms: int,
+    window_end_ms: int,
+    style: CaptionStyleSpec,
+) -> list[CaptionEvent]:
+    """Slice Stage 1 word/line timestamps into reel-relative safe-zone caption chunks."""
+    window_words: list[WordTimestamp] = [
+        w
+        for w in manifest.words
+        if w.end_ms > window_start_ms and w.start_ms < window_end_ms
+    ]
+    events: list[CaptionEvent] = []
+    if window_words:
+        chunk_size = style.max_words_per_chunk
+        for idx in range(0, len(window_words), chunk_size):
+            chunk = window_words[idx : idx + chunk_size]
+            rel_words: list[WordTimestamp] = []
+            for w in chunk:
+                s = max(0, w.start_ms - window_start_ms)
+                e = max(s + 40, min(window_end_ms - window_start_ms, w.end_ms - window_start_ms))
+                rel_words.append(w.model_copy(update={"start_ms": s, "end_ms": e}))
+            raw_text = " ".join(w.text for w in rel_words)
+            events.append(
+                CaptionEvent(
+                    start_ms=rel_words[0].start_ms,
+                    end_ms=rel_words[-1].end_ms,
+                    text=raw_text.upper() if style.uppercase else raw_text,
+                    words=rel_words,
+                )
+            )
+        return events
+
+    # Fallback to line-level timestamps if word timestamps are absent
+    for ln in manifest.lines:
+        if ln.end_ms <= window_start_ms or ln.start_ms >= window_end_ms:
+            continue
+        s = max(0, ln.start_ms - window_start_ms)
+        e = max(s + 200, min(window_end_ms - window_start_ms, ln.end_ms - window_start_ms))
+        txt = ln.text.upper() if style.uppercase else ln.text
+        events.append(CaptionEvent(start_ms=s, end_ms=e, text=txt))
+    return events
+
+
+def render_ass_file(
+    events: list[CaptionEvent],
+    style: CaptionStyleSpec,
+    *,
+    play_res_x: int = 1080,
+    play_res_y: int = 1920,
+    output_path: Path,
+) -> Path:
+    """Write an ASS subtitle file with active-word highlight karaoke & 9:16 safe-zone margins."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {play_res_x}
+PlayResY: {play_res_y}
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: OCCMain,{style.font_name},{style.font_size},{style.highlight_color_ass},{style.primary_color_ass},{style.outline_color_ass},&H80000000,-1,0,0,0,100,100,0,0,1,{style.outline_width},{style.shadow_depth},2,{style.margin_left_px},{style.margin_right_px},{style.margin_bottom_px},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    dialog_lines: list[str] = []
+    for ev in events:
+        start_s = _ms_to_ass_time(ev.start_ms)
+        end_s = _ms_to_ass_time(ev.end_ms)
+        if ev.words:
+            # Active-word karaoke fill (\kf in centiseconds) highlights each spoken word in time
+            pieces: list[str] = []
+            for w in ev.words:
+                dur_cs = max(4, int(round((w.end_ms - w.start_ms) / 10.0)))
+                word_txt = w.text.upper() if style.uppercase else w.text
+                pieces.append(f"{{\\kf{dur_cs}}}{_escape_ass_text(word_txt)}")
+            text_payload = " ".join(pieces)
+        else:
+            text_payload = _escape_ass_text(ev.text)
+        dialog_lines.append(f"Dialogue: 0,{start_s},{end_s},OCCMain,,0,0,0,,{text_payload}")
+
+    output_path.write_text(header + "\n".join(dialog_lines) + "\n", encoding="utf-8")
+    return output_path
+
+
+@lru_cache(maxsize=8)
+def ffmpeg_has_filter(filter_name: str) -> bool:
+    """Return True if the installed FFmpeg binary includes `filter_name`."""
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-filters"],
+        capture_output=True,
+        check=False,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace")
+    return bool(re.search(rf"\s{re.escape(filter_name)}\s+", out))
+
+
+def render_caption_overlay_pngs(
+    events: list[CaptionEvent],
+    style: CaptionStyleSpec,
+    *,
+    width: int,
+    height: int,
+    output_dir: Path,
+) -> list[tuple[Path, float, float]]:
+    """Render crisp safe-zone RGBA caption PNG overlays via Pillow (works on any FFmpeg with overlay)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-untyped]
+    except ImportError:
+        return []
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Pick a bold system font on macOS/Linux with clean fallback
+    font_candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Impact.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    font_obj = None
+    for fc in font_candidates:
+        if Path(fc).exists():
+            try:
+                font_obj = ImageFont.truetype(fc, size=style.font_size)
+                break
+            except Exception:
+                continue
+    if font_obj is None:
+        font_obj = ImageFont.load_default()
+
+    overlays: list[tuple[Path, float, float]] = []
+    safe_w = max(200, width - style.margin_left_px - style.margin_right_px)
+    y_center = max(120, height - style.margin_bottom_px)
+
+    for idx, ev in enumerate(events[:40]):
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        text = ev.text.strip()
+        if not text:
+            continue
+        bbox = draw.textbbox((0, 0), text, font=font_obj, stroke_width=int(round(style.outline_width)))
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        x = max(style.margin_left_px, (width - tw) // 2)
+        if tw > safe_w:
+            x = style.margin_left_px
+        y = y_center - th // 2
+        # Subtle pill backdrop + crisp outlined bold typography
+        pad_x, pad_y = 22, 12
+        draw.rounded_rectangle(
+            [x - pad_x, y - pad_y, x + tw + pad_x, y + th + pad_y],
+            radius=14,
+            fill=(9, 9, 11, 155),
+        )
+        draw.text(
+            (x, y),
+            text,
+            font=font_obj,
+            fill=(255, 255, 255, 255),
+            stroke_width=max(2, int(round(style.outline_width))),
+            stroke_fill=(0, 0, 0, 255),
+        )
+        png_path = output_dir / f"cap_{idx:03d}.png"
+        img.save(png_path)
+        overlays.append((png_path, ev.start_ms / 1000.0, ev.end_ms / 1000.0))
+    return overlays
+
+
+def measure_integrated_lufs(media_path: Path) -> float | None:
+    """Measure integrated loudness (LUFS) using FFmpeg's ebur128 filter."""
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "info",
+            "-i",
+            str(media_path),
+            "-af",
+            "ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    matches = re.findall(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", stderr)
+    if not matches:
+        return None
+    try:
+        return round(float(matches[-1]), 2)
+    except ValueError:
+        return None
+
+
+class Stage6CaptionsAudioService:
+    """Renders safe-zone kinetic captions + locked master audio with fade-out & dual-mix export."""
+
+    def __init__(
+        self,
+        settings: OCCSettings,
+        storage: StorageBackend | None = None,
+        song_service: SongLibraryService | None = None,
+        versioning: StageVersionManager | None = None,
+        brain: OCCBrain | None = None,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage or build_storage(settings)
+        self.song_service = song_service or SongLibraryService(settings, storage=self.storage)
+        self.versioning = versioning or StageVersionManager(settings, storage=self.storage)
+        self.brain = brain or OCCBrain(settings, storage=self.storage)
+
+    def run(
+        self,
+        *,
+        project_id: str,
+        caption_style_name: str | None = None,
+        burn_captions: bool = True,
+        fade_in_ms: int | None = None,
+        fade_out_ms: int | None = None,
+        stage5_version: int | None = None,
+        export_dual_audio: bool = True,
+        full_resolution: bool = False,
+    ) -> StageSnapshot:
+        """Run Stage 6 ONLY on top of the locked Stage 5 graded timeline."""
+        parent_stage: str = "stage5_color"
+        parent_snap = self.versioning.get_snapshot(project_id, "stage5_color", stage5_version)
+        if parent_snap is None:
+            parent_stage = "stage3_rough"
+            parent_snap = self.versioning.get_snapshot(project_id, "stage3_rough")
+        if parent_snap is None:
+            raise FileNotFoundError(
+                f"No stage5_color or stage3_rough snapshot found for project '{project_id}'."
+            )
+
+        upstream_tl = self.versioning.get_timeline(
+            project_id,
+            parent_stage,  # type: ignore[arg-type]
+            parent_snap.version,
+            "A",
+        )
+        if upstream_tl is None:
+            raise FileNotFoundError(f"Missing timeline for {project_id}/{parent_stage}/v{parent_snap.version}.")
+
+        manifest = self.song_service.load_manifest(upstream_tl.song_id)
+        brain_ctx = self.brain.get_stage_context("stage6_captions", upstream_tl.prompt)
+
+        style_dict = dict(brain_ctx.get("caption_defaults") or {})  # type: ignore[arg-type]
+        if caption_style_name and caption_style_name in CAPTION_STYLES:
+            style_dict.update(CAPTION_STYLES[caption_style_name])
+            style_dict["style_name"] = caption_style_name
+        style = CaptionStyleSpec.model_validate(style_dict)
+
+        resolved_fade_in = (
+            fade_in_ms if fade_in_ms is not None else upstream_tl.audio_mix.fade_in_ms
+        )
+        resolved_fade_out = (
+            fade_out_ms
+            if fade_out_ms is not None
+            else int(brain_ctx.get("default_fade_out_ms", upstream_tl.audio_mix.fade_out_ms))
+        )
+
+        caption_events = (
+            build_caption_events(
+                manifest,
+                upstream_tl.window_start_ms,
+                upstream_tl.window_end_ms,
+                style,
+            )
+            if burn_captions
+            else []
+        )
+
+        version = self.versioning.next_version(project_id, "stage6_captions")
+        prefix = self.versioning.stage_prefix(project_id, "stage6_captions", version)
+        bucket = self.settings.bucket_final_renders
+        cache_dir = self.settings.workspace_dir.resolve() / "cache"
+
+        captions_ass_uri: str | None = None
+        final_clean_uri: str | None = None
+        final_sfx_uri: str | None = None
+        measured_lufs: float | None = None
+
+        with tempfile.TemporaryDirectory(prefix="occ_s6_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            vf_parts: list[str] = []
+
+            # Re-apply Stage 5 deterministic LUT + optional artist LUT cleanly from source footage
+            if upstream_tl.color is not None:
+                baked_lut = bake_cube_lut(upstream_tl.color, tmp_dir / "stage5_look.cube")
+                ext_lut = (
+                    self.storage.materialize_uri(upstream_tl.color.lut_path, cache_dir)
+                    if upstream_tl.color.lut_path
+                    else None
+                )
+                vf_parts.append(
+                    build_color_filtergraph(
+                        baked_lut=baked_lut,
+                        external_lut=ext_lut,
+                        spec=upstream_tl.color,
+                    )
+                )
+
+            overlay_pngs: list[tuple[Path, float, float]] = []
+            caption_burn_mode = "none"
+            if caption_events:
+                ass_path = render_ass_file(
+                    caption_events,
+                    style,
+                    play_res_x=upstream_tl.width,
+                    play_res_y=upstream_tl.height,
+                    output_path=tmp_dir / "captions.ass",
+                )
+                captions_ass_uri = self.storage.upload_file(
+                    ass_path, bucket, f"{prefix}/captions.ass"
+                )
+                if ffmpeg_has_filter("ass"):
+                    vf_parts.append(f"ass=filename='{_escape_ffmpeg_path(ass_path)}'")
+                    caption_burn_mode = "libass"
+                else:
+                    overlay_pngs = render_caption_overlay_pngs(
+                        caption_events,
+                        style,
+                        width=upstream_tl.width,
+                        height=upstream_tl.height,
+                        output_dir=tmp_dir / "caption_pngs",
+                    )
+                    caption_burn_mode = "pillow_overlay" if overlay_pngs else "ass_sidecar_only"
+
+            extra_vf = ",".join(vf_parts) if vf_parts else None
+            render_h = (
+                upstream_tl.height
+                if full_resolution
+                else (1280 if upstream_tl.aspect_ratio == "9:16" else 720)
+            )
+
+            cut_sfx_ts = [c.timeline_in_ms for c in upstream_tl.clips[1:]]
+            audio_mix = upstream_tl.audio_mix.model_copy(
+                update={
+                    "fade_in_ms": resolved_fade_in,
+                    "fade_out_ms": resolved_fade_out,
+                    "sfx_accent_timestamps_ms": cut_sfx_ts,
+                }
+            )
+            final_tl = upstream_tl.model_copy(
+                update={
+                    "stage": "stage6_captions",
+                    "caption_style": style,
+                    "captions": caption_events,
+                    "audio_mix": audio_mix,
+                    "notes": [
+                        *upstream_tl.notes,
+                        f"Stage 6 final: captions={len(caption_events)} chunks ({style.style_name}, {caption_burn_mode}), "
+                        f"master audio locked (fade_out={resolved_fade_out}ms).",
+                    ],
+                }
+            )
+
+            clean_mp4 = render_timeline_video(
+                timeline=final_tl,
+                storage=self.storage,
+                cache_dir=cache_dir,
+                output_mp4=tmp_dir / "final_clean.mp4",
+                preview_scale_height=render_h,
+                extra_vf=extra_vf,
+                overlay_pngs=overlay_pngs,
+                audio_fade_in_ms=resolved_fade_in,
+                audio_fade_out_ms=resolved_fade_out,
+                add_cut_sfx=False,
+            )
+            measured_lufs = measure_integrated_lufs(clean_mp4)
+            final_tl.audio_mix.measured_lufs = measured_lufs
+            final_clean_uri = self.storage.upload_file(
+                clean_mp4, bucket, f"{prefix}/final_clean.mp4"
+            )
+
+            if export_dual_audio:
+                sfx_mp4 = render_timeline_video(
+                    timeline=final_tl,
+                    storage=self.storage,
+                    cache_dir=cache_dir,
+                    output_mp4=tmp_dir / "final_sfx.mp4",
+                    preview_scale_height=render_h,
+                    extra_vf=extra_vf,
+                    overlay_pngs=overlay_pngs,
+                    audio_fade_in_ms=resolved_fade_in,
+                    audio_fade_out_ms=resolved_fade_out,
+                    add_cut_sfx=True,
+                )
+                final_sfx_uri = self.storage.upload_file(
+                    sfx_mp4, bucket, f"{prefix}/final_sfx.mp4"
+                )
+
+        issues: list[str] = []
+        suggestions: list[str] = []
+        if burn_captions and not caption_events:
+            suggestions.append(
+                "No Stage 1 lyrics were attached yet; add or verify lyrics to burn synced kinetic captions."
+            )
+        if measured_lufs is not None and (measured_lufs < -24.0 or measured_lufs > -5.0):
+            issues.append(f"Integrated loudness ({measured_lufs} LUFS) is outside streaming comfort range.")
+
+        critique = CritiqueResult(
+            passed=len(issues) == 0,
+            score=9.1 if not issues else 7.2,
+            model_used="stage6_technical_qc",
+            summary=(
+                f"Final clean & SFX masters exported ({len(caption_events)} caption blocks, "
+                f"fade-out {resolved_fade_out}ms, loudness={measured_lufs} LUFS)."
+            ),
+            issues=issues,
+            suggestions=suggestions,
+        )
+
+        params = {
+            "caption_style_name": style.style_name,
+            "burn_captions": burn_captions,
+            "caption_chunks": len(caption_events),
+            "fade_in_ms": resolved_fade_in,
+            "fade_out_ms": resolved_fade_out,
+            "measured_lufs": measured_lufs,
+            "export_dual_audio": export_dual_audio,
+            "full_resolution": full_resolution,
+        }
+
+        stage6_trail = StageDecisionTrail(
+            question="Final delivery: clean master audio, fade-out & safe-zone captions",
+            evaluated_count=len(CAPTION_STYLES),
+            filtered_out_count=0,
+            considered_options=[
+                DecisionOption(
+                    option_id=style_name,
+                    label=style_name.replace("occ_", "").replace("_", " ").title(),
+                    category="caption_style",
+                    preset_name=style_name,
+                    score=9.0 if style_name == style.style_name else 8.0,
+                    rationale=(
+                        f"Selected caption style ({len(caption_events)} chunks, fade-out {resolved_fade_out}ms)."
+                        if style_name == style.style_name
+                        else "Considered alternative caption treatment — click to re-export Stage 6 only."
+                    ),
+                    selected=(style_name == style.style_name),
+                    params={"caption_style_name": style_name, "fade_out_ms": resolved_fade_out},
+                )
+                for style_name in CAPTION_STYLES
+            ],
+            selected_option_id=style.style_name,
+            why_selected=(
+                f"Exported primary clean master ({measured_lufs} LUFS, {resolved_fade_out}ms end fade-out). "
+                "Single clean output presented by default."
+            ),
+            has_distinct_ab=False,
+        )
+
+        return self.versioning.save_stage_snapshot(
+            project_id=project_id,
+            stage="stage6_captions",
+            version=version,
+            timeline=final_tl,
+            params=params,
+            critique=critique,
+            decision_trail=stage6_trail,
+            parent_ref={
+                "stage": parent_stage,
+                "version": parent_snap.version,
+                "sha256": parent_snap.sha256,
+            },
+            brain_version=int(brain_ctx.get("brain_version", 1)),
+            preview_uri=final_clean_uri,
+            variant_b_preview_uri=final_sfx_uri,
+            final_clean_uri=final_clean_uri,
+            final_sfx_uri=final_sfx_uri,
+            captions_ass_uri=captions_ass_uri,
+        )

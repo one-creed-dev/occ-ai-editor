@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "occ-ai-editor"
+version = "0.1.0"
+description = "One Creed Collective (OCC) autonomous, self-reviewing AI video editor and post-production harness"
+readme = "HANDOFF.MD"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.7,<3.0",
+    "pydantic-settings>=2.2,<3.0",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pillow>=10.0",
+    "rapidfuzz>=3.6",
+    "typer>=0.12",
+    "rich>=13.7",
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "google-genai>=1.0.0",
+    "google-cloud-storage>=2.16",
+    "google-cloud-firestore>=2.16",
+]
+
+[project.optional-dependencies]
+audio = [
+    "librosa>=0.10.2",
+    "faster-whisper>=1.0.3",
+    "soundfile>=0.12.1",
+]
+color = [
+    "opencolorio>=2.3.0",
+]
+dev = [
+    "pytest>=8.2",
+    "pytest-mock>=3.14",
+    "ruff>=0.5",
+]
+all = [
+    "occ-ai-editor[audio,color,dev]",
+]
+
+[project.scripts]
+occ-editor = "scripts.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "pipeline*", "scripts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

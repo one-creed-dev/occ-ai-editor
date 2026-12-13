@@ -1261,15 +1261,19 @@ def composite_tex_on_blender_3d_still(
     *,
     mid_fg_png: Path,
     mid_alpha_png: Path,
-    blender_bg_path: Path,
+    blender_bg_png: Path | None = None,
+    blender_bg_path: Path | None = None,
     spec: BlenderSetSpec,
     out_jpg: Path,
     target_size: tuple[int, int] = (405, 720),
 ) -> Path:
     """Composite despilled Tex onto a Blender 3D set with directional 3D relighting & edge light-wrap."""
+    bg_file = blender_bg_png or blender_bg_path
+    if bg_file is None:
+        raise FileNotFoundError("Either blender_bg_png or blender_bg_path must be supplied.")
     fg_bgr = cv2.imread(str(mid_fg_png), cv2.IMREAD_COLOR)
     a_gray = cv2.imread(str(mid_alpha_png), cv2.IMREAD_GRAYSCALE)
-    bg_bgr = cv2.imread(str(blender_bg_path), cv2.IMREAD_COLOR)
+    bg_bgr = cv2.imread(str(bg_file), cv2.IMREAD_COLOR)
     if fg_bgr is None or a_gray is None or bg_bgr is None:
         raise FileNotFoundError("Missing foreground, alpha, or Blender 3D still image for compositing.")
 

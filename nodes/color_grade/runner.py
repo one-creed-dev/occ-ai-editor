@@ -12,6 +12,7 @@ from core.schemas import (
     NodeAttemptRecord,
     NodeLearningEntry,
     NodeQCReceipt,
+    ProcessImprovementProposal,
     StageSnapshot,
     ToolSwitchRecord,
 )
@@ -134,6 +135,46 @@ def build_color_grade_receipt(
         status = "passed" if not issues else "failed"
         summary = f"Applied '{style_label}' Resolve Cinema DI 33x33x33 LUT ({score:.1f}/10)."
 
+    proposals: list[ProcessImprovementProposal] = []
+    for req in (p.get("missing_tool_requests") or []):
+        req_s = str(req).strip()
+        if req_s:
+            prop = ProcessImprovementProposal(
+                proposal_id=f"prop_color_{uuid.uuid4().hex[:8]}",
+                from_node="color_grade",
+                target_scope="engineering_backlog",
+                severity="high",
+                project_id=project_id,
+                observation=f"Colorist Fiend hit a tool limitation while grading '{style_label}' (score {score:.1f}/10).",
+                proposed_upgrade=req_s,
+                rationale="Requested directly by the unchained Colorist Fiend after reviewing 1:1 Resolve DI plates.",
+            )
+            proposals.append(prop)
+            if brain is not None:
+                try:
+                    brain.record_process_proposal(prop)
+                except Exception:
+                    pass
+    for gl in (p.get("general_process_learnings") or [])[:2]:
+        gl_s = str(gl).strip()
+        if gl_s:
+            prop = ProcessImprovementProposal(
+                proposal_id=f"prop_color_proc_{uuid.uuid4().hex[:8]}",
+                from_node="color_grade",
+                target_scope="self",
+                severity="minor",
+                project_id=project_id,
+                observation=f"General DI process note from '{style_label}' ({len(attempts)} pass(es)).",
+                proposed_upgrade=gl_s,
+                rationale="Generalized process improvement distilled during multi-pass Resolve DI.",
+            )
+            proposals.append(prop)
+            if brain is not None:
+                try:
+                    brain.record_process_proposal(prop)
+                except Exception:
+                    pass
+
     return NodeQCReceipt(
         receipt_id=f"rcpt_color_grade_v{snapshot.version}_{uuid.uuid4().hex[:6]}",
         project_id=project_id,
@@ -177,6 +218,7 @@ def build_color_grade_receipt(
         translation_lessons=lessons,
         evidence_uris=evidence,
         issues=issues,
+        improvement_proposals=proposals,
     )
 
 

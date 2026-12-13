@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import {
   AlertTriangle,
+  Box,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -49,6 +50,7 @@ interface DagEvidenceTabProps {
 const NODE_ICONS: Record<DagNodeId, React.ElementType> = {
   sync_audio: Music,
   base_take: Film,
+  "3d_set_world": Box,
   set_matte: Layers,
   color_grade: Palette,
   captions: Type,
@@ -74,6 +76,12 @@ function statusBadge(status: string | undefined) {
         label: "Escalated · Passed",
         cls: "border-amber-500/40 bg-amber-500/15 text-amber-200",
         Icon: Zap,
+      };
+    case "skipped":
+      return {
+        label: "Optional · Skipped",
+        cls: "border-zinc-700 bg-zinc-900 text-zinc-400",
+        Icon: Box,
       };
     default:
       return {
@@ -356,9 +364,9 @@ export function DagEvidenceTab({
             </form>
           </div>
 
-          {/* Interactive 6-Node DAG Flow Strip (responsive grid — all 6 nodes visible with zero horizontal clipping) */}
+          {/* Interactive 7-Node DAG Flow Strip (including Optional 3D World node!) */}
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2.5">
               {evidence.nodes.map((node, idx) => {
                 const Icon = NODE_ICONS[node.node_id];
                 const badge = statusBadge(node.receipt?.status);
@@ -410,6 +418,9 @@ export function DagEvidenceTab({
               const isOpen = !!expandedNodes[node.node_id];
               const contactSheetUrl = rcpt?.evidence_urls?.qc_contact_sheet
                 ? mediaUrl(rcpt.evidence_urls.qc_contact_sheet)
+                : null;
+              const world3dSheetUrl = rcpt?.evidence_urls?.world_3d_qc_sheet
+                ? mediaUrl(rcpt.evidence_urls.world_3d_qc_sheet)
                 : null;
               const blender3dSheetUrl = rcpt?.evidence_urls?.blender_3d_qc_sheet
                 ? mediaUrl(rcpt.evidence_urls.blender_3d_qc_sheet)
@@ -662,6 +673,30 @@ export function DagEvidenceTab({
                           </div>
                         )}
 
+                        {/* Embedded 3D World Raw Architecture Progression Sheet (Optional Node 3) */}
+                        {world3dSheetUrl && (
+                          <div className="rounded-xl border border-cyan-400/40 bg-zinc-950/80 p-3.5 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                                3D World Raw Architecture Progression Sheet (EEVEE → Cycles Critic)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLightboxUrl(world3dSheetUrl)}
+                                className="text-[11px] text-amber-300 hover:underline"
+                              >
+                                Expand Full Size
+                              </button>
+                            </div>
+                            <img
+                              src={world3dSheetUrl}
+                              alt="3D World raw architecture progression contact sheet"
+                              onClick={() => setLightboxUrl(world3dSheetUrl)}
+                              className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
+                            />
+                          </div>
+                        )}
+
                         {/* Embedded Blender 3D Set Lighting & Relighting QC Sheet (Node 3) */}
                         {blender3dSheetUrl && (
                           <div className="rounded-xl border border-cyan-500/35 bg-zinc-950/80 p-3.5 space-y-2">
@@ -876,6 +911,106 @@ export function DagEvidenceTab({
                 </div>
               );
             })}
+          </div>
+
+          {/* Agent Self-Reflection & Process Improvement Proposals Inbox */}
+          <div className="rounded-2xl border border-cyan-500/30 bg-zinc-900/55 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-cyan-400" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-300">
+                  Agent Process Improvement Proposals ({(evidence.process_proposals || []).filter((p) => p.status === "open").length} open)
+                </h3>
+              </div>
+              <span className="text-[11px] text-zinc-400">
+                Every node QC critic reflects after running and escalates process, shader, tool &amp; pipeline upgrades here
+              </span>
+            </div>
+            {(evidence.process_proposals || []).length === 0 ? (
+              <p className="text-xs text-zinc-500">
+                No open agent process proposals yet — proposals appear automatically after 3D World, Resolve DI, Caption, and Final Coherence QC runs.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {(evidence.process_proposals || []).slice(0, 12).map((prop) => {
+                  const sevCls =
+                    prop.severity === "architectural"
+                      ? "border-red-500/40 bg-red-500/15 text-red-200"
+                      : prop.severity === "high"
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                        : "border-zinc-700 bg-zinc-800 text-zinc-300";
+                  return (
+                    <div
+                      key={prop.proposal_id}
+                      className={`rounded-xl border p-3.5 space-y-1.5 ${
+                        prop.status === "open"
+                          ? "border-zinc-800 bg-zinc-950/80"
+                          : "border-zinc-800/50 bg-zinc-950/35 opacity-60"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="rounded-md bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5 font-mono font-semibold text-cyan-200">
+                            from: {prop.from_node}
+                          </span>
+                          <span className="rounded-md bg-zinc-900 border border-zinc-800 px-2 py-0.5 font-mono text-zinc-300">
+                            target: {prop.target_scope}
+                          </span>
+                          <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase ${sevCls}`}>
+                            {prop.severity}
+                          </span>
+                          <span className="text-[10px] font-mono text-zinc-500 uppercase">
+                            [{prop.status}]
+                          </span>
+                        </div>
+                        {prop.status === "open" && (
+                          <div className="flex items-center gap-1.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.createBrainRule({
+                                  node_id: prop.from_node,
+                                  scope: "brain_preference",
+                                  title: prop.proposed_upgrade.slice(0, 64),
+                                  directive: prop.proposed_upgrade,
+                                });
+                                await api.updateProposalStatus(prop.proposal_id, "applied");
+                                await onRefreshEvidence();
+                              }}
+                              className="rounded-lg bg-amber-400/20 border border-amber-400/40 px-2.5 py-1 text-amber-200 hover:bg-amber-400/30 transition font-medium"
+                            >
+                              Pin as Rule
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.updateProposalStatus(prop.proposal_id, "applied");
+                                await onRefreshEvidence();
+                              }}
+                              className="rounded-lg bg-emerald-500/15 border border-emerald-500/35 px-2.5 py-1 text-emerald-200 hover:bg-emerald-500/25 transition"
+                            >
+                              Mark Applied
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.updateProposalStatus(prop.proposal_id, "dismissed");
+                                await onRefreshEvidence();
+                              }}
+                              className="rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200 transition"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-xs font-semibold text-zinc-100">{prop.proposed_upgrade}</p>
+                      <p className="text-[11px] text-zinc-400">{prop.observation}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Human Feedback & Distillation Audit Trail */}

@@ -17,7 +17,14 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.qc_reviewer import audit_final_render_exposure
-from core.schemas import CrossNodeConstraint, DagNodeId, NodeQCReceipt, StageSnapshot
+from core.schemas import (
+    CrossNodeConstraint,
+    DagNodeId,
+    NodeQCReceipt,
+    ProcessImprovementProposal,
+    StageSnapshot,
+)
+from nodes.world_3d.qc import scan_video_temporal_continuity
 
 
 class FinalVisualCoherenceOutput(BaseModel):
@@ -26,9 +33,12 @@ class FinalVisualCoherenceOutput(BaseModel):
     summary: str = ""
     what_works: str = ""
     clash_detected: bool = False
-    guilty_node: Literal["none", "set_matte", "color_grade", "captions"] = "none"
+    guilty_node: Literal["none", "3d_set_world", "set_matte", "color_grade", "captions"] = "none"
     clash_type: str = ""
     repair_directive: str = ""
+    # Self-reflection: how can the overall OCC editing/QC pipeline be improved?
+    process_improvement_observation: str = ""
+    process_improvement_proposal: str = ""
     issues: list[str] = Field(default_factory=list)
 
 
@@ -112,9 +122,42 @@ def evaluate_cross_node_coherence(
     color_shadow_lift = float((color_rcpt.params_used or {}).get("shadow_lift", -0.02)) if color_rcpt else -0.02
 
     constraints: list[CrossNodeConstraint] = []
+    proposals: list[ProcessImprovementProposal] = []
     issues: list[str] = []
     suggestions: list[str] = []
     score = 9.4
+
+    # Deterministic Full-Timeline Temporal Continuity & Loop-Seam Scanner across EVERY frame!
+    temporal_rep = (
+        scan_video_temporal_continuity(final_video_path)
+        if final_video_path is not None and final_video_path.exists()
+        else None
+    )
+    if temporal_rep is not None and not temporal_rep.passed:
+        issues.append(temporal_rep.summary)
+        score = min(score, temporal_rep.score)
+        constraints.append(
+            CrossNodeConstraint(
+                constraint_id=f"cstr_temp_{uuid.uuid4().hex[:6]}",
+                from_node="final_composite",
+                to_node="3d_set_world",
+                clash_type="temporal_loop_seam_or_jump",
+                directive=temporal_rep.summary,
+                param_overrides={},
+            )
+        )
+        proposals.append(
+            ProcessImprovementProposal(
+                proposal_id=f"prop_final_temp_{uuid.uuid4().hex[:8]}",
+                from_node="final_composite",
+                target_scope="3d_set_world",
+                severity="architectural",
+                project_id=project_id,
+                observation=temporal_rep.summary,
+                proposed_upgrade="Eliminate looped background resets by rendering continuous full-reel 3D living-light motion.",
+                rationale="Caught deterministically by full-timeline frame-delta jump scanner.",
+            )
+        )
 
     # Cross-Node Clash 1: Matte passed clean shadows, but Color Grade crushed final shadows!
     if final_crush > 18.0 and (final_crush - s4_crush) > 12.0:
@@ -194,8 +237,10 @@ def evaluate_cross_node_coherence(
                     f"Measured final scopes: black_crush={final_crush:.1f}%, white_clip={clipped_white:.1f}%, LUFS={lufs}.\n"
                     "Check specifically for CROSS-NODE CLASHES:\n"
                     "1. Does Tex integrate believably into the set after grading/halation (zero cutout border halo, zero green fringe)?\n"
-                    "2. Are the captions readable, non-overlapping, clear of Tex's face/mouth, and harmonious with the grade?\n"
-                    "3. Is the overall 35mm cinema mood cohesive across all 6 timestamps?\n"
+                    "2. Does the 3D set/background look plausible and atmospheric (not abstract blurry blobs)?\n"
+                    "3. Are the captions readable, non-overlapping, clear of Tex's face/mouth, and harmonious with the grade?\n"
+                    "4. Is the overall 35mm cinema mood cohesive across all 6 timestamps?\n"
+                    "5. SELF-REFLECTION PROCESS FEEDBACK: Always note one concrete way our multi-node pipeline could be upgraded next (`process_improvement_observation` + `process_improvement_proposal`).\n"
                     "Only set clash_detected=true when there is a real visible cross-node defect requiring a targeted node fix."
                 ),
                 media_paths=[visual_sheet_path],
@@ -204,6 +249,19 @@ def evaluate_cross_node_coherence(
             visual_score = round(float(v_out.score), 2)
             visual_summary = v_out.summary
             score = min(score, visual_score) if v_out.clash_detected else round((score + visual_score) / 2.0, 2)
+            if v_out.process_improvement_proposal.strip():
+                proposals.append(
+                    ProcessImprovementProposal(
+                        proposal_id=f"prop_final_{uuid.uuid4().hex[:8]}",
+                        from_node="final_composite",
+                        target_scope=v_out.guilty_node if v_out.guilty_node != "none" else "engineering_backlog",
+                        severity="high" if v_out.clash_detected else "minor",
+                        project_id=project_id,
+                        observation=v_out.process_improvement_observation.strip() or f"Observed on final 6-frame coherence audit ({visual_score:.1f}/10).",
+                        proposed_upgrade=v_out.process_improvement_proposal.strip(),
+                        rationale=v_out.summary,
+                    )
+                )
             if v_out.clash_detected and v_out.guilty_node != "none":
                 issues.append(f"Visual Cross-Node Clash ({v_out.guilty_node}): {v_out.repair_directive or v_out.summary}")
                 guilty: DagNodeId = v_out.guilty_node  # type: ignore[assignment]
@@ -272,7 +330,7 @@ def evaluate_cross_node_coherence(
         node_version=final_snapshot.version,
         node_kind="operational",
         status="passed" if passed else "failed",
-        active_tool="overall_visual_coherence_critic_v2",
+        active_tool="overall_visual_temporal_critic_v3",
         retry_count=0,
         escalated=False,
         score=round(max(1.0, min(10.0, score)), 2),
@@ -287,6 +345,9 @@ def evaluate_cross_node_coherence(
             "stage4_black_crush_pct": s4_crush,
             "clipped_white_pct": clipped_white,
             "visual_coherence_score": visual_score,
+            "temporal_frames_scanned": temporal_rep.frames_scanned if temporal_rep else 0,
+            "temporal_jump_count": len(temporal_rep.jump_timestamps_s) if temporal_rep else 0,
+            "loop_seam_detected": bool(temporal_rep.loop_seam_detected) if temporal_rep else False,
             "measured_lufs": lufs,
             "fade_out_ms": fade_out_ms,
             "upstream_nodes_passed": sum(1 for r in upstream_receipts.values() if r.status != "failed"),
@@ -294,9 +355,10 @@ def evaluate_cross_node_coherence(
             "constraints_emitted": len(constraints),
         },
         cross_node_constraints_applied=constraints,
-        brain_influences=["hard_rule:Visual Cross-Node 3D Set × Matte × Grade × Captions Coherence Audit"],
+        brain_influences=["hard_rule:Visual + Full-Timeline Temporal Continuity Cross-Node Coherence Audit"],
         evidence_uris=evidence,
         issues=issues,
         suggestions=suggestions,
+        improvement_proposals=proposals,
     )
     return receipt, constraints

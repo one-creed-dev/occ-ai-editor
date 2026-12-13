@@ -328,7 +328,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v3.0 Blender 3D Sets · Freedom Charter Font · Resolve DI · OCC Brain v{brain?.profile.version ?? 1}
+                v3.1 Gothic 3D World · Freedom Charter v2 · Agent Self-Feedback · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>

@@ -23,6 +23,7 @@ from core.schemas import (
     NodeAttemptRecord,
     NodeLearningEntry,
     NodeQCReceipt,
+    ProcessImprovementProposal,
     QCReceiptStatus,
     ToolSwitchRecord,
 )
@@ -45,6 +46,7 @@ class NodeQCEval:
     issues: list[str] = field(default_factory=list)
     suggestions: list[str] = field(default_factory=list)
     trigger_metric: str = ""
+    improvement_proposals: list[ProcessImprovementProposal] = field(default_factory=list)
 
 
 @dataclass
@@ -255,6 +257,16 @@ def run_operational_node_with_qc(
     elif status == "auto_fixed":
         summary = f"Auto-fixed after {len(attempts) - 1} retry(s) on {active_tool.name}: {summary}"
 
+    # Persist any agent self-reflection process improvement proposals to OCC Brain!
+    if brain is not None and last_eval.improvement_proposals:
+        for prop in last_eval.improvement_proposals:
+            try:
+                brain.record_process_proposal(
+                    prop.model_copy(update={"project_id": prop.project_id or project_id})
+                )
+            except Exception:
+                pass
+
     receipt = NodeQCReceipt(
         receipt_id=f"rcpt_{node_id}_v{node_version}_{uuid.uuid4().hex[:6]}",
         project_id=project_id,
@@ -276,5 +288,6 @@ def run_operational_node_with_qc(
         evidence_uris=last_eval.evidence_uris,
         issues=last_eval.issues,
         suggestions=last_eval.suggestions,
+        improvement_proposals=last_eval.improvement_proposals,
     )
     return last_output, receipt

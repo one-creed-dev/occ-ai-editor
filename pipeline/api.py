@@ -1145,7 +1145,23 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 nid: brain.get_node_memory_bundle(nid) for nid in ALL_DAG_NODES
             },
             "distillations": [e.model_dump(mode="json") for e in brain.list_distillation_events(limit=30)],
+            "process_proposals": [p.model_dump(mode="json") for p in brain.list_process_proposals(limit=40)],
         }
+
+    @app.get("/api/brain/proposals")
+    def list_process_proposals(status: Literal["open", "applied", "dismissed"] | None = None) -> dict[str, Any]:
+        props = get_orch().brain.list_process_proposals(status=status, limit=50)
+        return {"proposals": [p.model_dump(mode="json") for p in props]}
+
+    @app.patch("/api/brain/proposals/{proposal_id}")
+    def update_process_proposal(proposal_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        new_status = str(body.get("status") or "applied")
+        if new_status not in ("open", "applied", "dismissed"):
+            raise HTTPException(status_code=400, detail="status must be open | applied | dismissed")
+        updated = get_orch().brain.update_proposal_status(proposal_id, status=new_status)  # type: ignore[arg-type]
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found.")
+        return {"proposal": updated.model_dump(mode="json")}
 
     @app.post("/api/transcribe-voice")
     async def transcribe_voice_note(audio: Annotated[UploadFile, File(...)]) -> dict[str, Any]:

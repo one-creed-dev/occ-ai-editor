@@ -255,10 +255,25 @@ export interface PresetsResponse {
 export type DagNodeId =
   | "sync_audio"
   | "base_take"
+  | "3d_set_world"
   | "set_matte"
   | "color_grade"
   | "captions"
   | "final_composite";
+
+export interface ProcessImprovementProposal {
+  proposal_id: string;
+  from_node: DagNodeId;
+  target_scope: string;
+  severity: "minor" | "high" | "architectural";
+  project_id: string;
+  observation: string;
+  proposed_upgrade: string;
+  rationale: string;
+  status: "open" | "applied" | "dismissed";
+  created_at: string;
+  updated_at: string;
+}
 
 export type RuleScope = "one_off" | "brain_preference" | "hard_rule";
 
@@ -419,6 +434,7 @@ export interface DagEvidenceResponse {
   composite_history: DagCompositeManifest[];
   nodes: DagNodeEvidence[];
   distillation_history: FeedbackDistillationEvent[];
+  process_proposals?: ProcessImprovementProposal[];
   engine_versions: {
     matte_engine: string;
     color_engine?: string;
@@ -762,6 +778,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  listProposals: (status?: "open" | "applied" | "dismissed") =>
+    apiFetch<{ proposals: ProcessImprovementProposal[] }>(
+      `/api/brain/proposals${status ? `?status=${status}` : ""}`
+    ),
+  updateProposalStatus: (proposalId: string, status: "open" | "applied" | "dismissed") =>
+    apiFetch<{ proposal: ProcessImprovementProposal }>(
+      `/api/brain/proposals/${encodeURIComponent(proposalId)}`,
+      { method: "PATCH", body: JSON.stringify({ status }) }
+    ),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();
     const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";

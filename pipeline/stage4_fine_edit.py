@@ -275,13 +275,16 @@ class Stage4FineEditService:
         blender_spec_used: Any | None = None
         blender_fiend_notes: list[str] = []
         blender_3d_sheet_uri: str | None = None
+        world_3d_sheet_uri: str | None = None
+        world_3d_audit_dict: dict[str, Any] | None = None
+        world_3d_temporal_dict: dict[str, Any] | None = None
         render_mode = set_asset.render_mode
 
         with tempfile.TemporaryDirectory(prefix="occ_s4_") as tmp_str:
             tmp_path = Path(tmp_str)
             bg_for_comp = bg_local
 
-            # Tier-2/3D Path: Headless Blender 5.3 3D Cinema Set + Iterative 3D Set QC Fiend + 3D Dolly Video!
+            # Optional Node 3 (`3d_set_world`): Dedicated Unchained 3D World Architect + Full-Duration Non-Looping Video + Temporal Seam QC!
             if set_asset.render_mode == "blender_3d" and set_asset.blender_spec:
                 from core.blender_sets import (
                     BLENDER_SET_ENGINE_VERSION,
@@ -289,32 +292,57 @@ class Stage4FineEditService:
                     find_blender_executable,
                     render_blender_3d_backdrop_video,
                 )
-                from nodes.set_matte.blender_qc import run_blender_3d_set_fiend_loop
+                from nodes.world_3d.qc import (
+                    run_world_3d_fiend_loop,
+                    scan_video_temporal_continuity,
+                )
 
                 if find_blender_executable() is not None:
                     init_bspec = BlenderSetSpec.model_validate(set_asset.blender_spec)
-                    fiend_sheet = tmp_path / "blender_3d_qc_sheet.jpg"
-                    fiend_3d = run_blender_3d_set_fiend_loop(
+                    world_res = run_world_3d_fiend_loop(
                         initial_spec=init_bspec,
-                        mid_fg_png=matte.mid_fg_png,
-                        mid_alpha_png=matte.mid_alpha_png,
-                        contact_sheet_out=fiend_sheet,
+                        output_dir=tmp_path / "world_3d",
+                        project_id=project_id,
                         settings=self.settings,
                         gemini=self.gemini,
-                        max_passes=3,
-                        target_score=8.6,
+                        max_passes=5,
+                        target_score=8.7,
                     )
-                    blender_spec_used = fiend_3d.winning_spec
+                    blender_spec_used = world_res.winning_spec
                     wrap = blender_spec_used.light_wrap_strength
-                    blender_fiend_notes = fiend_3d.lessons
-                    if fiend_3d.contact_sheet_path and fiend_3d.contact_sheet_path.exists():
-                        blender_3d_sheet_uri = self.storage.upload_file(
-                            fiend_3d.contact_sheet_path,
+                    blender_fiend_notes = world_res.lessons
+                    if world_res.contact_sheet_path and world_res.contact_sheet_path.exists():
+                        world_3d_sheet_uri = self.storage.upload_file(
+                            world_res.contact_sheet_path,
                             bucket,
-                            f"{prefix}/blender_3d_qc_sheet.jpg",
+                            f"{prefix}/world_3d_qc_sheet.jpg",
                         )
+                        blender_3d_sheet_uri = world_3d_sheet_uri
+                    world_3d_audit_dict = {
+                        "passed": world_res.passed,
+                        "score": world_res.score,
+                        "active_tool": world_res.active_tool,
+                        "escalated": world_res.escalated,
+                        "summary": world_res.summary,
+                        "lessons": world_res.lessons,
+                        "passes": [
+                            {
+                                "pass_num": pr.pass_num,
+                                "engine": pr.engine,
+                                "score": pr.score,
+                                "plausibility_score": pr.plausibility_score,
+                                "passed": pr.passed,
+                                "summary": pr.summary,
+                                "adjustment": pr.adjustment,
+                                "issues": pr.issues,
+                            }
+                            for pr in world_res.passes
+                        ],
+                        "tool_switches": [sw.model_dump(mode="json") for sw in world_res.tool_switches],
+                        "proposals": [pr.model_dump(mode="json") for pr in world_res.proposals],
+                    }
 
-                    # Cache animated 3D camera-dolly backdrop video by (set_id, spec hash, duration)
+                    # Render FULL-DURATION continuous living-light 3D backdrop video (ZERO 5s loop resets!)
                     import hashlib as _hl
 
                     dur_s = max(4.0, (s3_timeline.window_end_ms - s3_timeline.window_start_ms) / 1000.0)
@@ -329,10 +357,22 @@ class Stage4FineEditService:
                             duration_s=dur_s,
                             width=matte.width,
                             height=matte.height,
-                            render_fps=12,
                             target_fps=matte.fps,
-                            samples=16,
+                            samples=20 if blender_spec_used.render_engine == "CYCLES" else 22,
                         )
+                    # Deterministic Full-Timeline Temporal Continuity Scan on the 3D backdrop itself!
+                    t_rep = scan_video_temporal_continuity(cached_3d_mp4)
+                    world_3d_temporal_dict = {
+                        "passed": t_rep.passed,
+                        "score": t_rep.score,
+                        "frames_scanned": t_rep.frames_scanned,
+                        "duration_s": t_rep.duration_s,
+                        "median_frame_delta": t_rep.median_frame_delta,
+                        "max_frame_delta": t_rep.max_frame_delta,
+                        "jump_timestamps_s": t_rep.jump_timestamps_s,
+                        "loop_seam_detected": t_rep.loop_seam_detected,
+                        "summary": t_rep.summary,
+                    }
                     bg_for_comp = cached_3d_mp4
 
             comp_mp4 = tmp_path / "composited.mp4"
@@ -407,6 +447,9 @@ class Stage4FineEditService:
                 "matte_engine_version": MATTE_ENGINE_VERSION,
                 "qc_contact_sheet_uri": qc_sheet_uri,
                 "blender_3d_qc_sheet_uri": blender_3d_sheet_uri,
+                "world_3d_qc_sheet_uri": world_3d_sheet_uri,
+                "world_3d_audit": world_3d_audit_dict,
+                "world_3d_temporal": world_3d_temporal_dict,
                 "blender_3d_lessons": blender_fiend_notes,
                 "blender_spec": blender_spec_used.model_dump(mode="json") if blender_spec_used else None,
                 "qc_metrics": {

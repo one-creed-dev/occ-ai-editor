@@ -33,6 +33,7 @@ from core.schemas import (
     FeedbackDistillationEvent,
     NodeLearningEntry,
     OCCBrainProfile,
+    ProcessImprovementProposal,
     RuleScope,
     SavedColorLook,
     SlangParamMapping,
@@ -49,9 +50,11 @@ EVENTS_JSONL_KEY = "feedback_log/events.jsonl"
 DISTILLATIONS_JSONL_KEY = "feedback_log/distillations.jsonl"
 TEX_SHEET_KEY = "profile/tex_character_sheet.json"
 SAVED_LOOKS_KEY = "luts/saved_looks.json"
+PROCESS_PROPOSALS_KEY = "ops/process_proposals.json"
 ALL_DAG_NODES: tuple[DagNodeId, ...] = (
     "sync_audio",
     "base_take",
+    "3d_set_world",
     "set_matte",
     "color_grade",
     "captions",
@@ -103,6 +106,24 @@ SEEDED_NODE_RULES: list[dict[str, Any]] = [
         "directive": "Hold the end of a reel right up until the next spoken word begins rather than cutting tightly on the final syllable.",
         "param_overrides": {"cut_pacing_preference": "hold_takes"},
         "source": "seeded",
+    },
+    {
+        "rule_id": "seed_world3d_plausible_architecture",
+        "node_id": "3d_set_world",
+        "scope": "hard_rule",
+        "title": "Plausible Real-World 3D Architecture (No Abstract Smoke Slabs)",
+        "directive": "3D Blender worlds must contain unmistakable real architectural geometry (e.g., Gothic pointed arches, ribbed vaults, leaded stained glass, columns, pews) shot at cinema f/3.2-f/4.0 so the environment reads as a real physical location — never blurry abstract boxes and fog.",
+        "param_overrides": {"min_dof_fstop": 3.0, "require_plausible_architecture": True},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_world3d_no_short_loop_resets",
+        "node_id": "3d_set_world",
+        "scope": "hard_rule",
+        "title": "Full-Duration Continuous Living Motion (Zero Loop Resets)",
+        "directive": "Never loop a short 5-6s one-way camera dolly across a 30-40s reel. Keep camera steady or ultra-slow full-reel continuous, and animate living ambient light (drifting stained-glass sunbeams, candle flicker, dust motes) continuously with zero jump seams.",
+        "param_overrides": {"allow_short_linear_loop": False},
+        "source": "human_feedback",
     },
     {
         "rule_id": "seed_matte_raw_1080p",
@@ -1104,3 +1125,80 @@ Return strict JSON matching the schema:
 
         if new_principle and new_principle.strip() and new_principle not in profile.taste_principles:
             profile.taste_principles.append(new_principle.strip())
+
+    # =========================================================================
+    # Agent Self-Reflection / Process Improvement Proposals Inbox
+    # =========================================================================
+    def list_process_proposals(
+        self,
+        *,
+        status: Literal["open", "applied", "dismissed"] | None = None,
+        from_node: DagNodeId | None = None,
+        limit: int = 50,
+    ) -> list[ProcessImprovementProposal]:
+        if not self.storage.exists(self.bucket, PROCESS_PROPOSALS_KEY):
+            return []
+        raw = self.storage.get_json(self.bucket, PROCESS_PROPOSALS_KEY)
+        items = [ProcessImprovementProposal.model_validate(x) for x in raw.get("proposals", [])]
+        if status is not None:
+            items = [p for p in items if p.status == status]
+        if from_node is not None:
+            items = [p for p in items if p.from_node == from_node]
+        items.sort(key=lambda p: p.created_at, reverse=True)
+        return items[:limit]
+
+    def record_process_proposal(
+        self,
+        proposal: ProcessImprovementProposal,
+    ) -> ProcessImprovementProposal:
+        """Persist an agent's self-improvement / pipeline-upgrade proposal (deduping identical active asks)."""
+        existing = self.list_process_proposals(limit=250)
+        norm_key = (proposal.from_node, proposal.target_scope, proposal.proposed_upgrade.strip().lower()[:110])
+        for idx, cur in enumerate(existing):
+            cur_key = (cur.from_node, cur.target_scope, cur.proposed_upgrade.strip().lower()[:110])
+            if cur_key == norm_key and cur.status == "open":
+                # Update observation & timestamp rather than spamming duplicates
+                updated = cur.model_copy(
+                    update={
+                        "observation": proposal.observation,
+                        "rationale": proposal.rationale or cur.rationale,
+                        "project_id": proposal.project_id or cur.project_id,
+                        "updated_at": utc_now(),
+                    }
+                )
+                existing[idx] = updated
+                self.storage.put_json(
+                    {"proposals": [p.model_dump(mode="json") for p in existing[:150]]},
+                    self.bucket,
+                    PROCESS_PROPOSALS_KEY,
+                )
+                return updated
+        existing.insert(0, proposal)
+        self.storage.put_json(
+            {"proposals": [p.model_dump(mode="json") for p in existing[:150]]},
+            self.bucket,
+            PROCESS_PROPOSALS_KEY,
+        )
+        return proposal
+
+    def update_proposal_status(
+        self,
+        proposal_id: str,
+        *,
+        status: Literal["open", "applied", "dismissed"],
+    ) -> ProcessImprovementProposal | None:
+        existing = self.list_process_proposals(limit=250)
+        found: ProcessImprovementProposal | None = None
+        for idx, cur in enumerate(existing):
+            if cur.proposal_id == proposal_id:
+                found = cur.model_copy(update={"status": status, "updated_at": utc_now()})
+                existing[idx] = found
+                break
+        if found is None:
+            return None
+        self.storage.put_json(
+            {"proposals": [p.model_dump(mode="json") for p in existing[:150]]},
+            self.bucket,
+            PROCESS_PROPOSALS_KEY,
+        )
+        return found

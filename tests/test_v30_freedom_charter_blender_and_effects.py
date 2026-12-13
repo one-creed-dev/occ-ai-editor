@@ -116,7 +116,7 @@ def test_freedom_charter_caption_style_and_visual_qc_fiend(tmp_path: Path) -> No
 
 def test_blender_3d_sets_zero_halo_relighting_and_prompt_translation() -> None:
     """Verify curated 3D sets, zero-halo inward-eroded relighting, and deterministic prompt translation."""
-    assert len(CURATED_BLENDER_3D_SETS) == 4
+    assert len(CURATED_BLENDER_3D_SETS) >= 4
     spec = next(iter(CURATED_BLENDER_3D_SETS.values()))
     assert isinstance(spec, BlenderSetSpec)
 
@@ -143,6 +143,7 @@ def test_blender_3d_sets_zero_halo_relighting_and_prompt_translation() -> None:
     )
     assert translated.set_id.startswith("blender_custom_")
     assert translated.world_type in {
+        "gothic_cathedral",
         "brutalist_skylight",
         "parisian_sodium_tunnel",
         "venetian_editorial_loft",

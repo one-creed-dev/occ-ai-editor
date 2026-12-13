@@ -81,13 +81,17 @@ def translate_prompt_to_blender_set(
 ) -> BlenderSetSpec:
     """Translate a natural-language 3D set idea into a parametric Blender 5.3 scene spec."""
     p_low = prompt.lower()
-    fallback_world: BlenderWorldType = "brutalist_skylight"
-    if any(k in p_low for k in ("tunnel", "subway", "rain", "street", "neon", "sodium", "night", "paris")):
+    fallback_world: BlenderWorldType = "gothic_cathedral"
+    if any(k in p_low for k in ("church", "cathedral", "gothic", "chapel", "stained glass", "pew", "altar", "abbey")):
+        fallback_world = "gothic_cathedral"
+    elif any(k in p_low for k in ("tunnel", "subway", "rain", "street", "neon", "sodium", "night", "paris")):
         fallback_world = "parisian_sodium_tunnel"
     elif any(k in p_low for k in ("blind", "venetian", "loft", "sun", "warm", "plaster", "window")):
         fallback_world = "venetian_editorial_loft"
     elif any(k in p_low for k in ("void", "black", "obsidian", "spot", "stage", "runway", "minimal")):
         fallback_world = "obsidian_volumetric_void"
+    elif any(k in p_low for k in ("brutalist", "concrete", "gallery", "skylight")):
+        fallback_world = "brutalist_skylight"
 
     if settings is None or gemini is None or settings.offline_no_llm:
         return BlenderSetSpec(
@@ -103,8 +107,8 @@ def translate_prompt_to_blender_set(
             prompt=(
                 f"You are a 3D Blender Cinematographer designing a moody high-fashion Parisian music-video set.\n"
                 f"Label: '{label}'\nPrompt: '{prompt}'\n"
-                "Choose the best architectural base world_type (brutalist_skylight, parisian_sodium_tunnel, "
-                "venetian_editorial_loft, or obsidian_volumetric_void) and dial realistic 3D camera lens, DOF f-stop, "
+                "Choose the best architectural base world_type (gothic_cathedral, brutalist_skylight, "
+                "parisian_sodium_tunnel, venetian_editorial_loft, or obsidian_volumetric_void) and dial realistic 3D camera lens, DOF f-stop, "
                 "key/rim RGB colors (0..1 floats), wall base RGB (keep dark editorial 0.04..0.28), roughness, and fog_density."
             ),
             response_schema=CustomBlenderPromptOutput,

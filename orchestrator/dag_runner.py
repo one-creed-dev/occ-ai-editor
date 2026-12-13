@@ -25,6 +25,7 @@ from nodes.color_grade.runner import build_color_grade_receipt, run_color_grade_
 from nodes.final_composite.runner import run_final_composite_node
 from nodes.set_matte.runner import run_set_matte_node
 from nodes.sync_audio.runner import run_sync_audio_node
+from nodes.world_3d.runner import build_world_3d_receipt
 from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage2_footage_catalog import FootageCatalogService
 from pipeline.stage3_rough_cut import Stage3RoughCutService
@@ -129,7 +130,14 @@ class DAGRunner:
             f"{self.versioning.stage_prefix(project_id, 'stage3_rough', s3.version)}/qc_receipt.json",
         )
 
-        # Node 3: set_matte
+        # Optional Node 3: 3d_set_world (dedicated 3D Environment Architect & Temporal Seam Critic)
+        rcpt_world3d = build_world_3d_receipt(
+            project_id=project_id,
+            stage4_snapshot=s4,
+            brain=self.brain,
+        )
+
+        # Node 4: set_matte (green-screen keying, relighting & edge integration)
         is_log = bool(s3_tl.clips[0].is_log_profile) if s3_tl and s3_tl.clips else True
         is_gs = bool(s3_tl.clips[0].is_green_screen) if s3_tl and s3_tl.clips else True
         _, rcpt_matte = run_set_matte_node(
@@ -190,6 +198,7 @@ class DAGRunner:
         upstream: dict[str, NodeQCReceipt] = {
             "sync_audio": rcpt_sync,
             "base_take": rcpt_base,
+            "3d_set_world": rcpt_world3d,
             "set_matte": rcpt_matte,
             "color_grade": rcpt_color,
             "captions": rcpt_caps,
@@ -319,10 +328,18 @@ class DAGRunner:
                     }
                 )
 
+        if rcpt_final.improvement_proposals:
+            for prop in rcpt_final.improvement_proposals:
+                try:
+                    self.brain.record_process_proposal(prop)
+                except Exception:
+                    pass
+
         all_receipts = {**upstream, "final_composite": rcpt_final}
         overall_passed = all(r.status != "failed" for r in all_receipts.values())
+        scored_receipts = [r for r in all_receipts.values() if r.status != "skipped"]
         overall_score = round(
-            sum(r.score for r in all_receipts.values()) / max(1, len(all_receipts)),
+            sum(r.score for r in scored_receipts) / max(1, len(scored_receipts)),
             2,
         )
         passed_n = sum(1 for r in all_receipts.values() if r.status != "failed")
@@ -335,6 +352,7 @@ class DAGRunner:
             node_versions={
                 "sync_audio": 1,
                 "base_take": s3.version,
+                "3d_set_world": s4.version,
                 "set_matte": s4.version,
                 "color_grade": s5.version,
                 "captions": s6.version,
@@ -366,6 +384,7 @@ class DAGRunner:
         # Ensure active versions match the latest composite manifest; if missing or stale, audit once cleanly
         expected_versions = {
             "base_take": head.active_versions.get("stage3_rough", 1),
+            "3d_set_world": head.active_versions.get("stage4_fine", 1),
             "set_matte": head.active_versions.get("stage4_fine", 1),
             "color_grade": head.active_versions.get("stage5_color", 1),
             "final_composite": head.active_versions.get("stage6_captions", 1),
@@ -386,6 +405,7 @@ class DAGRunner:
         stage_map: dict[DagNodeId, str | None] = {
             "sync_audio": None,
             "base_take": "stage3_rough",
+            "3d_set_world": "stage4_fine",
             "set_matte": "stage4_fine",
             "color_grade": "stage5_color",
             "captions": "stage6_captions",
@@ -394,7 +414,8 @@ class DAGRunner:
         node_labels: dict[DagNodeId, tuple[str, str]] = {
             "sync_audio": ("Sync Audio", "operational"),
             "base_take": ("Base Take / Trim", "operational"),
-            "set_matte": ("Set & Matte", "operational"),
+            "3d_set_world": ("3D World (Optional)", "taste"),
+            "set_matte": ("Matte & Composite", "operational"),
             "color_grade": ("Color Grade", "taste"),
             "captions": ("Captions", "operational"),
             "final_composite": ("Final Composite", "operational"),
@@ -449,6 +470,7 @@ class DAGRunner:
 
         all_manifests = self.versioning.list_composite_manifests(project_id, limit=12)
         distillations = self.brain.list_distillation_events(project_id=project_id, limit=20)
+        proposals = self.brain.list_process_proposals(limit=40)
         return {
             "project_id": project_id,
             "song_title": head.song_title,
@@ -457,6 +479,7 @@ class DAGRunner:
             "composite_history": [m.model_dump(mode="json") for m in all_manifests],
             "nodes": nodes_payload,
             "distillation_history": [d.model_dump(mode="json") for d in distillations],
+            "process_proposals": [p.model_dump(mode="json") for p in proposals],
             "engine_versions": {
                 "matte_engine": MATTE_ENGINE_VERSION,
                 "color_engine": COLOR_ENGINE_VERSION,

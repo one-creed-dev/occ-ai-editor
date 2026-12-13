@@ -622,6 +622,7 @@ class BrainFeedbackEvent(BaseModel):
 DagNodeId = Literal[
     "sync_audio",
     "base_take",
+    "3d_set_world",
     "set_matte",
     "color_grade",
     "captions",
@@ -629,7 +630,23 @@ DagNodeId = Literal[
 ]
 NodeKind = Literal["operational", "taste"]
 RuleScope = Literal["one_off", "brain_preference", "hard_rule"]
-QCReceiptStatus = Literal["passed", "auto_fixed", "escalated_passed", "failed"]
+QCReceiptStatus = Literal["passed", "auto_fixed", "escalated_passed", "failed", "skipped"]
+
+
+class ProcessImprovementProposal(BaseModel):
+    """Self-reflection proposal emitted by any node QC agent on how to upgrade the pipeline/process."""
+
+    proposal_id: str
+    from_node: DagNodeId
+    target_scope: str = "self"  # "self" | another DagNodeId | "engineering_backlog"
+    severity: Literal["minor", "high", "architectural"] = "high"
+    project_id: str = ""
+    observation: str
+    proposed_upgrade: str
+    rationale: str = ""
+    status: Literal["open", "applied", "dismissed"] = "open"
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class BrainRule(BaseModel):
@@ -737,6 +754,7 @@ class NodeQCReceipt(BaseModel):
     evidence_uris: dict[str, str] = Field(default_factory=dict)
     issues: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
+    improvement_proposals: list[ProcessImprovementProposal] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
 
 

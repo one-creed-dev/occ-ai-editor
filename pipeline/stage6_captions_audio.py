@@ -18,7 +18,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from core.config import OCCSettings
-from core.font_foundry import FREEDOM_CHARTER_FONT_FAMILY, ensure_occ_freedom_charter_font
+from core.font_foundry import (
+    FREEDOM_CHARTER_FONT_FAMILY,
+    apply_freedom_charter_variants,
+    ensure_occ_freedom_charter_font,
+)
 from core.occ_brain import OCCBrain
 from core.qc_reviewer import (
     audit_caption_timing_integrity,
@@ -41,7 +45,7 @@ from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage3_rough_cut import render_timeline_video
 from pipeline.stage5_color_grade import bake_cube_lut, build_color_filtergraph
 
-CAPTION_ENGINE_VERSION = "v5_freedom_charter_visual_qc"
+CAPTION_ENGINE_VERSION = "v6_freedom_charter_v2_multivariant"
 
 CAPTION_STYLES: dict[str, dict[str, object]] = {
     "occ_freedom_charter": {
@@ -372,13 +376,23 @@ def render_caption_overlay_pngs(
     step_size = 1 if total_word_slots <= max_overlays else 2
 
     ov_idx = 0
-    for ev in events:
+    for ev_idx, ev in enumerate(events):
         if ov_idx >= max_overlays:
             break
         raw_words = [w.text.strip() for w in ev.words if w.text.strip()] if ev.words else ev.text.strip().split()
         if not raw_words:
             continue
         display_words = [w.upper() for w in raw_words] if style.uppercase else raw_words
+        if is_freedom:
+            joined_var = apply_freedom_charter_variants(" ".join(display_words), seed_offset=ev_idx)
+            render_words = joined_var.split(" ")
+            if len(render_words) != len(display_words):
+                render_words = [
+                    apply_freedom_charter_variants(wd, seed_offset=ev_idx + idx)
+                    for idx, wd in enumerate(display_words)
+                ]
+        else:
+            render_words = display_words
 
         # Build per-word time slices with -80ms visual lead consistently applied to both start & chunk end
         slices: list[tuple[int, float, float]] = []
@@ -406,7 +420,7 @@ def render_caption_overlay_pngs(
         word_widths = [
             probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[2]
             - probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[0]
-            for wd in display_words
+            for wd in render_words
         ]
         total_w = sum(word_widths) + space_w * max(0, len(display_words) - 1)
         if total_w > safe_w and len(display_words) >= 3:
@@ -457,7 +471,7 @@ def render_caption_overlay_pngs(
                     # Crisp film drop-shadow for editorial legibility against any color grade
                     draw.text(
                         (cx + shadow_off, cy + y_nudge + shadow_off),
-                        display_words[wi],
+                        render_words[wi],
                         font=use_font,
                         fill=(0, 0, 0, 185),
                         stroke_width=stroke_w,
@@ -465,7 +479,7 @@ def render_caption_overlay_pngs(
                     )
                     draw.text(
                         (cx, cy + y_nudge),
-                        display_words[wi],
+                        render_words[wi],
                         font=use_font,
                         fill=fill_col,
                         stroke_width=stroke_w,

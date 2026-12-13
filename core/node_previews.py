@@ -232,7 +232,7 @@ def generate_caption_preview_jpg(
         base_img.convert("RGB").save(out_jpg, quality=90)
         return out_jpg
 
-    from core.font_foundry import ensure_occ_freedom_charter_font
+    from core.font_foundry import apply_freedom_charter_variants, ensure_occ_freedom_charter_font
 
     w, h = base_img.size
     style_cfg = dict(CAPTION_STYLES.get(style_name, CAPTION_STYLES["occ_freedom_charter"]))
@@ -281,6 +281,8 @@ def generate_caption_preview_jpg(
         words = ["HOW", "CAN", "I", "REASON"]
     if spec.uppercase:
         words = [wd.upper() for wd in words]
+    if is_freedom:
+        words = apply_freedom_charter_variants(" ".join(words)).split(" ")
 
     active_word_idx = min(len(words) - 1, max(0, len(words) // 2))
     highlight_rgb = (251, 191, 36, 255) if style_name != "occ_punchline_impact" else (56, 217, 255, 255)

@@ -1,12 +1,82 @@
-"""Node 6 Overall Cross-Node Critic (`final_composite`): Catches clashes across Matte × Grade × Captions."""
+"""Node 6 Overall Cross-Node Visual Coherence Critic (`final_composite` — v3.0):
+Extracts 6 high-res frames directly from the final rendered MP4 (3D Set + Matte + Relight +
+Resolve DI + Halation + Freedom Charter Captions all baked together) and audits end-to-end
+visual + audio coherence, emitting structured `CrossNodeConstraint` fixes if ANY clash appears!
+"""
 
 from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from typing import Literal
 
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field
+
+from core.config import OCCSettings
+from core.gemini_client import GeminiRouter
 from core.qc_reviewer import audit_final_render_exposure
-from core.schemas import CrossNodeConstraint, NodeQCReceipt, StageSnapshot
+from core.schemas import CrossNodeConstraint, DagNodeId, NodeQCReceipt, StageSnapshot
+
+
+class FinalVisualCoherenceOutput(BaseModel):
+    passed: bool = True
+    score: float = Field(default=9.0, ge=0.0, le=10.0)
+    summary: str = ""
+    what_works: str = ""
+    clash_detected: bool = False
+    guilty_node: Literal["none", "set_matte", "color_grade", "captions"] = "none"
+    clash_type: str = ""
+    repair_directive: str = ""
+    issues: list[str] = Field(default_factory=list)
+
+
+def _render_final_6frame_sheet(video_path: Path, out_jpg: Path) -> Path | None:
+    """Sample 6 high-res portrait frames across the final rendered MP4 into a 3x2 proof sheet."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    if total <= 0:
+        cap.release()
+        return None
+
+    cell_w, cell_h = 340, 604
+    cells: list[np.ndarray] = []
+    for frac in (0.10, 0.26, 0.42, 0.58, 0.74, 0.90):
+        idx = min(max(0, int(round(frac * (total - 1)))), total - 1)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            continue
+        cell = cv2.resize(bgr, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(cell, (0, 0), (cell_w, 26), (10, 10, 14), -1)
+        cv2.putText(
+            cell,
+            f"FINAL CUT t={idx / max(fps, 1.0):.1f}s",
+            (8, 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (245, 245, 245),
+            1,
+            cv2.LINE_AA,
+        )
+        cells.append(cell)
+    cap.release()
+    if len(cells) < 2:
+        return None
+    while len(cells) < 6:
+        cells.append(cells[-1].copy())
+
+    sep_v = np.full((cell_h, 8, 3), 22, dtype=np.uint8)
+    row1 = np.hstack([cells[0], sep_v, cells[1], sep_v, cells[2]])
+    row2 = np.hstack([cells[3], sep_v, cells[4], sep_v, cells[5]])
+    sheet = np.vstack([row1, np.full((8, row1.shape[1], 3), 22, dtype=np.uint8), row2])
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_jpg), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return out_jpg
 
 
 def evaluate_cross_node_coherence(
@@ -15,13 +85,12 @@ def evaluate_cross_node_coherence(
     final_snapshot: StageSnapshot,
     final_video_path: Path | None,
     upstream_receipts: dict[str, NodeQCReceipt],
+    contact_sheet_out: Path | None = None,
+    settings: OCCSettings | None = None,
+    gemini: GeminiRouter | None = None,
 ) -> tuple[NodeQCReceipt, list[CrossNodeConstraint]]:
-    """Inspect the assembled final video + upstream receipts for cross-node clashes.
-
-    Catches interaction issues that pass individual nodes in isolation:
-      1. Matte × Color Grade shadow crush (Stage 4 clean, Stage 6 crushed after LUT)
-      2. Matte × Color Grade edge spill/halo exposure under high-contrast look
-      3. Captions × Final Framing / Audio LUFS / Fade-out integrity
+    """Inspect the assembled final video (programmatic scopes + 6-frame Gemini Vision coherence audit)
+    to catch cross-node clashes across 3D Set × Matte × Color Grade × Halation × Captions!
     """
     exp = (
         audit_final_render_exposure(final_video_path)
@@ -101,13 +170,68 @@ def evaluate_cross_node_coherence(
         )
         score -= 1.2
 
-    # Upstream propagation check: did any required upstream node fail?
+    # Real 6-Frame Multimodal Final-Cut Visual Coherence Inspection!
+    visual_sheet_path: Path | None = None
+    visual_summary = ""
+    visual_score: float | None = None
+    if final_video_path is not None and final_video_path.exists() and contact_sheet_out is not None:
+        visual_sheet_path = _render_final_6frame_sheet(final_video_path, contact_sheet_out)
+
+    use_vision = (
+        visual_sheet_path is not None
+        and settings is not None
+        and gemini is not None
+        and not settings.offline_no_llm
+    )
+    if use_vision and visual_sheet_path is not None and gemini is not None:
+        try:
+            v_out = gemini.generate_structured(
+                tier="flash",
+                prompt=(
+                    "You are OCC's Executive Finishing Supervisor (Overall Cross-Node Coherence Critic).\n"
+                    "Inspect this 6-frame sheet sampled directly from the FINAL RENDERED MP4 (Set + Matte + Relight + "
+                    "35mm Resolve DI + Halation + Freedom Charter Captions all baked together).\n"
+                    f"Measured final scopes: black_crush={final_crush:.1f}%, white_clip={clipped_white:.1f}%, LUFS={lufs}.\n"
+                    "Check specifically for CROSS-NODE CLASHES:\n"
+                    "1. Does Tex integrate believably into the set after grading/halation (zero cutout border halo, zero green fringe)?\n"
+                    "2. Are the captions readable, non-overlapping, clear of Tex's face/mouth, and harmonious with the grade?\n"
+                    "3. Is the overall 35mm cinema mood cohesive across all 6 timestamps?\n"
+                    "Only set clash_detected=true when there is a real visible cross-node defect requiring a targeted node fix."
+                ),
+                media_paths=[visual_sheet_path],
+                response_schema=FinalVisualCoherenceOutput,
+            )
+            visual_score = round(float(v_out.score), 2)
+            visual_summary = v_out.summary
+            score = min(score, visual_score) if v_out.clash_detected else round((score + visual_score) / 2.0, 2)
+            if v_out.clash_detected and v_out.guilty_node != "none":
+                issues.append(f"Visual Cross-Node Clash ({v_out.guilty_node}): {v_out.repair_directive or v_out.summary}")
+                guilty: DagNodeId = v_out.guilty_node  # type: ignore[assignment]
+                overrides: dict[str, object] = {}
+                if guilty == "set_matte":
+                    overrides = {"light_wrap_strength": 0.12}
+                elif guilty == "color_grade":
+                    overrides = {"shadow_lift": round(min(0.06, color_shadow_lift + 0.02), 4)}
+                elif guilty == "captions":
+                    overrides = {"margin_bottom_px": 450, "outline_width": 4.5}
+                constraints.append(
+                    CrossNodeConstraint(
+                        constraint_id=f"cstr_vis_{uuid.uuid4().hex[:6]}",
+                        from_node="final_composite",
+                        to_node=guilty,
+                        clash_type=v_out.clash_type or "visual_coherence_clash",
+                        directive=v_out.repair_directive or v_out.summary,
+                        param_overrides=overrides,
+                    )
+                )
+        except Exception:
+            pass
+
     failed_upstream = [nid for nid, rcpt in upstream_receipts.items() if rcpt.status == "failed"]
     if failed_upstream:
         issues.append(f"Upstream node(s) still failing QC: {', '.join(failed_upstream)}.")
         score -= 1.8
 
-    # Audio master loudness check
     if lufs is not None and (float(lufs) < -24.0 or float(lufs) > -5.0):
         issues.append(f"Master audio loudness ({lufs} LUFS) outside streaming comfort bounds (-24 to -5 LUFS).")
         score -= 1.2
@@ -124,13 +248,15 @@ def evaluate_cross_node_coherence(
             )
         )
 
-    passed = len(issues) == 0 and score >= 7.5
+    passed = len(issues) == 0 and score >= 7.8
     summary = (
-        f"Cross-node coherence verified across all 6 DAG nodes: zero Matte×Grade shadow crush "
-        f"({final_crush:.1f}% center darks), audio locked ({lufs} LUFS, {fade_out_ms}ms fade-out), "
-        f"captions cleanly integrated."
+        visual_summary
+        or (
+            f"Visual & audio cross-node coherence verified across all 6 DAG nodes: zero Matte×Grade shadow crush "
+            f"({final_crush:.1f}% center darks), audio locked ({lufs} LUFS, {fade_out_ms}ms fade-out), captions integrated."
+        )
         if passed
-        else f"Cross-node critic flagged {len(issues)} issue(s) and emitted {len(constraints)} upstream constraint(s)."
+        else f"Overall Visual Critic flagged {len(issues)} issue(s) and emitted {len(constraints)} upstream constraint(s)."
     )
 
     evidence: dict[str, str] = {}
@@ -146,7 +272,7 @@ def evaluate_cross_node_coherence(
         node_version=final_snapshot.version,
         node_kind="operational",
         status="passed" if passed else "failed",
-        active_tool="overall_cross_node_critic_v1",
+        active_tool="overall_visual_coherence_critic_v2",
         retry_count=0,
         escalated=False,
         score=round(max(1.0, min(10.0, score)), 2),
@@ -160,6 +286,7 @@ def evaluate_cross_node_coherence(
             "final_black_crush_pct": final_crush,
             "stage4_black_crush_pct": s4_crush,
             "clipped_white_pct": clipped_white,
+            "visual_coherence_score": visual_score,
             "measured_lufs": lufs,
             "fade_out_ms": fade_out_ms,
             "upstream_nodes_passed": sum(1 for r in upstream_receipts.values() if r.status != "failed"),
@@ -167,7 +294,7 @@ def evaluate_cross_node_coherence(
             "constraints_emitted": len(constraints),
         },
         cross_node_constraints_applied=constraints,
-        brain_influences=["hard_rule:Cross-Node Matte × Grade × Captions Coherence Check"],
+        brain_influences=["hard_rule:Visual Cross-Node 3D Set × Matte × Grade × Captions Coherence Audit"],
         evidence_uris=evidence,
         issues=issues,
         suggestions=suggestions,

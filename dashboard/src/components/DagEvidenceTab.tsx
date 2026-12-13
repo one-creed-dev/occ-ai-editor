@@ -411,8 +411,17 @@ export function DagEvidenceTab({
               const contactSheetUrl = rcpt?.evidence_urls?.qc_contact_sheet
                 ? mediaUrl(rcpt.evidence_urls.qc_contact_sheet)
                 : null;
+              const blender3dSheetUrl = rcpt?.evidence_urls?.blender_3d_qc_sheet
+                ? mediaUrl(rcpt.evidence_urls.blender_3d_qc_sheet)
+                : null;
               const colorContactSheetUrl = rcpt?.evidence_urls?.color_qc_contact_sheet
                 ? mediaUrl(rcpt.evidence_urls.color_qc_contact_sheet)
+                : null;
+              const captionContactSheetUrl = rcpt?.evidence_urls?.caption_qc_contact_sheet
+                ? mediaUrl(rcpt.evidence_urls.caption_qc_contact_sheet)
+                : null;
+              const finalCoherenceSheetUrl = rcpt?.evidence_urls?.final_coherence_sheet
+                ? mediaUrl(rcpt.evidence_urls.final_coherence_sheet)
                 : null;
 
               return (
@@ -653,6 +662,30 @@ export function DagEvidenceTab({
                           </div>
                         )}
 
+                        {/* Embedded Blender 3D Set Lighting & Relighting QC Sheet (Node 3) */}
+                        {blender3dSheetUrl && (
+                          <div className="rounded-xl border border-cyan-500/35 bg-zinc-950/80 p-3.5 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                                Blender 3D Cinema Set &amp; Relighting QC Sheet (Node 3)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLightboxUrl(blender3dSheetUrl)}
+                                className="text-[11px] text-amber-300 hover:underline"
+                              >
+                                Expand Full Size
+                              </button>
+                            </div>
+                            <img
+                              src={blender3dSheetUrl}
+                              alt="Blender 3D set lighting and relighting QC contact sheet"
+                              onClick={() => setLightboxUrl(blender3dSheetUrl)}
+                              className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
+                            />
+                          </div>
+                        )}
+
                         {/* Embedded 4-Frame Before/After DI Colorist Fiend Contact Sheet (Node 4) */}
                         {colorContactSheetUrl && (
                           <div className="rounded-xl border border-purple-500/35 bg-zinc-950/80 p-3.5 space-y-2">
@@ -672,6 +705,54 @@ export function DagEvidenceTab({
                               src={colorContactSheetUrl}
                               alt="4-frame Before/After Cinema DI colorist contact sheet"
                               onClick={() => setLightboxUrl(colorContactSheetUrl)}
+                              className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
+                            />
+                          </div>
+                        )}
+
+                        {/* Embedded 4-Frame Caption Visual QC Proof Sheet (Node 5) */}
+                        {captionContactSheetUrl && (
+                          <div className="rounded-xl border border-amber-500/35 bg-zinc-950/80 p-3.5 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                                4-Frame Caption Typography &amp; Legibility Proof Sheet (Node 5)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLightboxUrl(captionContactSheetUrl)}
+                                className="text-[11px] text-amber-300 hover:underline"
+                              >
+                                Expand Full Size
+                              </button>
+                            </div>
+                            <img
+                              src={captionContactSheetUrl}
+                              alt="4-frame caption visual QC proof sheet"
+                              onClick={() => setLightboxUrl(captionContactSheetUrl)}
+                              className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
+                            />
+                          </div>
+                        )}
+
+                        {/* Embedded 6-Frame Final-Cut Visual Coherence Sheet (Node 6) */}
+                        {finalCoherenceSheetUrl && (
+                          <div className="rounded-xl border border-emerald-500/35 bg-zinc-950/80 p-3.5 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                                6-Frame Final-Cut Cross-Node Coherence Audit (Node 6)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setLightboxUrl(finalCoherenceSheetUrl)}
+                                className="text-[11px] text-amber-300 hover:underline"
+                              >
+                                Expand Full Size
+                              </button>
+                            </div>
+                            <img
+                              src={finalCoherenceSheetUrl}
+                              alt="6-frame final cut coherence proof sheet"
+                              onClick={() => setLightboxUrl(finalCoherenceSheetUrl)}
                               className="w-full rounded-lg border border-zinc-800 cursor-zoom-in"
                             />
                           </div>

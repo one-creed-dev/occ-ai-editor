@@ -6,6 +6,7 @@ import {
   api,
   BrainSummary,
   DagEvidenceResponse,
+  EffectRecipeItem,
   FootageItem,
   mediaUrl,
   NodePreviewsResponse,
@@ -32,6 +33,7 @@ export default function StudioPage() {
   const [projects, setProjects] = useState<ProjectHead[]>([]);
   const [presets, setPresets] = useState<PresetsResponse | null>(null);
   const [brain, setBrain] = useState<BrainSummary | null>(null);
+  const [effects, setEffects] = useState<EffectRecipeItem[]>([]);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
@@ -40,6 +42,7 @@ export default function StudioPage() {
   const [loadingEvidence, setLoadingEvidence] = useState(false);
   const [focusedNode, setFocusedNode] = useState<DagNodeKey>("set_background");
   const [composingLabel, setComposingLabel] = useState<string | null>(null);
+  const [jobProgressPct, setJobProgressPct] = useState<number>(0);
   const [exporting1080p, setExporting1080p] = useState(false);
 
   const [showNewForm, setShowNewForm] = useState(false);
@@ -71,12 +74,13 @@ export default function StudioPage() {
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [s, f, p, pr, br] = await Promise.all([
+      const [s, f, p, pr, br, fx] = await Promise.all([
         api.songs(),
         api.footage(),
         api.projects(),
         api.presets(),
         api.brain(),
+        api.effects().catch(() => [] as EffectRecipeItem[]),
       ]);
       const sortedProjects = [...p].sort((a, b) => a.project_id.localeCompare(b.project_id));
       setSongs(s);
@@ -84,6 +88,7 @@ export default function StudioPage() {
       setProjects(sortedProjects);
       setPresets(pr);
       setBrain(br);
+      setEffects(fx);
 
       const defaultSong =
         s.find((x) => x.title.toLowerCase().includes("little history")) || s[0];
@@ -154,9 +159,24 @@ export default function StudioPage() {
     setError(null);
     setExportBanner(null);
     setComposingLabel(statusLabel);
+    setJobProgressPct(8);
     try {
-      const detail = await api.composeDag(selectedProjectId, payload);
-      setProjectDetail(detail);
+      const submitted = await api.composeDagAsync(selectedProjectId, payload);
+      let detail: ProjectDetail | null = null;
+      for (let i = 0; i < 420; i++) {
+        await new Promise((r) => setTimeout(r, 800));
+        const st = await api.getJob(submitted.job_id);
+        setJobProgressPct(st.progress_pct);
+        setComposingLabel(st.stage_message || statusLabel);
+        if (st.status === "completed") {
+          detail = st.result || (await api.projectDetail(selectedProjectId));
+          break;
+        }
+        if (st.status === "failed") {
+          throw new Error(st.error || "Background compose job failed");
+        }
+      }
+      if (detail) setProjectDetail(detail);
       const [prev, ev, updatedProjects] = await Promise.all([
         api.nodePreviews(selectedProjectId).catch(() => null),
         api.dagEvidence(selectedProjectId).catch(() => null),
@@ -169,6 +189,7 @@ export default function StudioPage() {
       setError(err instanceof Error ? err.message : "Failed to compose DAG node");
     } finally {
       setComposingLabel(null);
+      setJobProgressPct(0);
     }
   };
 
@@ -202,11 +223,15 @@ export default function StudioPage() {
     }
   };
 
-  const handleGenerateSet = async (label: string, prompt: string) => {
+  const handleGenerateSet = async (label: string, prompt: string, mode: "2d" | "3d" = "3d") => {
     if (!selectedProjectId) return;
     setError(null);
     try {
-      await api.generateSet({ label, prompt, subtle_motion: true, light_wrap_strength: 0.22 });
+      if (mode === "3d") {
+        await api.generateBlender3DSet({ label, prompt });
+      } else {
+        await api.generateSet({ label, prompt, subtle_motion: true, light_wrap_strength: 0.22 });
+      }
       const prev = await api.nodePreviews(selectedProjectId).catch(() => null);
       setNodePreviews(prev);
     } catch (err) {
@@ -236,13 +261,17 @@ export default function StudioPage() {
     human_note: string;
     option_a_params?: Record<string, unknown>;
     option_b_params?: Record<string, unknown>;
+    annotated_frame_b64?: string | null;
+    timestamp_sec?: number | null;
   }) => {
     if (!selectedProjectId) return null;
-    // Route Review Studio feedback straight through the v2.2 Overall Feedback Orchestrator
+    // Route Review Studio feedback (+ optional circled frame PNG) through Overall Feedback Orchestrator
     const res = await api.distillFeedback(selectedProjectId, {
       human_feedback: payload.human_note,
       default_scope: null,
       auto_rerun: true,
+      annotated_frame_b64: payload.annotated_frame_b64 ?? null,
+      timestamp_sec: payload.timestamp_sec ?? null,
     });
     setDagEvidence(res.evidence);
     setProjectDetail(res.project);
@@ -299,7 +328,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v2.2 6-Node Domain DAG · Self-Healing QC Agents · OCC Brain v{brain?.profile.version ?? 1}
+                v3.0 Blender 3D Sets · Freedom Charter Font · Resolve DI · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -340,6 +369,24 @@ export default function StudioPage() {
           </div>
         )}
 
+        {composingLabel && (
+          <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 space-y-2">
+            <div className="flex items-center justify-between text-xs text-amber-200">
+              <span className="inline-flex items-center gap-2 font-semibold">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                {composingLabel}
+              </span>
+              <span className="font-mono text-[11px]">{jobProgressPct}%</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-amber-400 transition-all duration-300"
+                style={{ width: `${Math.max(8, jobProgressPct)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {exportBanner && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
             <span>Full-resolution 1080p master ready: <strong>{exportBanner.label}</strong></span>
@@ -355,7 +402,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v2.2...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.0...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -521,6 +568,60 @@ export default function StudioPage() {
                   onSaveCurrentLook={handleSaveCurrentLook}
                   onLogClipNote={handleLogClipNote}
                 />
+
+                {/* Opt-In Camera & Edit Rhythm Effects Bar (Pure Single Take locked default) */}
+                {effects.length > 0 && (
+                  <div className="rounded-2xl border border-zinc-800 bg-zinc-900/45 p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-300">
+                        <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                        Opt-In Camera &amp; Edit Rhythm Effects (Foundation)
+                      </div>
+                      <span className="text-[11px] text-zinc-500">
+                        Default stays locked on Clean Single Take — opt in to test motion / rhythm polish
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {effects.map((fx) => {
+                        const activeFx = String(finalSnap?.params?.effect_id || "none") === fx.effect_id;
+                        return (
+                          <button
+                            key={fx.effect_id}
+                            type="button"
+                            disabled={composingLabel !== null}
+                            onClick={async () => {
+                              if (!projectDetail) return;
+                              setError(null);
+                              setComposingLabel(`Applying effect: ${fx.label}...`);
+                              setJobProgressPct(35);
+                              try {
+                                const updated = await api.applyEffect(projectDetail.head.project_id, fx.effect_id);
+                                setProjectDetail(updated);
+                                await refreshProjectAndPreviews(projectDetail.head.project_id);
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : "Failed to apply effect");
+                              } finally {
+                                setComposingLabel(null);
+                                setJobProgressPct(0);
+                              }
+                            }}
+                            title={fx.description}
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition disabled:opacity-40 ${
+                              activeFx
+                                ? "border-amber-400 bg-amber-400/15 text-amber-200 font-semibold"
+                                : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                            }`}
+                          >
+                            <span>{fx.label}</span>
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] font-mono text-zinc-400">
+                              {fx.category}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-16 text-center text-sm text-zinc-400">

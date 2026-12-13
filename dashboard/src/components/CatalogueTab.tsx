@@ -22,6 +22,21 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
   const [shortlist, setShortlist] = useState<PassageShortlist | null>(null);
   const [showBinnedShortlist, setShowBinnedShortlist] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [hygieneMsg, setHygieneMsg] = useState<string | null>(null);
+
+  const handleCleanJunk = async () => {
+    setBusy(true);
+    setHygieneMsg(null);
+    try {
+      const res = await api.cleanJunkClips();
+      setHygieneMsg(
+        `Cleaned ${res.cleaned_count} short/false-positive match(es) (${res.cleaned_clip_ids.slice(0, 5).join(", ") || "already clean"}).`
+      );
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const [windowFilter, setWindowFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -314,9 +329,25 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
                   {pill.label}
                 </button>
               ))}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleCleanJunk()}
+                className="inline-flex items-center gap-1 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20 transition disabled:opacity-40"
+                title="Clear false-positive <4.5s song matches from Firestore"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clean Short/Junk Matches
+              </button>
             </div>
           </div>
         </div>
+
+        {hygieneMsg && (
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-200">
+            {hygieneMsg}
+          </div>
+        )}
 
         {filteredFootage.length === 0 ? (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-12 text-center text-xs text-zinc-400">

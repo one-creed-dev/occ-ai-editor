@@ -188,9 +188,9 @@ def match_audio_offset(
     if len(master_samples) < sr // 4 or len(clip_samples) < sr // 4:
         return AudioSyncMatch(matched=False, sync_offset_ms=0, confidence=0.0, peak_to_noise_ratio=0.0)
 
-    # Real songs (>= 30s) cannot be reliably audio-matched from < 3.5s camera hiccups/rolls;
-    # requiring >= 3.5s prevents 0.5s-3s noise bursts from false-matching random songs in the library.
-    if len(master_samples) >= 30 * sr and len(clip_samples) < int(3.5 * sr):
+    # Real songs (>= 30s) cannot be reliably audio-matched from < 4.5s camera hiccups/rolls;
+    # requiring >= 4.5s prevents short chatter/noise bursts from false-matching random songs in the library.
+    if len(master_samples) >= 30 * sr and len(clip_samples) < int(4.5 * sr):
         return AudioSyncMatch(matched=False, sync_offset_ms=0, confidence=0.0, peak_to_noise_ratio=0.0)
 
     # Check if clip audio is essentially silent

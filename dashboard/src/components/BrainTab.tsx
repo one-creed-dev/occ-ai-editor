@@ -166,6 +166,36 @@ export function BrainTab({ brain, onBrainUpdated }: BrainTabProps) {
         </div>
       )}
 
+      {/* SECTION 0: OCC SIGNATURE TYPEFACE — FREEDOM CHARTER (.TTF) */}
+      <div className="rounded-2xl border border-amber-400/35 bg-zinc-900/60 p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-300">
+              <Sparkles className="h-4 w-4" />
+              OCC Signature Typeface — OCC_FreedomCharter.ttf
+            </div>
+            <p className="text-xs text-zinc-400 mt-1">
+              Hand-vectorized directly from the original South African Freedom Charter wall inscription (24 authentic glyphs + bespoke X/Z synthesis). Active default for Node 5 Captions.
+            </p>
+          </div>
+          <a
+            href={api.freedomCharterFontUrl()}
+            download="OCC_FreedomCharter.ttf"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download OCC_FreedomCharter.ttf
+          </a>
+        </div>
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950 overflow-hidden">
+          <img
+            src={api.freedomCharterSpecimenUrl()}
+            alt="OCC Freedom Charter custom font specimen"
+            className="w-full max-h-[340px] object-contain bg-zinc-950"
+          />
+        </div>
+      </div>
+
       {/* SECTION 1: UNIVERSAL REFERENCE DROP-IN (File / Public URL / IG DM Chat Dump) */}
       <div className="rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">

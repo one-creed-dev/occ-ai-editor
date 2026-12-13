@@ -21,9 +21,13 @@ def evaluate_set_matte_snapshot(
     set_label = str(snapshot.params.get("set_label") or snapshot.params.get("set_id") or "Original Green Screen")
     metrics = dict(snapshot.params.get("qc_metrics") or {})
     qc_sheet_uri = snapshot.params.get("qc_contact_sheet_uri")
+    blender_3d_sheet_uri = snapshot.params.get("blender_3d_qc_sheet_uri")
+    render_mode = str(snapshot.params.get("render_mode") or "2d_still")
     evidence: dict[str, str] = {}
     if qc_sheet_uri:
         evidence["qc_contact_sheet"] = str(qc_sheet_uri)
+    if blender_3d_sheet_uri:
+        evidence["blender_3d_qc_sheet"] = str(blender_3d_sheet_uri)
     if snapshot.preview_uri:
         evidence["composited_preview"] = str(snapshot.preview_uri)
 
@@ -81,6 +85,7 @@ def evaluate_set_matte_snapshot(
         metrics={
             "set_id": snapshot.params.get("set_id"),
             "set_label": set_label,
+            "render_mode": render_mode,
             "matte_engine_version": snapshot.params.get("matte_engine_version"),
             "frames_scanned": frames_scanned,
             "max_temporal_flicker_pct": flicker,

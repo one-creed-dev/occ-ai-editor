@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -192,23 +193,31 @@ class FeedbackDistiller:
         project_id: str,
         human_feedback: str,
         default_scope: RuleScope | None = None,
+        annotated_frame_path: Path | None = None,
     ) -> tuple[str, list[DistilledFeedbackDirective]]:
-        """Decompose broad human feedback into structured per-node directives."""
+        """Decompose broad human feedback (+ optional circled frame PNG) into structured per-node directives."""
         scope = default_scope or self._infer_default_scope(human_feedback)
         det_rationale, det_directives = self._deterministic_distill(human_feedback, scope)
         if self.settings.offline_no_llm:
             return det_rationale, det_directives
 
         try:
+            spatial_hint = (
+                "\nANNOTATED FRAME ATTACHED: Alex paused the video and drew a bright red/amber circle/box directly "
+                "on the exact region of the frame to fix! Inspect the circled region carefully to decide which DAG node "
+                "(set_matte / blender 3D lighting, color_grade, or captions) owns the circled issue.\n"
+                if annotated_frame_path is not None and annotated_frame_path.exists()
+                else ""
+            )
             prompt = f"""You are the Overall Feedback Orchestrator for One Creed Collective's 6-node AI Video Editor DAG.
 Nodes:
 - sync_audio: audio alignment & word timing
 - base_take: single-take selection & lip-sync trim
-- set_matte: green-screen matting, edge decontamination, light-wrap & 2D background sets
-- color_grade: look synthesis, contrast, saturation, temperature, shadow lift, grain, monochrome
-- captions: typography, font size, safe zones, burn_captions on/off, caption_style (occ_bold_clean | occ_minimal_editorial | occ_punchline_impact)
+- set_matte: green-screen matting, edge decontamination, light-wrap, 2D & Blender 3D background sets, relighting
+- color_grade: French 35mm Cinema DI (3-way wheels, skin qualifier, shadow clarity, matte-split FG/BG, halation, grain, monochrome)
+- captions: OCC Freedom Charter custom font & kinetic typography, font size, safe zones, burn_captions on/off
 - final_composite: master audio fade_out_ms, cross-node coherence
-
+{spatial_hint}
 Alex's broad feedback on project '{project_id}':
 "{human_feedback}"
 
@@ -219,9 +228,11 @@ Return strict JSON matching LLMFeedbackDistillation:
 - overall_rationale: concise 1-sentence summary of how the feedback splits across nodes.
 - directives: 1-3 concrete DistilledFeedbackDirective items ONLY for the nodes actually affected. Keep param_updates conservative and valid.
 """
+            media = [annotated_frame_path] if (annotated_frame_path and annotated_frame_path.exists()) else None
             out = self.gemini.generate_structured(
-                tier="pro",
+                tier="pro" if media is None else "flash",
                 prompt=prompt,
+                media_paths=media,
                 response_schema=LLMFeedbackDistillation,
                 temperature=0.2,
             )
@@ -239,12 +250,14 @@ Return strict JSON matching LLMFeedbackDistillation:
         orchestrator: Any,
         default_scope: RuleScope | None = None,
         auto_rerun: bool = True,
+        annotated_frame_path: Path | None = None,
     ) -> tuple[FeedbackDistillationEvent, list[BrainRule], dict[str, Any] | None]:
-        """1-step broad feedback: distill -> persist scoped Brain rules -> trigger targeted DAG re-runs."""
+        """1-step broad feedback: distill (+ optional circled frame PNG) -> persist scoped Brain rules -> trigger targeted DAG re-runs."""
         rationale, directives = self.distill(
             project_id=project_id,
             human_feedback=human_feedback,
             default_scope=default_scope,
+            annotated_frame_path=annotated_frame_path,
         )
 
         created_rules: list[BrainRule] = []

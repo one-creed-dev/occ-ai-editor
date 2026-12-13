@@ -16,6 +16,7 @@ import subprocess
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -570,6 +571,7 @@ def composite_matte_on_background_video(
     output_mp4: Path,
     light_wrap_strength: float = 0.22,
     subtle_motion: bool = False,
+    blender_spec: Any | None = None,
 ) -> Path:
     """Composite cached `(fg_despilled.mp4, alpha.mp4)` onto a 2D image or looping video set.
 
@@ -665,6 +667,8 @@ def composite_matte_on_background_video(
                 if not ok_bg or bg_bgr is None:
                     bg_frame = np.zeros_like(fg_rgb)
                 else:
+                    if bg_bgr.shape[1] != w or bg_bgr.shape[0] != h:
+                        bg_bgr = cv2.resize(bg_bgr, (w, h), interpolation=cv2.INTER_AREA)
                     bg_frame = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
             else:
                 assert bg_still_large is not None
@@ -681,6 +685,11 @@ def composite_matte_on_background_video(
                     bg_frame = bg_still_large[dy : dy + h, dx : dx + w]
                 else:
                     bg_frame = bg_still_large
+
+            if blender_spec is not None:
+                from core.blender_sets import relight_foreground_from_3d_scene
+
+                fg_rgb = relight_foreground_from_3d_scene(fg_rgb, alpha, blender_spec)
 
             comp = composite_frame_with_light_wrap(
                 fg_rgb,

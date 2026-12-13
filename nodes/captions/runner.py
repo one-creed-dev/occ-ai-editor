@@ -29,7 +29,7 @@ def run_captions_node(
     manifest: SongManifest,
     window_start_ms: int,
     window_end_ms: int,
-    caption_style_name: str = "occ_bold_clean",
+    caption_style_name: str = "occ_freedom_charter",
     burn_captions: bool = True,
     width: int = 1080,
     height: int = 1920,
@@ -40,7 +40,7 @@ def run_captions_node(
     render_check_pngs: bool = False,
 ) -> tuple[dict[str, Any], NodeQCReceipt]:
     """Run Node 5 (`captions`) independently with bounded safe-zone & timing auto-repair."""
-    base_style_dict: dict[str, Any] = dict(CAPTION_STYLES.get(caption_style_name, CAPTION_STYLES["occ_bold_clean"]))
+    base_style_dict: dict[str, Any] = dict(CAPTION_STYLES.get(caption_style_name, CAPTION_STYLES["occ_freedom_charter"]))
     base_style_dict["style_name"] = caption_style_name
     if style_overrides:
         base_style_dict.update({k: v for k, v in style_overrides.items() if v is not None})

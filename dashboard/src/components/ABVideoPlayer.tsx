@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check, Clock, GitBranch, Loader2 } from "lucide-react";
+import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Check, Clock, GitBranch, Loader2, Pencil, Eraser } from "lucide-react";
 import { FeedbackDistillationEvent, mediaUrl, StageSnapshot } from "@/lib/api";
 import { VoiceMicButton } from "@/components/VoiceMicButton";
 
@@ -13,6 +13,8 @@ interface ABVideoPlayerProps {
     human_note: string;
     option_a_params?: Record<string, unknown>;
     option_b_params?: Record<string, unknown>;
+    annotated_frame_b64?: string | null;
+    timestamp_sec?: number | null;
   }) => Promise<FeedbackDistillationEvent | null>;
   onOpenEvidence?: () => void;
 }
@@ -25,17 +27,111 @@ export function ABVideoPlayer({
 }: ABVideoPlayerProps) {
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawingRef = useRef(false);
 
   const [playing, setPlaying] = useState(false);
   const [audioSource, setAudioSource] = useState<"A" | "B">("A");
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
+  const [annotateMode, setAnnotateMode] = useState(false);
+  const [annotatedFrameB64, setAnnotatedFrameB64] = useState<string | null>(null);
+  const [annotatedStamp, setAnnotatedStamp] = useState<number | null>(null);
+
   const [winner, setWinner] = useState<"A" | "B" | "single">("single");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<FeedbackDistillationEvent | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const startAnnotating = () => {
+    const vid = videoARef.current;
+    if (vid && !vid.paused) {
+      vid.pause();
+      videoBRef.current?.pause();
+      setPlaying(false);
+    }
+    setAnnotateMode((prev) => {
+      const next = !prev;
+      if (next && canvasRef.current && vid) {
+        const rect = vid.getBoundingClientRect();
+        canvasRef.current.width = Math.max(160, Math.round(rect.width));
+        canvasRef.current.height = Math.max(200, Math.round(rect.height));
+      }
+      return next;
+    });
+  };
+
+  const clearAnnotation = () => {
+    const c = canvasRef.current;
+    if (c) {
+      const ctx = c.getContext("2d");
+      ctx?.clearRect(0, 0, c.width, c.height);
+    }
+    setAnnotatedFrameB64(null);
+    setAnnotatedStamp(null);
+  };
+
+  const captureAnnotatedComposite = () => {
+    const vid = videoARef.current;
+    const drawCanvas = canvasRef.current;
+    if (!vid || !drawCanvas) return;
+    const off = document.createElement("canvas");
+    off.width = drawCanvas.width;
+    off.height = drawCanvas.height;
+    const ctx = off.getContext("2d");
+    if (!ctx) return;
+    try {
+      ctx.drawImage(vid, 0, 0, off.width, off.height);
+    } catch {
+      ctx.fillStyle = "#09090b";
+      ctx.fillRect(0, 0, off.width, off.height);
+    }
+    ctx.drawImage(drawCanvas, 0, 0, off.width, off.height);
+    const b64 = off.toDataURL("image/png");
+    setAnnotatedFrameB64(b64);
+    setAnnotatedStamp(vid.currentTime);
+    const stamp = `[at ${formatTimestamp(vid.currentTime)}]`;
+    setNote((prev) => (prev.includes(stamp) ? prev : prev ? `${stamp} ${prev}` : `${stamp} `));
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const rect = c.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * c.width;
+    const y = ((e.clientY - rect.top) / rect.height) * c.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    drawingRef.current = true;
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.shadowColor = "#ef4444";
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drawingRef.current || !canvasRef.current) return;
+    const c = canvasRef.current;
+    const rect = c.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * c.width;
+    const y = ((e.clientY - rect.top) / rect.height) * c.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.lineTo(x, y);
+    ctx.stroke();
+  };
+
+  const handleCanvasPointerUp = () => {
+    if (!drawingRef.current) return;
+    drawingRef.current = false;
+    captureAnnotatedComposite();
+  };
 
   const formatTimestamp = (sec: number) => {
     const mins = Math.floor(sec / 60);
@@ -149,8 +245,12 @@ export function ABVideoPlayer({
         human_note: note.trim() || `Preferred Option ${winner}`,
         option_a_params: optAParams,
         option_b_params: optBParams,
+        annotated_frame_b64: annotatedFrameB64,
+        timestamp_sec: annotatedStamp ?? currentTime,
       });
       setNote("");
+      clearAnnotation();
+      setAnnotateMode(false);
       setLastReceipt(receipt);
       setSavedMsg(receipt ? null : "Logged to OCC Brain — taste profile updated!");
     } finally {
@@ -196,15 +296,33 @@ export function ABVideoPlayer({
             </button>
           </div>
           <div className="relative flex justify-center overflow-hidden rounded-lg bg-black">
-            <video
-              ref={videoARef}
-              src={urlA}
-              playsInline
-              onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onEnded={() => setPlaying(false)}
-              className="max-h-[460px] w-auto object-contain"
-            />
+            <div className="relative inline-block">
+              <video
+                ref={videoARef}
+                src={urlA}
+                crossOrigin="anonymous"
+                playsInline
+                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onEnded={() => setPlaying(false)}
+                className="max-h-[460px] w-auto object-contain block"
+              />
+              {annotateMode && (
+                <canvas
+                  ref={canvasRef}
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={handleCanvasPointerUp}
+                  onPointerLeave={handleCanvasPointerUp}
+                  className="absolute inset-0 h-full w-full cursor-crosshair touch-none z-10"
+                />
+              )}
+              {annotateMode && (
+                <div className="pointer-events-none absolute top-2 left-2 z-20 rounded-md bg-amber-400/90 px-2 py-0.5 text-[10px] font-bold text-zinc-950 shadow">
+                  Draw circle / box directly on frame
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -303,6 +421,30 @@ export function ABVideoPlayer({
             <span>Feedback → Overall Orchestrator &amp; OCC Brain</span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={startAnnotating}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                annotateMode
+                  ? "border-red-400 bg-red-500/20 text-red-200"
+                  : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:border-amber-400/60 hover:text-amber-200"
+              }`}
+              title="Pause and circle a specific area on the video frame for Gemini Vision to fix"
+            >
+              <Pencil className="h-3.5 w-3.5 text-amber-400" />
+              {annotateMode ? "Done Drawing" : "Circle Frame"}
+            </button>
+            {annotatedFrameB64 && (
+              <button
+                type="button"
+                onClick={clearAnnotation}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-400/15 px-2 py-1 text-[11px] text-amber-200 hover:bg-red-500/20 hover:text-red-200"
+                title="Clear circled frame attachment"
+              >
+                <Eraser className="h-3 w-3" />
+                Circled @ {formatTimestamp(annotatedStamp ?? currentTime)} ×
+              </button>
+            )}
             <VoiceMicButton
               disabled={saving}
               onTranscript={(spoken) =>

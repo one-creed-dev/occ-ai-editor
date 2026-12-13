@@ -1,0 +1,50 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: occ-ai-gpu-worker
+  labels:
+    app: occ-ai-editor
+    tier: gpu-render-worker
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/gpu-zonal-redundancy-disabled: "true"
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          serviceAccountName: occ-editor-runtime@occ-ai-517417.iam.gserviceaccount.com
+          timeoutSeconds: 1800
+          maxRetries: 1
+          nodeSelector:
+            run.googleapis.com/accelerator: nvidia-l4
+          containers:
+            - image: europe-west4-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest
+              resources:
+                limits:
+                  cpu: "4"
+                  memory: 16Gi
+                  nvidia.com/gpu: "1"
+              env:
+                - name: GCP_PROJECT_ID
+                  value: "occ-ai-517417"
+                - name: GCP_VERTEX_LOCATION
+                  value: "global"
+                - name: OCC_STORAGE_MODE
+                  value: "gcs"
+                - name: OCC_EXECUTION_MODE
+                  value: "cloud"
+                - name: GCS_BUCKET_RAW_FOOTAGE
+                  value: "occ-raw-footage"
+                - name: GCS_BUCKET_MANIFESTS
+                  value: "occ-song-and-catalog-manifests"
+                - name: GCS_BUCKET_PROXIES
+                  value: "occ-proxies-and-intermediates"
+                - name: GCS_BUCKET_FINAL_RENDERS
+                  value: "occ-final-renders"
+                - name: GCS_BUCKET_BRAIN
+                  value: "occ-brain-preferences"

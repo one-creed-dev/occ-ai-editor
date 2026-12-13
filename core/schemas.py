@@ -380,12 +380,14 @@ class BackgroundSetSpec(BaseModel):
 
 
 class GeneratedSetAsset(BaseModel):
-    """Reusable 2D generative/curated studio set stored in OCC Brain."""
+    """Reusable 2D or Headless Blender 3D cinema set stored in OCC Brain."""
 
     set_id: str
     label: str
     description: str = ""
     prompt: str = ""
+    render_mode: Literal["2d_still", "blender_3d"] = "2d_still"
+    blender_spec: dict[str, Any] | None = None
     asset_uri: str
     subtle_motion: bool = False
     light_wrap_strength: float = Field(default=0.22, ge=0.0, le=1.0)

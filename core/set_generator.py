@@ -302,3 +302,115 @@ class SetLibraryService:
             )
             results.append(asset)
         return self._load_index()
+
+    def ensure_blender_3d_sets(self, force_regenerate: bool = False) -> list[GeneratedSetAsset]:
+        """Render & register all 4 curated Headless Blender 5.3 3D Cinema Sets in OCC Brain GCS."""
+        from core.blender_sets import (
+            BLENDER_SET_ENGINE_VERSION,
+            CURATED_BLENDER_3D_SETS,
+            find_blender_executable,
+            render_blender_3d_frames,
+        )
+
+        if find_blender_executable() is None:
+            return self._load_index()
+
+        existing = {s.set_id: s for s in self._load_index()}
+        updated = False
+        for sid, b_spec in CURATED_BLENDER_3D_SETS.items():
+            if not force_regenerate and sid in existing and existing[sid].render_mode == "blender_3d":
+                continue
+            with tempfile.TemporaryDirectory(prefix="occ_b3d_seed_") as tmp_s:
+                frames = render_blender_3d_frames(
+                    spec=b_spec,
+                    output_dir=Path(tmp_s),
+                    width=540,
+                    height=960,
+                    frame_indices=[1],
+                    total_frames=48,
+                    samples=20,
+                )
+                key = f"sets/{sid}.png"
+                uri = self.storage.upload_file(frames[0], self.settings.bucket_brain, key)
+                local_mirror = self.settings.workspace_dir.resolve() / "cache" / self.settings.bucket_brain / key
+                local_mirror.parent.mkdir(parents=True, exist_ok=True)
+                local_mirror.write_bytes(frames[0].read_bytes())
+
+            existing[sid] = GeneratedSetAsset(
+                set_id=sid,
+                label=b_spec.label,
+                description=b_spec.description,
+                prompt=f"Blender 5.3 3D architectural world ({b_spec.world_type})",
+                render_mode="blender_3d",
+                blender_spec=b_spec.model_dump(mode="json"),
+                asset_uri=uri,
+                subtle_motion=True,
+                light_wrap_strength=b_spec.light_wrap_strength,
+                style_tags=["blender_3d", "3d_cinema", b_spec.world_type],
+                model_used=BLENDER_SET_ENGINE_VERSION,
+            )
+            updated = True
+
+        if updated:
+            # Place Blender 3D Cinema Worlds prominently at the top of the gallery!
+            ordered = [s for s in existing.values() if s.render_mode == "blender_3d"] + [
+                s for s in existing.values() if s.render_mode != "blender_3d"
+            ]
+            self._save_index(ordered)
+        return self._load_index()
+
+    def create_blender_3d_set(
+        self,
+        *,
+        label: str,
+        prompt: str,
+        description: str = "",
+        gemini: Any | None = None,
+    ) -> GeneratedSetAsset:
+        """Translate a custom text prompt into a Headless Blender 5.3 3D set, render keyframe & register."""
+        from core.blender_sets import BLENDER_SET_ENGINE_VERSION, render_blender_3d_frames
+        from nodes.set_matte.blender_qc import translate_prompt_to_blender_set
+
+        digest = hashlib.sha256(f"3d:{label}:{prompt}".encode()).hexdigest()[:6]
+        sid = f"blender_{_slugify_id(label)}_{digest}"
+        b_spec = translate_prompt_to_blender_set(
+            set_id=sid,
+            label=label,
+            prompt=prompt,
+            description=description,
+            settings=self.settings,
+            gemini=gemini,
+        )
+        with tempfile.TemporaryDirectory(prefix="occ_b3d_custom_") as tmp_s:
+            frames = render_blender_3d_frames(
+                spec=b_spec,
+                output_dir=Path(tmp_s),
+                width=540,
+                height=960,
+                frame_indices=[1],
+                total_frames=48,
+                samples=20,
+            )
+            key = f"sets/{sid}.png"
+            uri = self.storage.upload_file(frames[0], self.settings.bucket_brain, key)
+            local_mirror = self.settings.workspace_dir.resolve() / "cache" / self.settings.bucket_brain / key
+            local_mirror.parent.mkdir(parents=True, exist_ok=True)
+            local_mirror.write_bytes(frames[0].read_bytes())
+
+        asset = GeneratedSetAsset(
+            set_id=sid,
+            label=label,
+            description=b_spec.description,
+            prompt=prompt,
+            render_mode="blender_3d",
+            blender_spec=b_spec.model_dump(mode="json"),
+            asset_uri=uri,
+            subtle_motion=True,
+            light_wrap_strength=b_spec.light_wrap_strength,
+            style_tags=["blender_3d", "custom_3d", b_spec.world_type],
+            model_used=BLENDER_SET_ENGINE_VERSION,
+        )
+        existing = [s for s in self._load_index() if s.set_id != sid]
+        existing.insert(0, asset)
+        self._save_index(existing)
+        return asset

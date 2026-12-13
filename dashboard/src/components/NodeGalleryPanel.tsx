@@ -37,7 +37,7 @@ interface NodeGalleryPanelProps {
   footage: FootageItem[];
   composingLabel: string | null;
   onCompose: (payload: ComposePayload, statusLabel: string) => Promise<void>;
-  onGenerateSet: (label: string, prompt: string) => Promise<void>;
+  onGenerateSet: (label: string, prompt: string, mode?: "2d" | "3d") => Promise<void>;
   onSaveCurrentLook: (name: string) => Promise<void>;
   onLogClipNote?: (clipId: string, filename: string, note: string) => Promise<void>;
 }
@@ -60,6 +60,7 @@ export function NodeGalleryPanel({
   const [savingLook, setSavingLook] = useState(false);
   const [newSetLabel, setNewSetLabel] = useState("");
   const [newSetPrompt, setNewSetPrompt] = useState("");
+  const [newSetMode, setNewSetMode] = useState<"3d" | "2d">("3d");
   const [generatingSet, setGeneratingSet] = useState(false);
 
   const baseTrail = baseTakeSnapshot?.decision_trail;
@@ -99,7 +100,7 @@ export function NodeGalleryPanel({
     if (!newSetLabel.trim() || !newSetPrompt.trim() || busy) return;
     setGeneratingSet(true);
     try {
-      await onGenerateSet(newSetLabel.trim(), newSetPrompt.trim());
+      await onGenerateSet(newSetLabel.trim(), newSetPrompt.trim(), newSetMode);
       setNewSetLabel("");
       setNewSetPrompt("");
     } finally {
@@ -274,9 +275,14 @@ export function NodeGalleryPanel({
                           <Check className="h-3 w-3" /> ACTIVE SET
                         </span>
                       )}
+                      {setOpt.render_mode === "blender_3d" && (
+                        <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-purple-500/90 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+                          3D BLENDER
+                        </span>
+                      )}
                       {setOpt.subtle_motion && (
                         <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-md bg-zinc-950/80 border border-zinc-700 px-1.5 py-0.5 text-[9px] text-zinc-200">
-                          <Wind className="h-2.5 w-2.5 text-amber-300" /> Ambient Drift
+                          <Wind className="h-2.5 w-2.5 text-amber-300" /> {setOpt.render_mode === "blender_3d" ? "3D Dolly" : "Ambient Drift"}
                         </span>
                       )}
                       {setOpt.cached_video && !setOpt.active && (
@@ -315,25 +321,48 @@ export function NodeGalleryPanel({
             </div>
           )}
 
-          {/* Generate Brand-New 2D Set into the Gallery */}
+          {/* Generate Brand-New 3D Blender or 2D Set into the Gallery */}
           <form
             onSubmit={handleCreateSet}
             className="flex flex-wrap items-center gap-2.5 border-t border-zinc-800 pt-4"
           >
-            <Sparkles className="h-4 w-4 text-amber-400 shrink-0" />
+            <div className="inline-flex items-center rounded-xl border border-zinc-700 bg-zinc-950 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setNewSetMode("3d")}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  newSetMode === "3d" ? "bg-purple-500 text-white" : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                Blender 3D
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewSetMode("2d")}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  newSetMode === "2d" ? "bg-amber-400 text-zinc-950" : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                2D Still
+              </button>
+            </div>
             <input
               type="text"
               value={newSetLabel}
               onChange={(e) => setNewSetLabel(e.target.value)}
-              placeholder="New set name (e.g. Canary Wharf Rain)"
-              className="w-56 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+              placeholder="New set name (e.g. Parisian Subway)"
+              className="w-52 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
             />
             <input
               type="text"
               value={newSetPrompt}
               onChange={(e) => setNewSetPrompt(e.target.value)}
-              placeholder='Describe a 2D set plate (e.g. "Moody dark concrete parking garage in East London at night, soft bokeh")'
-              className="flex-1 min-w-[260px] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+              placeholder={
+                newSetMode === "3d"
+                  ? 'Describe a 3D Blender world (e.g. "Rain-wet concrete tunnel with warm amber sodium lights & cyan fog")'
+                  : 'Describe a 2D set plate (e.g. "Moody dark concrete parking garage at night, soft bokeh")'
+              }
+              className="flex-1 min-w-[240px] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
             />
             <button
               type="submit"
@@ -341,7 +370,7 @@ export function NodeGalleryPanel({
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
             >
               {generatingSet ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              {generatingSet ? "Generating Set..." : "Generate New Set"}
+              {generatingSet ? "Rendering Set..." : newSetMode === "3d" ? "Build 3D Blender Set" : "Generate 2D Set"}
             </button>
           </form>
         </div>

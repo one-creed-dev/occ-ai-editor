@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -271,16 +272,79 @@ class Stage4FineEditService:
 
         prefix = self.versioning.stage_prefix(project_id, "stage4_fine", version)
         bucket = self.settings.bucket_proxies
+        blender_spec_used: Any | None = None
+        blender_fiend_notes: list[str] = []
+        blender_3d_sheet_uri: str | None = None
+        render_mode = set_asset.render_mode
+
         with tempfile.TemporaryDirectory(prefix="occ_s4_") as tmp_str:
-            comp_mp4 = Path(tmp_str) / "composited.mp4"
+            tmp_path = Path(tmp_str)
+            bg_for_comp = bg_local
+
+            # Tier-2/3D Path: Headless Blender 5.3 3D Cinema Set + Iterative 3D Set QC Fiend + 3D Dolly Video!
+            if set_asset.render_mode == "blender_3d" and set_asset.blender_spec:
+                from core.blender_sets import (
+                    BLENDER_SET_ENGINE_VERSION,
+                    BlenderSetSpec,
+                    find_blender_executable,
+                    render_blender_3d_backdrop_video,
+                )
+                from nodes.set_matte.blender_qc import run_blender_3d_set_fiend_loop
+
+                if find_blender_executable() is not None:
+                    init_bspec = BlenderSetSpec.model_validate(set_asset.blender_spec)
+                    fiend_sheet = tmp_path / "blender_3d_qc_sheet.jpg"
+                    fiend_3d = run_blender_3d_set_fiend_loop(
+                        initial_spec=init_bspec,
+                        mid_fg_png=matte.mid_fg_png,
+                        mid_alpha_png=matte.mid_alpha_png,
+                        contact_sheet_out=fiend_sheet,
+                        settings=self.settings,
+                        gemini=self.gemini,
+                        max_passes=3,
+                        target_score=8.6,
+                    )
+                    blender_spec_used = fiend_3d.winning_spec
+                    wrap = blender_spec_used.light_wrap_strength
+                    blender_fiend_notes = fiend_3d.lessons
+                    if fiend_3d.contact_sheet_path and fiend_3d.contact_sheet_path.exists():
+                        blender_3d_sheet_uri = self.storage.upload_file(
+                            fiend_3d.contact_sheet_path,
+                            bucket,
+                            f"{prefix}/blender_3d_qc_sheet.jpg",
+                        )
+
+                    # Cache animated 3D camera-dolly backdrop video by (set_id, spec hash, duration)
+                    import hashlib as _hl
+
+                    dur_s = max(4.0, (s3_timeline.window_end_ms - s3_timeline.window_start_ms) / 1000.0)
+                    spec_hash = _hl.sha256(
+                        f"{BLENDER_SET_ENGINE_VERSION}:{blender_spec_used.model_dump_json()}:{int(round(dur_s))}".encode()
+                    ).hexdigest()[:10]
+                    cached_3d_mp4 = cache_dir / "blender_3d_backdrops" / f"{set_asset.set_id}_{spec_hash}.mp4"
+                    if not cached_3d_mp4.exists() or cached_3d_mp4.stat().st_size < 10_000:
+                        render_blender_3d_backdrop_video(
+                            spec=blender_spec_used,
+                            output_mp4=cached_3d_mp4,
+                            duration_s=dur_s,
+                            width=matte.width,
+                            height=matte.height,
+                            render_fps=12,
+                            target_fps=matte.fps,
+                            samples=16,
+                        )
+                    bg_for_comp = cached_3d_mp4
+
+            comp_mp4 = tmp_path / "composited.mp4"
             composite_matte_on_background_video(
                 fg_despilled_mp4=matte.fg_despilled_path,
                 alpha_mp4=matte.alpha_video_path,
-                background_path=bg_local,
+                background_path=bg_for_comp,
                 audio_source_mp4=s3_video_local,
                 output_mp4=comp_mp4,
                 light_wrap_strength=wrap,
                 subtle_motion=motion,
+                blender_spec=blender_spec_used,
             )
             comp_uri = self.storage.upload_file(comp_mp4, bucket, f"{prefix}/composited.mp4")
             # Mirror into local cache so downstream Stage 5/6 materialize instantaneously
@@ -335,12 +399,16 @@ class Stage4FineEditService:
             version=version,
             timeline=s4_timeline,
             params={
-                "mode": "rvm_2d_composite",
+                "mode": "blender_3d_composite" if blender_spec_used is not None else "rvm_2d_composite",
+                "render_mode": render_mode,
                 "set_id": set_asset.set_id,
                 "set_label": set_asset.label,
                 "matte_key": matte_key,
                 "matte_engine_version": MATTE_ENGINE_VERSION,
                 "qc_contact_sheet_uri": qc_sheet_uri,
+                "blender_3d_qc_sheet_uri": blender_3d_sheet_uri,
+                "blender_3d_lessons": blender_fiend_notes,
+                "blender_spec": blender_spec_used.model_dump(mode="json") if blender_spec_used else None,
                 "qc_metrics": {
                     "frames_scanned": audit_report.frames_scanned,
                     "max_temporal_flicker_pct": audit_report.max_temporal_flicker_pct,

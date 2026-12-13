@@ -166,13 +166,26 @@ class DAGRunner:
             manifest=manifest,
             window_start_ms=head.window_start_ms,
             window_end_ms=head.window_end_ms,
-            caption_style_name=str(s6.params.get("caption_style_name") or "occ_bold_clean"),
+            caption_style_name=str(s6.params.get("caption_style_name") or "occ_freedom_charter"),
             burn_captions=bool(s6.params.get("burn_captions", True)),
             width=s3_tl.width if s3_tl else 1080,
             height=s3_tl.height if s3_tl else 1920,
             node_version=s6.version,
             brain=self.brain,
         )
+        # Attach Stage 6 Visual Caption QC Fiend proof sheet & contrast telemetry to Node 5 receipt
+        cap_sheet_uri = s6.params.get("caption_qc_contact_sheet_uri")
+        if cap_sheet_uri:
+            cap_ev = dict(rcpt_caps.evidence_uris)
+            cap_ev["caption_qc_contact_sheet"] = str(cap_sheet_uri)
+            cap_metrics = dict(rcpt_caps.metrics)
+            if s6.params.get("caption_visual_score") is not None:
+                cap_metrics["visual_legibility_score"] = s6.params.get("caption_visual_score")
+            if s6.params.get("caption_contrast_ratio") is not None:
+                cap_metrics["wcag_contrast_ratio"] = s6.params.get("caption_contrast_ratio")
+            rcpt_caps = rcpt_caps.model_copy(
+                update={"evidence_uris": cap_ev, "metrics": cap_metrics}
+            )
 
         upstream: dict[str, NodeQCReceipt] = {
             "sync_audio": rcpt_sync,
@@ -183,16 +196,31 @@ class DAGRunner:
         }
 
         # Node 6: final_composite + Overall Cross-Node Critic
-        s6, rcpt_final, constraints = run_final_composite_node(
-            stage6=self.stage6,
-            project_id=project_id,
-            stage5_version=s5.version,
-            caption_style_name=str(s6.params.get("caption_style_name") or "occ_bold_clean"),
-            burn_captions=bool(s6.params.get("burn_captions", True)),
-            fade_out_ms=int(s6.params.get("fade_out_ms", 1200)),
-            upstream_receipts=upstream,
-            existing_snapshot=s6,
+        # Reuse cached Node 6 visual coherence receipt when this exact stage6 version was already audited (instant ~0.4s switch!)
+        loaded_r = self._load_receipt_for_stage(project_id, "stage6_captions", s6.version)
+        cached_rcpt_final: NodeQCReceipt | None = (
+            loaded_r
+            if loaded_r is not None
+            and loaded_r.status in {"passed", "escalated_passed"}
+            and loaded_r.score >= 8.5
+            and loaded_r.evidence_uris.get("final_coherence_sheet")
+            else None
         )
+
+        if cached_rcpt_final is not None:
+            rcpt_final = cached_rcpt_final
+            constraints = []
+        else:
+            s6, rcpt_final, constraints = run_final_composite_node(
+                stage6=self.stage6,
+                project_id=project_id,
+                stage5_version=s5.version,
+                caption_style_name=str(s6.params.get("caption_style_name") or "occ_freedom_charter"),
+                burn_captions=bool(s6.params.get("burn_captions", True)),
+                fade_out_ms=int(s6.params.get("fade_out_ms", 1200)),
+                upstream_receipts=upstream,
+                existing_snapshot=s6,
+            )
 
         repair_cycles = 0
         # Bounded Cross-Node Repair Cycle (max 1 pass when Overall Critic detects a clash!)

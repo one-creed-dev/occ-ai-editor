@@ -165,10 +165,34 @@ export interface SetPreviewOption {
   set_id: string;
   label: string;
   description: string;
+  render_mode?: "2d_still" | "blender_3d";
   subtle_motion: boolean;
   preview_url: string;
   active: boolean;
   cached_video: boolean;
+}
+
+export interface BackgroundJobRecord {
+  job_id: string;
+  kind: string;
+  project_id?: string | null;
+  label: string;
+  status: "queued" | "running" | "completed" | "failed";
+  progress_pct: number;
+  stage_message: string;
+  result?: ProjectDetail | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EffectRecipeItem {
+  effect_id: string;
+  label: string;
+  category: string;
+  description: string;
+  opt_in_only: boolean;
+  tags: string[];
 }
 
 export interface ColorPreviewOption {
@@ -577,6 +601,40 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  composeDagAsync: (
+    projectId: string,
+    payload: {
+      clip_id?: string | null;
+      set_id?: string | null;
+      color_preset?: string | null;
+      caption_style?: string | null;
+      burn_captions?: boolean | null;
+      fade_out_ms?: number | null;
+      color_mood_note?: string;
+    }
+  ) =>
+    apiFetch<BackgroundJobRecord>(`/api/projects/${projectId}/compose-async`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getJob: (jobId: string) => apiFetch<BackgroundJobRecord>(`/api/jobs/${encodeURIComponent(jobId)}`),
+  generateBlender3DSet: (payload: { label: string; prompt: string; description?: string }) =>
+    apiFetch<{ set_id: string; label: string; asset_url?: string | null }>("/api/sets/generate-3d", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  effects: () => apiFetch<EffectRecipeItem[]>("/api/effects"),
+  applyEffect: (projectId: string, effect_id: string) =>
+    apiFetch<ProjectDetail>(`/api/projects/${projectId}/apply-effect`, {
+      method: "POST",
+      body: JSON.stringify({ effect_id }),
+    }),
+  cleanJunkClips: () =>
+    apiFetch<{ cleaned_count: number; cleaned_clip_ids: string[] }>("/api/footage/clean-junk", {
+      method: "POST",
+    }),
+  freedomCharterFontUrl: () => `${API_BASE}/api/brain/fonts/freedom-charter/download`,
+  freedomCharterSpecimenUrl: () => `${API_BASE}/api/brain/fonts/freedom-charter/specimen`,
   export1080p: (projectId: string) =>
     apiFetch<{ project_id: string; stage6_version: number; download_url: string; resolution: string }>(
       `/api/projects/${projectId}/export-1080p`,
@@ -662,10 +720,17 @@ export const api = {
     ),
   distillFeedback: (
     projectId: string,
-    payload: { human_feedback: string; default_scope?: RuleScope | null; auto_rerun?: boolean }
+    payload: {
+      human_feedback: string;
+      default_scope?: RuleScope | null;
+      auto_rerun?: boolean;
+      annotated_frame_b64?: string | null;
+      timestamp_sec?: number | null;
+    }
   ) =>
     apiFetch<{
       event: FeedbackDistillationEvent;
+      annotated_frame_url?: string | null;
       created_rules: BrainRule[];
       evidence: DagEvidenceResponse;
       project: ProjectDetail;

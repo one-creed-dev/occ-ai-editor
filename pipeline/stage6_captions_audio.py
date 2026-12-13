@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from core.config import OCCSettings
+from core.font_foundry import FREEDOM_CHARTER_FONT_FAMILY, ensure_occ_freedom_charter_font
 from core.occ_brain import OCCBrain
 from core.qc_reviewer import (
     audit_caption_timing_integrity,
@@ -40,9 +41,21 @@ from pipeline.stage1_song_library import SongLibraryService
 from pipeline.stage3_rough_cut import render_timeline_video
 from pipeline.stage5_color_grade import bake_cube_lut, build_color_filtergraph
 
-CAPTION_ENGINE_VERSION = "v4_monotonic_words"
+CAPTION_ENGINE_VERSION = "v5_freedom_charter_visual_qc"
 
 CAPTION_STYLES: dict[str, dict[str, object]] = {
+    "occ_freedom_charter": {
+        "font_name": FREEDOM_CHARTER_FONT_FAMILY,
+        "font_size": 58,
+        "primary_color_ass": "&H00F2F2F5",
+        "highlight_color_ass": "&H0042C2F5",
+        "outline_color_ass": "&H0008080A",
+        "outline_width": 4.0,
+        "shadow_depth": 2.5,
+        "uppercase": True,
+        "margin_bottom_px": 430,
+        "max_words_per_chunk": 4,
+    },
     "occ_bold_clean": {
         "font_name": "Arial",
         "font_size": 60,
@@ -245,6 +258,62 @@ def ffmpeg_has_filter(filter_name: str) -> bool:
     return bool(re.search(rf"\s{re.escape(filter_name)}\s+", out))
 
 
+def resolve_caption_font_path(font_name: str) -> str | None:
+    """Resolve a caption font name cleanly, loading OCC's custom Freedom Charter `.ttf` first."""
+    fname_lower = font_name.lower()
+    if "freedom" in fname_lower or "charter" in fname_lower:
+        try:
+            return str(ensure_occ_freedom_charter_font())
+        except Exception:
+            pass
+    if "impact" in fname_lower:
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Impact.ttf",
+            "/Library/Fonts/Impact.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    elif "helvetica" in fname_lower:
+        candidates = [
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    else:
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    for fc in candidates:
+        if Path(fc).exists():
+            return fc
+    return None
+
+
+def detect_emphasis_words(events: list[CaptionEvent]) -> set[str]:
+    """Identify punchline / bar-ending / high-impact words for tasteful subtle emphasis."""
+    stop = {
+        "THE", "AND", "FOR", "YOU", "YOUR", "THAT", "THIS", "WITH", "FROM", "HAVE",
+        "JUST", "LIKE", "WHAT", "WHEN", "THEN", "THEY", "THEM", "INTO", "OVER",
+    }
+    emph: set[str] = set()
+    for ev in events:
+        toks = [t.strip() for t in ev.text.split() if t.strip()]
+        if not toks:
+            continue
+        # Bar-ending rhyme word or question/exclamation punchline
+        last_clean = re.sub(r"[^A-Za-z0-9']", "", toks[-1]).upper()
+        if len(last_clean) >= 4 and last_clean not in stop:
+            emph.add(last_clean)
+        for tok in toks:
+            if tok.endswith(("?", "!")):
+                c = re.sub(r"[^A-Za-z0-9']", "", tok).upper()
+                if len(c) >= 3:
+                    emph.add(c)
+    return emph
+
+
 def render_caption_overlay_pngs(
     events: list[CaptionEvent],
     style: CaptionStyleSpec,
@@ -252,6 +321,7 @@ def render_caption_overlay_pngs(
     width: int,
     height: int,
     output_dir: Path,
+    emphasis_words: set[str] | None = None,
 ) -> list[tuple[Path, float, float]]:
     """Render word-highlighted kinetic safe-zone RGBA caption PNG overlays via Pillow."""
     try:
@@ -260,27 +330,9 @@ def render_caption_overlay_pngs(
         return []
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Respect style-specific typography cleanly on macOS / Linux
-    fname_lower = style.font_name.lower()
-    if "impact" in fname_lower:
-        font_candidates = [
-            "/System/Library/Fonts/Supplemental/Impact.ttf",
-            "/Library/Fonts/Impact.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        ]
-    elif "helvetica" in fname_lower:
-        font_candidates = [
-            "/System/Library/Fonts/HelveticaNeue.ttc",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ]
-    else:
-        font_candidates = [
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/System/Library/Fonts/HelveticaNeue.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        ]
+    resolved_font = resolve_caption_font_path(style.font_name)
+    is_freedom = "freedom" in style.style_name.lower() or "freedom" in style.font_name.lower()
+    emph_set = emphasis_words if emphasis_words is not None else detect_emphasis_words(events)
 
     # Scale font & margins proportionally to render resolution (reference 1080x1920)
     scale = height / 1920.0
@@ -288,20 +340,22 @@ def render_caption_overlay_pngs(
     stroke_w = max(2, int(round(style.outline_width * scale)))
 
     font_obj = None
-    for fc in font_candidates:
-        if Path(fc).exists():
-            try:
-                font_obj = ImageFont.truetype(fc, size=font_size)
-                break
-            except Exception:
-                continue
+    font_emph = None
+    if resolved_font:
+        try:
+            font_obj = ImageFont.truetype(resolved_font, size=font_size)
+            font_emph = ImageFont.truetype(resolved_font, size=max(font_size + 2, int(round(font_size * 1.10))))
+        except Exception:
+            font_obj = None
     if font_obj is None:
         font_obj = ImageFont.load_default()
+        font_emph = font_obj
+    assert font_emph is not None
 
     highlight_rgba = (
         (56, 217, 255, 255)
         if style.style_name == "occ_punchline_impact"
-        else (251, 191, 36, 255)
+        else ((245, 194, 66, 255) if is_freedom else (251, 191, 36, 255))
     )
 
     overlays: list[tuple[Path, float, float]] = []
@@ -380,25 +434,42 @@ def render_caption_overlay_pngs(
             bx0 = max(margin_l, (width - max_line_w) // 2)
             by0 = y_center - block_h // 2
 
+            # Freedom Charter uses a refined translucent cinema scrim instead of a clunky solid box
+            bg_alpha = 115 if is_freedom else 168
             draw.rounded_rectangle(
                 [bx0 - pad_x, by0 - pad_y, bx0 + max_line_w + pad_x, by0 + block_h + pad_y],
                 radius=max(8, int(round(14 * scale))),
-                fill=(9, 9, 11, 168),
+                fill=(8, 8, 10, bg_alpha),
             )
 
+            shadow_off = max(2, int(round(style.shadow_depth * scale * 1.4)))
             for li, ln in enumerate(lines_idx):
                 lw = sum(word_widths[i] for i in ln) + space_w * max(0, len(ln) - 1)
                 cx = max(margin_l, (width - lw) // 2)
                 cy = by0 + li * line_h
                 for wi in ln:
-                    fill_col = highlight_rgba if wi in active_set else (248, 248, 250, 255)
+                    wd_clean = re.sub(r"[^A-Za-z0-9']", "", display_words[wi]).upper()
+                    is_active = wi in active_set
+                    is_punch = is_active and wd_clean in emph_set
+                    use_font = font_emph if is_punch else font_obj
+                    y_nudge = -max(1, int(round(font_size * 0.05))) if is_punch else 0
+                    fill_col = highlight_rgba if is_active else (246, 244, 236, 255)
+                    # Crisp film drop-shadow for editorial legibility against any color grade
                     draw.text(
-                        (cx, cy),
+                        (cx + shadow_off, cy + y_nudge + shadow_off),
                         display_words[wi],
-                        font=font_obj,
+                        font=use_font,
+                        fill=(0, 0, 0, 185),
+                        stroke_width=stroke_w,
+                        stroke_fill=(0, 0, 0, 185),
+                    )
+                    draw.text(
+                        (cx, cy + y_nudge),
+                        display_words[wi],
+                        font=use_font,
                         fill=fill_col,
                         stroke_width=stroke_w,
-                        stroke_fill=(0, 0, 0, 255),
+                        stroke_fill=(8, 8, 10, 255),
                     )
                     cx += word_widths[wi] + space_w
 
@@ -480,6 +551,7 @@ class Stage6CaptionsAudioService:
         stage5_version: int | None = None,
         export_dual_audio: bool = True,
         full_resolution: bool = False,
+        effect_id: str | None = None,
     ) -> StageSnapshot:
         """Run Stage 6 ONLY on top of the locked Stage 5 graded timeline."""
         parent_stage: str = "stage5_color"
@@ -536,6 +608,9 @@ class Stage6CaptionsAudioService:
         cache_dir = self.settings.workspace_dir.resolve() / "cache"
 
         captions_ass_uri: str | None = None
+        caption_qc_sheet_uri: str | None = None
+        caption_visual_score: float | None = None
+        caption_visual_summary: str = ""
         final_clean_uri: str | None = None
         final_sfx_uri: str | None = None
         measured_lufs: float | None = None
@@ -543,6 +618,40 @@ class Stage6CaptionsAudioService:
         with tempfile.TemporaryDirectory(prefix="occ_s6_") as tmp_str:
             tmp_dir = Path(tmp_str)
             vf_parts: list[str] = []
+
+            # Run Unchained Visual Caption QC Fiend over the graded Stage 5 (or Stage 4 composited) video BEFORE final burn!
+            audit_video_uri = parent_snap.preview_uri
+            if not audit_video_uri and upstream_tl.background_set is not None:
+                s4_snap = self.versioning.get_snapshot(project_id, "stage4_fine")
+                if s4_snap and s4_snap.preview_uri:
+                    audit_video_uri = s4_snap.preview_uri
+            if caption_events and audit_video_uri:
+                try:
+                    from core.gemini_client import GeminiRouter
+                    from nodes.captions.qc import run_caption_visual_fiend_audit
+
+                    graded_vid_local = self.storage.materialize_uri(audit_video_uri, cache_dir)
+                    cap_sheet_local = tmp_dir / "caption_qc_contact_sheet.jpg"
+                    vis_res = run_caption_visual_fiend_audit(
+                        graded_video_path=graded_vid_local,
+                        events=caption_events,
+                        initial_style=style,
+                        contact_sheet_out=cap_sheet_local,
+                        settings=self.settings,
+                        gemini=GeminiRouter(self.settings),
+                        max_passes=3,
+                    )
+                    style = vis_res.winning_style
+                    caption_visual_score = vis_res.score
+                    caption_visual_summary = vis_res.summary
+                    if vis_res.contact_sheet_path and vis_res.contact_sheet_path.exists():
+                        caption_qc_sheet_uri = self.storage.upload_file(
+                            vis_res.contact_sheet_path,
+                            bucket,
+                            f"{prefix}/caption_qc_contact_sheet.jpg",
+                        )
+                except Exception:
+                    pass
 
             # Re-apply Stage 5 deterministic LUT + optional artist LUT cleanly from source footage
             if upstream_tl.color is not None:
@@ -573,7 +682,7 @@ class Stage6CaptionsAudioService:
                 captions_ass_uri = self.storage.upload_file(
                     ass_path, bucket, f"{prefix}/captions.ass"
                 )
-                if ffmpeg_has_filter("ass"):
+                if ffmpeg_has_filter("ass") and style.style_name != "occ_freedom_charter":
                     vf_parts.append(f"ass=filename='{_escape_ffmpeg_path(ass_path)}'")
                     caption_burn_mode = "libass"
                 else:
@@ -586,12 +695,40 @@ class Stage6CaptionsAudioService:
                     )
                     caption_burn_mode = "pillow_overlay" if overlay_pngs else "ass_sidecar_only"
 
-            extra_vf = ",".join(vf_parts) if vf_parts else None
             render_h = (
                 upstream_tl.height
                 if full_resolution
                 else (1280 if upstream_tl.aspect_ratio == "9:16" else 720)
             )
+            render_w = int(round(render_h * (9.0 / 16.0))) // 2 * 2 if upstream_tl.aspect_ratio == "9:16" else int(round(render_h * (16.0 / 9.0))) // 2 * 2
+
+            # Optional opt-in Effects Library camera-motion / rhythm filter (Clean Single Take 'none' is default!)
+            if effect_id and effect_id != "none":
+                from effects.registry import build_effect_ffmpeg_vf, extract_audio_beat_times_s
+
+                beat_ts: list[float] = []
+                if effect_id == "punchline_zoom_hits":
+                    try:
+                        m_local = self.storage.materialize_uri(manifest.master_audio_uri, cache_dir)
+                        beat_ts = extract_audio_beat_times_s(
+                            m_local,
+                            start_ms=upstream_tl.window_start_ms,
+                            end_ms=upstream_tl.window_end_ms,
+                        )
+                    except Exception:
+                        beat_ts = []
+                fx_vf = build_effect_ffmpeg_vf(
+                    effect_id,
+                    width=render_w,
+                    height=render_h,
+                    duration_s=max(1.0, (upstream_tl.window_end_ms - upstream_tl.window_start_ms) / 1000.0),
+                    fps=upstream_tl.fps,
+                    beat_times_s=beat_ts,
+                )
+                if fx_vf:
+                    vf_parts.insert(0, fx_vf)
+
+            extra_vf = ",".join(vf_parts) if vf_parts else None
 
             cut_sfx_ts = [c.timeline_in_ms for c in upstream_tl.clips[1:]]
             audio_mix = upstream_tl.audio_mix.model_copy(
@@ -684,7 +821,12 @@ class Stage6CaptionsAudioService:
 
         params = {
             "caption_style_name": style.style_name,
+            "caption_font_name": style.font_name,
             "caption_engine_version": CAPTION_ENGINE_VERSION,
+            "caption_qc_contact_sheet_uri": caption_qc_sheet_uri,
+            "caption_visual_score": caption_visual_score,
+            "caption_visual_summary": caption_visual_summary,
+            "effect_id": effect_id or "none",
             "burn_captions": burn_captions,
             "caption_chunks": len(caption_events),
             "fade_in_ms": resolved_fade_in,

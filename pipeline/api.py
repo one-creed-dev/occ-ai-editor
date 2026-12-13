@@ -5,6 +5,7 @@ Runs locally on port 8000 for the Next.js dashboard and is Cloud Run-ready.
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import tempfile
 from pathlib import Path
@@ -17,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from core.cinema_di import COLOR_ENGINE_VERSION, FRENCH_CINEMA_PRESETS, resolve_french_preset
 from core.config import OCCSettings, get_settings
+from core.font_foundry import ensure_occ_freedom_charter_font, render_font_specimen
+from core.job_queue import StudioJobQueue
 from core.media_engine import extract_audio_wav, load_wav_mono_float, transcode_proxy
 from core.node_previews import build_node_previews_payload
 from core.occ_brain import ALL_DAG_NODES
@@ -24,6 +27,7 @@ from core.reference_engine import bake_dual_monitor_cube_luts
 from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogItem, RuleScope
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
+from effects.registry import EffectsLibraryService
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
 from pipeline.stage5_color_grade import COLOR_PRESETS
@@ -122,6 +126,12 @@ class BroadFeedbackRequest(BaseModel):
     human_feedback: str
     default_scope: RuleScope | None = None
     auto_rerun: bool = True
+    annotated_frame_b64: str | None = None
+    timestamp_sec: float | None = None
+
+
+class ApplyEffectRequest(BaseModel):
+    effect_id: str = "none"
 
 
 class CreateBrainRuleRequest(BaseModel):
@@ -264,6 +274,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     _orch_box: list[PipelineOrchestrator] = []
     _whisper_box: list[Any] = []
+    job_queue = StudioJobQueue(max_workers=2)
 
     def get_orch() -> PipelineOrchestrator:
         if not _orch_box:
@@ -511,6 +522,140 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/compose-async")
+    def compose_dag_async(project_id: str, body: ComposeDagRequest) -> dict[str, Any]:
+        """Submit a non-blocking DAG swap job with live stage progress polling via `/api/jobs/{job_id}`."""
+        label_parts = [
+            f"Take {body.clip_id}" if body.clip_id else "",
+            f"Set {body.set_id}" if body.set_id else "",
+            f"Grade {body.color_preset}" if body.color_preset else "",
+            f"Captions {body.caption_style}" if body.caption_style else "",
+        ]
+        label = " · ".join(p for p in label_parts if p) or "Compose DAG"
+
+        def _work(progress: Any) -> dict[str, Any]:
+            progress(18, f"Resolving immutable DAG nodes for {label}...")
+            res = get_orch().compose_dag(
+                project_id=project_id,
+                clip_id=body.clip_id,
+                set_id=body.set_id,
+                color_preset=body.color_preset,
+                caption_style=body.caption_style,
+                burn_captions=body.burn_captions,
+                fade_out_ms=body.fade_out_ms,
+                color_mood_note=body.color_mood_note,
+            )
+            progress(85, "Refreshing DAG evidence & gallery previews...")
+            detail = get_project(project_id)
+            detail["compose_meta"] = res
+            return detail
+
+        job = job_queue.submit(kind="compose_dag", label=label, project_id=project_id, fn=_work)
+        return job.model_dump(mode="json")
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job_status(job_id: str) -> dict[str, Any]:
+        job = job_queue.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job.model_dump(mode="json")
+
+    @app.get("/api/jobs")
+    def list_recent_jobs() -> list[dict[str, Any]]:
+        return [j.model_dump(mode="json") for j in job_queue.list_recent(limit=20)]
+
+    @app.post("/api/sets/generate-3d")
+    def generate_blender_3d_set(body: GenerateSetRequest) -> dict[str, Any]:
+        """Translate prompt into a Headless Blender 5.3 3D Cinema Set, render keyframe & register."""
+        try:
+            orch = get_orch()
+            asset = orch.set_library.create_blender_3d_set(
+                label=body.label,
+                prompt=body.prompt,
+                description=body.description,
+                gemini=orch.stage4.gemini,
+            )
+            d = asset.model_dump(mode="json")
+            d["asset_url"] = uri_to_media_url(asset.asset_uri)
+            return d
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/effects")
+    def list_effects() -> list[dict[str, Any]]:
+        svc = EffectsLibraryService(cfg, storage=get_orch().storage)
+        return [e.model_dump(mode="json") for e in svc.list_effects()]
+
+    @app.post("/api/projects/{project_id}/apply-effect")
+    def apply_project_effect(project_id: str, body: ApplyEffectRequest) -> dict[str, Any]:
+        """Apply an opt-in camera-motion or rhythm effect from the Effects Library onto the active reel."""
+        try:
+            orch = get_orch()
+            s6 = orch.versioning.get_snapshot(project_id, "stage6_captions")
+            s5 = orch.versioning.get_snapshot(project_id, "stage5_color")
+            if not s5:
+                raise FileNotFoundError(f"Project '{project_id}' has no active stage5_color snapshot.")
+            cap_style = str((s6.params if s6 else {}).get("caption_style_name") or "occ_freedom_charter")
+            burn = bool((s6.params if s6 else {}).get("burn_captions", True))
+            fade = int((s6.params if s6 else {}).get("fade_out_ms", 1200))
+            orch.stage6.run(
+                project_id=project_id,
+                caption_style_name=cap_style,
+                burn_captions=burn,
+                fade_out_ms=fade,
+                stage5_version=s5.version,
+                export_dual_audio=False,
+                effect_id=body.effect_id,
+            )
+            orch.dag_runner.audit_active_dag(project_id=project_id, auto_repair_clashes=False, save_manifest=True)
+            return get_project(project_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/footage/clean-junk")
+    def clean_false_song_matches() -> dict[str, Any]:
+        """Stage 2 Catalogue Hygiene: clear false song matches on <4.5s or low-PNR chatter clips."""
+        orch = get_orch()
+        clips = orch.stage2.list_clips()
+        cleaned_ids: list[str] = []
+        for clip in clips:
+            if clip.sync.matched and (
+                clip.technical.duration_ms < 4500 or clip.sync.peak_to_noise_ratio < 5.5
+            ):
+                clip.sync.matched = False
+                clip.sync.song_id = None
+                clip.sync.song_title = None
+                clip.sync.sync_offset_ms = None
+                clip.sync.confidence = 0.0
+                clip.sync.covered_start_ms = None
+                clip.sync.covered_end_ms = None
+                clip.is_usable_performance = False
+                clip.rejection_reason = "Short/low-PNR chatter clip auto-unmatched by Stage 2 hygiene."
+                orch.stage2.catalog.set(FOOTAGE_COLLECTION, clip.clip_id, clip.model_dump(mode="json"))
+                cleaned_ids.append(clip.clip_id)
+        return {"cleaned_count": len(cleaned_ids), "cleaned_clip_ids": cleaned_ids}
+
+    @app.get("/api/brain/fonts/freedom-charter/download")
+    def download_freedom_charter_font() -> FileResponse:
+        try:
+            ttf = ensure_occ_freedom_charter_font()
+            return FileResponse(path=ttf, media_type="font/ttf", filename="OCC_FreedomCharter.ttf")
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/brain/fonts/freedom-charter/specimen")
+    def get_freedom_charter_specimen() -> FileResponse:
+        try:
+            ttf = ensure_occ_freedom_charter_font()
+            spec_p = cfg.workspace_dir.resolve() / "cache" / "fonts" / "OCC_FreedomCharter_specimen.png"
+            if not spec_p.exists():
+                render_font_specimen(ttf, spec_p)
+            return FileResponse(path=spec_p, media_type="image/png")
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/export-1080p")
     def export_1080p(project_id: str) -> dict[str, Any]:
@@ -901,16 +1046,39 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             orch = get_orch()
-            event, created_rules, rerun_result = orch.feedback_distiller.apply_broad_feedback(
-                project_id=project_id,
-                human_feedback=body.human_feedback,
-                orchestrator=orch,
-                default_scope=body.default_scope,
-                auto_rerun=body.auto_rerun,
-            )
+            annotated_uri: str | None = None
+            with tempfile.TemporaryDirectory(prefix="occ_annot_") as tmp_s:
+                annot_path: Path | None = None
+                if body.annotated_frame_b64:
+                    raw_b64 = body.annotated_frame_b64.split(",")[-1]
+                    img_bytes = base64.b64decode(raw_b64)
+                    annot_path = Path(tmp_s) / "circled_frame.png"
+                    annot_path.write_bytes(img_bytes)
+                feedback_str = body.human_feedback
+                if body.timestamp_sec is not None and "[at " not in feedback_str:
+                    mins = int(body.timestamp_sec // 60)
+                    rem = body.timestamp_sec % 60.0
+                    feedback_str = f"[at {mins}:{rem:04.1f}] {feedback_str}"
+
+                event, created_rules, rerun_result = orch.feedback_distiller.apply_broad_feedback(
+                    project_id=project_id,
+                    human_feedback=feedback_str,
+                    orchestrator=orch,
+                    default_scope=body.default_scope,
+                    auto_rerun=body.auto_rerun,
+                    annotated_frame_path=annot_path,
+                )
+                if annot_path is not None and annot_path.exists():
+                    annotated_uri = orch.storage.upload_file(
+                        annot_path,
+                        cfg.bucket_brain,
+                        f"feedback/annotations/{event.distill_id}.png",
+                    )
+
             evidence = _decorate_evidence_urls(orch.dag_runner.get_dag_evidence(project_id))
             return {
                 "event": event.model_dump(mode="json"),
+                "annotated_frame_url": uri_to_media_url(annotated_uri),
                 "created_rules": [r.model_dump(mode="json") for r in created_rules],
                 "rerun_result": rerun_result,
                 "evidence": evidence,

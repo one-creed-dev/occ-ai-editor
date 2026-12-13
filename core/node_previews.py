@@ -42,6 +42,10 @@ COLOR_PRESET_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 }
 
 CAPTION_STYLE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    "occ_freedom_charter": (
+        "OCC Freedom Charter (Signature)",
+        "Custom hand-inscribed typeface derived directly from the 1955 Freedom Charter wall + punchline emphasis.",
+    ),
     "occ_bold_clean": (
         "Bold Clean (Kinetic)",
         "Uppercase crisp bold typography with active-word amber kinetic highlight.",
@@ -228,15 +232,23 @@ def generate_caption_preview_jpg(
         base_img.convert("RGB").save(out_jpg, quality=90)
         return out_jpg
 
+    from core.font_foundry import ensure_occ_freedom_charter_font
+
     w, h = base_img.size
-    style_cfg = dict(CAPTION_STYLES.get(style_name, CAPTION_STYLES["occ_bold_clean"]))
+    style_cfg = dict(CAPTION_STYLES.get(style_name, CAPTION_STYLES["occ_freedom_charter"]))
     spec = CaptionStyleSpec(style_name=style_name, **style_cfg)  # type: ignore[arg-type]
 
     scale = h / 1920.0
     font_size = max(14, int(round(spec.font_size * scale)))
     stroke_w = max(1, int(round(spec.outline_width * scale)))
 
-    if "impact" in spec.font_name.lower():
+    is_freedom = "freedom" in style_name.lower() or "freedom" in spec.font_name.lower()
+    if is_freedom:
+        try:
+            font_candidates = [str(ensure_occ_freedom_charter_font())]
+        except Exception:
+            font_candidates = ["/System/Library/Fonts/Supplemental/Arial Bold.ttf"]
+    elif "impact" in spec.font_name.lower():
         font_candidates = [
             "/System/Library/Fonts/Supplemental/Impact.ttf",
             "/Library/Fonts/Impact.ttf",
@@ -404,14 +416,26 @@ def build_node_previews_payload(
         fname = f"{clip_id}_{MATTE_ENGINE_VERSION}_set_{s.set_id}.jpg"
         out_jpg = proj_dir / fname
         if not out_jpg.exists() or out_jpg.stat().st_size < 1000:
-            composite_still_preview(
-                mid_fg_png=fg_still,
-                mid_alpha_png=alpha_still,
-                background_image_path=bg_local,
-                out_jpg=out_jpg,
-                target_size=(360, 640),
-                light_wrap_strength=s.light_wrap_strength,
-            )
+            if s.render_mode == "blender_3d" and s.blender_spec:
+                from core.blender_sets import BlenderSetSpec, composite_tex_on_blender_3d_still
+
+                composite_tex_on_blender_3d_still(
+                    mid_fg_png=fg_still,
+                    mid_alpha_png=alpha_still,
+                    blender_bg_png=bg_local,
+                    spec=BlenderSetSpec.model_validate(s.blender_spec),
+                    out_jpg=out_jpg,
+                    target_size=(360, 640),
+                )
+            else:
+                composite_still_preview(
+                    mid_fg_png=fg_still,
+                    mid_alpha_png=alpha_still,
+                    background_image_path=bg_local,
+                    out_jpg=out_jpg,
+                    target_size=(360, 640),
+                    light_wrap_strength=s.light_wrap_strength,
+                )
         if s.set_id == active_set_id:
             active_set_frame = out_jpg
             active_set_label = s.label
@@ -420,6 +444,7 @@ def build_node_previews_payload(
                 "set_id": s.set_id,
                 "label": s.label,
                 "description": s.description,
+                "render_mode": s.render_mode,
                 "subtle_motion": s.subtle_motion,
                 "preview_url": f"/api/node-preview/{project_id}/{fname}",
                 "active": s.set_id == active_set_id,

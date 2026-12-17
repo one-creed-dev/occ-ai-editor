@@ -1,5 +1,5 @@
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+// Empty default uses Next.js same-origin `/api/*` rewrite -> works seamlessly on localhost, LAN Wi-Fi, AND Tailscale mobile!
+export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "";
 
 export function mediaUrl(path?: string | null): string | null {
   if (!path) return null;

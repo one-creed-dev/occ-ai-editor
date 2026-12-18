@@ -257,9 +257,11 @@ def _collect_node_context(
         ctx["live_telemetry"] = catalog_summary
     elif cap.node_id in evidence_nodes:
         node_info = evidence_nodes[cap.node_id]
-        rcpt = node_info.get("latest_receipt") or {}
+        rcpt = node_info.get("receipt") or node_info.get("latest_receipt") or {}
         ctx["live_telemetry"] = {
             "project_id": project_id,
+            "active_version": node_info.get("active_version"),
+            "available_versions": len(node_info.get("versions") or []),
             "status": rcpt.get("status"),
             "score": rcpt.get("score"),
             "active_tool": rcpt.get("active_tool"),
@@ -289,7 +291,7 @@ def run_captains_review_session(
     # Gather lightweight live evidence once (0 video rendering!)
     evidence_nodes: dict[str, Any] = {}
     try:
-        ev = orch.get_dag_evidence(project_id)
+        ev = orch.dag_runner.get_dag_evidence(project_id)
         for n in ev.get("nodes", []):
             evidence_nodes[str(n.get("node_id"))] = n
     except Exception:

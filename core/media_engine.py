@@ -143,6 +143,39 @@ def extract_audio_wav(
     return output_wav
 
 
+def extract_vocal_bandpass_wav(
+    media_path: Path,
+    output_wav: Path,
+    sample_rate: int = 16000,
+    low_hz: int = 300,
+    high_hz: int = 3000,
+) -> Path:
+    """Extract vocal-focused 16kHz mono WAV (300Hz-3000Hz bandpass + dynamic norm) for sharper Whisper alignment."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    af = f"highpass=f={low_hz},lowpass=f={high_hz},dynaudnorm=f=150:g=15"
+    _run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-af",
+            af,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            str(output_wav),
+        ]
+    )
+    return output_wav
+
+
 def load_wav_mono_float(wav_path: Path) -> tuple[int, np.ndarray]:
     """Load a WAV file into float32 mono waveform in [-1.0, 1.0]."""
     sr, data = wavfile.read(str(wav_path))

@@ -22,7 +22,12 @@ from scipy.signal import find_peaks
 
 from core.catalog_store import CatalogStore, build_catalog_store
 from core.config import OCCSettings
-from core.media_engine import extract_audio_wav, load_wav_mono_float, probe_media
+from core.media_engine import (
+    extract_audio_wav,
+    extract_vocal_bandpass_wav,
+    load_wav_mono_float,
+    probe_media,
+)
 from core.schemas import (
     AudioMetadata,
     LyricCorrection,
@@ -180,10 +185,12 @@ class FasterWhisperTranscriber:
         model_size: str = "small",
         device: str = "cpu",
         compute_type: str = "int8",
+        use_vocal_bandpass: bool = True,
     ) -> None:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
+        self.use_vocal_bandpass = use_vocal_bandpass
         self._model = None
 
     def _load(self):
@@ -203,13 +210,23 @@ class FasterWhisperTranscriber:
         initial_prompt: str | None = None,
     ) -> TranscriptionResult:
         model = self._load()
-        # Pass 16kHz float32 NumPy array directly to avoid PyAV version incompatibilities
-        _sr, samples = load_wav_mono_float(wav_path)
-        if _sr != 16000:
-            import tempfile
-            with tempfile.TemporaryDirectory(prefix="occ_fw_") as td:
-                w16 = extract_audio_wav(wav_path, Path(td) / "a16.wav", sample_rate=16000)
-                _sr, samples = load_wav_mono_float(w16)
+        # Vocal bandpass EQ (300Hz-3000Hz) strips 808 sub-bass & hi-hats before faster-whisper aligns vocals
+        import tempfile
+
+        samples = None
+        if self.use_vocal_bandpass:
+            try:
+                with tempfile.TemporaryDirectory(prefix="occ_fw_bp_") as td:
+                    bp_wav = extract_vocal_bandpass_wav(wav_path, Path(td) / "vocal_16k.wav", sample_rate=16000)
+                    _sr, samples = load_wav_mono_float(bp_wav)
+            except Exception:
+                samples = None
+        if samples is None:
+            _sr, samples = load_wav_mono_float(wav_path)
+            if _sr != 16000:
+                with tempfile.TemporaryDirectory(prefix="occ_fw_") as td:
+                    w16 = extract_audio_wav(wav_path, Path(td) / "a16.wav", sample_rate=16000)
+                    _sr, samples = load_wav_mono_float(w16)
         segments, _info = model.transcribe(
             samples,
             word_timestamps=True,
@@ -234,6 +251,34 @@ class FasterWhisperTranscriber:
                     )
                 )
         return TranscriptionResult(words=words, engine=f"faster-whisper:{self.model_size}")
+
+
+def find_unanchored_gap_spans(
+    words: list[WordTimestamp],
+    *,
+    confidence_threshold: float = 0.55,
+    min_gap_words: int = 2,
+) -> list[tuple[int, int, int, int]]:
+    """Identify contiguous unanchored/low-confidence word spans for targeted dual-pass Whisper medium recovery.
+
+    Returns list of `(start_word_idx, end_word_idx_exclusive, start_ms, end_ms)`.
+    """
+    spans: list[tuple[int, int, int, int]] = []
+    i = 0
+    n = len(words)
+    while i < n:
+        if words[i].confidence < confidence_threshold:
+            j = i
+            while j < n and words[j].confidence < confidence_threshold:
+                j += 1
+            if (j - i) >= min_gap_words:
+                s_ms = max(0, words[i].start_ms - 400)
+                e_ms = words[j - 1].end_ms + 400
+                spans.append((i, j, s_ms, e_ms))
+            i = j
+        else:
+            i += 1
+    return spans
 
 
 class NullTranscriber:

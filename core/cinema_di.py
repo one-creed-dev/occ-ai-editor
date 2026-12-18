@@ -325,11 +325,16 @@ def apply_cinema_di_lut_math(rgb_n3: np.ndarray, spec: ColorGradeSpec) -> np.nda
     rgb = rgb + lift * shadow_w + gamma_shift * mid_w
     rgb = rgb * (1.0 + (gain - 1.0) * high_w)
 
-    # 4. Filmic shadow-preserving contrast + C1 black toe
+    # 4. Filmic shadow-preserving contrast + C1 black toe + hard <0.11 Luma Toe Lift (protects dark fabrics!)
     rgb_c = (rgb - 0.44) * spec.contrast + 0.44 + spec.shadow_lift
     toe_knee = 0.12
     below_toe = np.maximum(toe_knee - rgb_c, 0.0)
     rgb = np.where(rgb_c < toe_knee, toe_knee * np.exp(-below_toe / toe_knee), rgb_c)
+    # Hard Luma Toe Lift curve (<0.11 luminance protection per Colorist Captain Quick Win)
+    luma_toe = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
+    toe_zone = np.clip((0.11 - luma_toe) / 0.11, 0.0, 1.0)
+    toe_floor_lift = (0.022 * np.power(toe_zone, 1.4))[:, None]
+    rgb = np.clip(rgb + toe_floor_lift, 0.0, 1.5)
 
     # 5. Soft filmic highlight shoulder
     if spec.highlight_rolloff < 1.0:
@@ -434,6 +439,20 @@ def apply_cinema_di_lut_math(rgb_n3: np.ndarray, spec: ColorGradeSpec) -> np.nda
             + hi_w * (float(spec.highlight_sat_scale) - 1.0)
         )
         out = np.clip(luma + (rgb - luma) * eff_sat * luma_sat_mult, 0.0, 1.0)
+
+        # 6D-bis. Final Skin-Tone Saturation Clamp (post-saturation soft knee at 0.60 prevents neon-orange skin!)
+        h_fin, s_fin, v_fin = _rgb_to_hsv_n3(out)
+        skin_fin_w = (
+            np.exp(-0.5 * (_circular_deg_dist(h_fin, 26.0) / 14.0) ** 2)
+            * np.clip((s_fin - 0.15) / 0.15, 0.0, 1.0)
+            * np.clip((v_fin - 0.14) / 0.18, 0.0, 1.0)
+        )
+        skin_sat_cap = 0.60
+        over_fin = np.maximum(s_fin - skin_sat_cap, 0.0)
+        if float(np.max(over_fin * skin_fin_w)) > 1e-4:
+            clamped_fin = skin_sat_cap + 0.10 * np.tanh(over_fin / 0.16)
+            s_fin_out = s_fin * (1.0 - skin_fin_w) + np.minimum(s_fin, clamped_fin) * skin_fin_w
+            out = _hsv_to_rgb_n3(h_fin, s_fin_out, v_fin)
 
         # 6E. Silver-Retention / Bleach-Bypass micro-contrast bite when desaturated + dense
         if spec.saturation < 0.55 and spec.subtractive_density > 0.35:

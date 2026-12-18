@@ -229,6 +229,8 @@ class RichCatalogProfile(BaseModel):
     source_folder_hints: list[str] = Field(default_factory=list)
     duplicate_uris: list[str] = Field(default_factory=list)
     gcs_crc32c: str = ""
+    poster_phash: str = ""
+    take_group_id: str = ""
     visual_elements: list[str] = Field(default_factory=list)
     subjects: list[str] = Field(default_factory=list)
     actions: list[str] = Field(default_factory=list)

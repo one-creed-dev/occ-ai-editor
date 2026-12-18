@@ -172,6 +172,60 @@ def select_stratified_sample(
     return selected
 
 
+def compute_image_phash(img_path: Path) -> str:
+    """Compute a fast 64-bit perceptual DCT hash (16-char hex) for near-duplicate Take Group clustering."""
+    img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return ""
+    resized = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    dct = cv2.dct(resized)
+    low_freq = dct[:8, :8].flatten()
+    median = float(np.median(low_freq[1:]))  # skip DC component
+    bits = "".join("1" if float(v) > median else "0" for v in low_freq)
+    return f"{int(bits, 2):016x}"
+
+
+def phash_hamming_distance(h1: str, h2: str) -> int:
+    """Bitwise Hamming distance between two 16-char hex perceptual hashes (0 = identical, <=10 = same setup)."""
+    if not h1 or not h2 or len(h1) != len(h2):
+        return 64
+    return (int(h1, 16) ^ int(h2, 16)).bit_count()
+
+
+def assign_take_group_ids(
+    clips: list[FootageCatalogItem],
+    *,
+    hamming_threshold: int = 10,
+) -> dict[str, str]:
+    """Cluster visually near-identical sub-clips into shared Take Group IDs (pHash-first, metadata fallback)."""
+    group_reps: list[tuple[str, str]] = []  # (group_id, rep_phash)
+    result: dict[str, str] = {}
+    for c in clips:
+        cp = c.catalog_profile
+        if cp and cp.take_group_id:
+            result[c.clip_id] = cp.take_group_id
+            continue
+        ph = cp.poster_phash if cp else ""
+        if ph:
+            matched_gid = ""
+            for gid, rep_ph in group_reps:
+                if phash_hamming_distance(ph, rep_ph) <= hamming_threshold:
+                    matched_gid = gid
+                    break
+            if not matched_gid:
+                matched_gid = f"tg_{ph[:8]}"
+                group_reps.append((matched_gid, ph))
+            result[c.clip_id] = matched_gid
+        elif cp is not None:
+            # Metadata setup signature fallback for legacy clips without backfilled pHash
+            elems = ",".join(sorted(cp.visual_elements[:3]))
+            sig = f"{c.shoot_id}:{cp.content_role}:{cp.setting}:{cp.time_of_day}:{elems}"
+            result[c.clip_id] = f"tg_{hashlib.sha1(sig.encode()).hexdigest()[:8]}"
+        else:
+            result[c.clip_id] = f"tg_{c.clip_id}"
+    return result
+
+
 def build_clip_storyboard_sheet(
     video_path: Path,
     out_jpg: Path,
@@ -541,12 +595,15 @@ class CatalogManagerAgent:
                 if v_out.source_origin == "post_production_asset" or v_out.content_role == "post_production_asset"
                 else ("performance_lipsync" if (sync_res.matched and not v_out.is_junk) else v_out.content_role)
             )
+            poster_phash = compute_image_phash(kf_locals[0]) if kf_locals else ""
             profile = RichCatalogProfile(
                 content_role=resolved_role,
                 source_origin="post_production_asset" if resolved_role == "post_production_asset" else "in_camera_raw",
                 source_folder_hints=list(entry.source_folder_hints),
                 duplicate_uris=list(entry.duplicate_uris),
                 gcs_crc32c=entry.crc32c,
+                poster_phash=poster_phash,
+                take_group_id=f"tg_{poster_phash[:8]}" if poster_phash else "",
                 visual_elements=v_out.visual_elements[:12],
                 subjects=v_out.subjects[:6],
                 actions=v_out.actions[:6],
@@ -724,6 +781,28 @@ class CatalogManagerAgent:
 
         ranked_pool = sorted(compact_rows, key=_lex_score, reverse=True)[:160]
 
+        take_groups = assign_take_group_ids(clips)
+        want_all_variants = any(w in q.lower() for w in ("all takes", "variations", "every take", "duplicates"))
+        max_per_group = top_k if want_all_variants else 2
+
+        def _diversify_hits(raw_hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            seen_per_group: dict[str, int] = {}
+            diversified: list[dict[str, Any]] = []
+            overflow: list[dict[str, Any]] = []
+            for h in raw_hits:
+                cid = str(h.get("clip_id", ""))
+                gid = take_groups.get(cid, cid)
+                cnt = seen_per_group.get(gid, 0)
+                if cnt < max_per_group:
+                    seen_per_group[gid] = cnt + 1
+                    diversified.append({**h, "take_group_id": gid})
+                else:
+                    overflow.append({**h, "take_group_id": gid})
+            # Top up from overflow only if diversified has fewer than min(top_k, 4)
+            if len(diversified) < min(top_k, 4):
+                diversified.extend(overflow[: min(top_k, 4) - len(diversified)])
+            return diversified[:top_k]
+
         if not self.settings.offline_no_llm and ranked_pool:
             try:
                 out = self.gemini.generate_structured(
@@ -742,9 +821,10 @@ class CatalogManagerAgent:
                     temperature=0.2,
                 )
                 hits_out: list[dict[str, Any]] = []
-                for h in out.hits[:top_k]:
+                for h in out.hits[: top_k * 2]:
                     if h.clip_id in by_id:
                         hits_out.append(h.model_dump(mode="json"))
+                hits_out = _diversify_hits(hits_out)
                 if hits_out:
                     return CatalogSearchResponse(
                         query=q,
@@ -756,17 +836,19 @@ class CatalogManagerAgent:
             except Exception:
                 pass
 
-        # Deterministic fallback ranking
-        fb_hits = [
-            {
-                "clip_id": r["id"],
-                "filename": r["file"],
-                "relevance_score": round(min(9.5, 5.0 + _lex_score(r) * 1.4), 1),
-                "why_it_fits": r.get("pitch") or f"Matched tags in {r.get('setting')} ({r.get('role')}).",
-            }
-            for r in ranked_pool
-            if _lex_score(r) > 0
-        ][:top_k]
+        # Deterministic fallback ranking (diversified across Take Groups)
+        fb_hits = _diversify_hits(
+            [
+                {
+                    "clip_id": r["id"],
+                    "filename": r["file"],
+                    "relevance_score": round(min(9.5, 5.0 + _lex_score(r) * 1.4), 1),
+                    "why_it_fits": r.get("pitch") or f"Matched tags in {r.get('setting')} ({r.get('role')}).",
+                }
+                for r in ranked_pool
+                if _lex_score(r) > 0
+            ]
+        )
         return CatalogSearchResponse(
             query=q,
             interpreted_brief=f"Keyword match over {len(clips)} cataloged clips for '{q}'.",

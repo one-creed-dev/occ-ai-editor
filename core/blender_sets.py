@@ -56,6 +56,7 @@ class BlenderSetSpec(BaseModel):
     dof_focus_distance_m: float = Field(default=9.5, ge=1.2, le=22.0)
     camera_height_m: float = Field(default=1.55, ge=1.1, le=2.4)
     camera_pitch_deg: float = Field(default=7.5, ge=-15.0, le=22.0)
+    architectural_lens_shift: bool = True
     camera_dolly_m: float = Field(default=0.12, ge=0.0, le=1.8)
     # 3D Lighting & Volumetric Atmosphere
     key_energy: float = Field(default=1800.0, ge=40.0, le=8000.0)
@@ -216,6 +217,19 @@ CURATED_BLENDER_3D_SETS: dict[str, BlenderSetSpec] = {
         light_wrap_strength=0.20,
     ),
 }
+
+
+def compute_architectural_lens_shift_y(
+    pitch_deg: float,
+    focal_length_mm: float = 36.0,
+    sensor_width_mm: float = 36.0,
+) -> float:
+    """Convert vertical framing pitch into Blender's Y-axis tilt-shift lens shift (0 deg pitch = straight verticals!)."""
+    import math
+
+    rad = math.radians(float(pitch_deg))
+    raw_shift = math.tan(rad) * (float(focal_length_mm) / max(float(sensor_width_mm), 1.0))
+    return round(max(-0.32, min(0.32, raw_shift)), 4)
 
 
 def find_blender_executable() -> Path | None:
@@ -1052,7 +1066,17 @@ scene.collection.objects.link(cam_obj)
 scene.camera = cam_obj
 
 cam_z = float(spec.get("camera_height_m", 1.58))
-pitch = math.radians(90.0 + float(spec.get("camera_pitch_deg", 7.5)))
+requested_pitch_deg = float(spec.get("camera_pitch_deg", 7.5))
+use_arch_shift = bool(spec.get("architectural_lens_shift", True))
+if use_arch_shift:
+    # Architectural tilt-shift constraint: lock pitch to exact 0 deg (90 deg Euler) and frame upward via shift_y!
+    pitch = math.radians(90.0)
+    cam_data.shift_y = max(
+        -0.32,
+        min(0.32, math.tan(math.radians(requested_pitch_deg)) * (cam_data.lens / max(cam_data.sensor_width, 1.0))),
+    )
+else:
+    pitch = math.radians(90.0 + requested_pitch_deg)
 dolly = float(spec.get("camera_dolly_m", 0.08))
 
 # Single monotonic full-reel breathing push (linear interpolation across 100% of frames, zero sudden jumps)

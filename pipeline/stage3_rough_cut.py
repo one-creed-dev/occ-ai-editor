@@ -64,6 +64,7 @@ def render_timeline_video(
     audio_fade_in_ms: int = 0,
     audio_fade_out_ms: int = 0,
     add_cut_sfx: bool = False,
+    target_lufs: float | None = None,
 ) -> Path:
     """Render any declarative `EditTimeline` to an H.264/AAC MP4 using FFmpeg filtergraphs."""
     if not timeline.clips:
@@ -141,8 +142,11 @@ def render_timeline_video(
         )
         final_v = out_lbl
 
-    # Master audio chain (fade-in / fade-out / optional subtle cut accent pulse)
+    # Master audio chain (EBU R128 loudnorm -> fade-in / fade-out -> optional cut accent pulse)
     a_filters: list[str] = ["aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"]
+    if target_lufs is not None:
+        # Strict -14 LUFS loudness normalization so social platforms never squash the master
+        a_filters.append(f"loudnorm=I={target_lufs:.1f}:TP=-1.0:LRA=11")
     if audio_fade_in_ms > 0:
         a_filters.append(f"afade=t=in:st=0:d={audio_fade_in_ms / 1000.0:.3f}")
     if audio_fade_out_ms > 0:

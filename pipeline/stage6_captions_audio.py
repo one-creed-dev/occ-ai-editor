@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from core.config import OCCSettings
 from core.font_foundry import (
@@ -318,6 +319,56 @@ def detect_emphasis_words(events: list[CaptionEvent]) -> set[str]:
     return emph
 
 
+def clamp_visual_lead_for_cuts(
+    raw_start_s: float,
+    visual_lead_s: float,
+    cut_timestamps_s: list[float] | None,
+) -> float:
+    """Apply -80ms beat anticipation lead unless it would bleed across a hard B-roll cut boundary."""
+    anticipated = max(0.0, raw_start_s - visual_lead_s)
+    if not cut_timestamps_s:
+        return anticipated
+    for cut_s in cut_timestamps_s:
+        if anticipated < cut_s <= raw_start_s:
+            return max(0.0, cut_s)
+    return anticipated
+
+
+def compute_dynamic_caption_contrast_params(
+    bg_luma_0_255: float,
+    *,
+    is_freedom: bool = False,
+) -> dict[str, Any]:
+    """Scale caption scrim alpha, drop-shadow alpha, and stroke width dynamically from local background luminance."""
+    luma_norm = max(0.0, min(1.0, bg_luma_0_255 / 255.0))
+    # Brighter scenes get stronger scrim + drop-shadow + stroke so text stays crisp across rapid B-roll cuts
+    base_scrim = 108 if is_freedom else 155
+    scrim_alpha = int(round(base_scrim + luma_norm * 78))
+    shadow_alpha = int(round(170 + luma_norm * 75))
+    stroke_scale = round(1.0 + luma_norm * 0.45, 2)
+    return {
+        "scrim_alpha": min(230, scrim_alpha),
+        "shadow_alpha": min(245, shadow_alpha),
+        "stroke_scale": stroke_scale,
+    }
+
+
+def _integrate_caption_film_grain(rgba_img: Any, *, seed: int = 0, grain_sigma: float = 4.5) -> Any:
+    """Subtle optical softening + alpha-masked 35mm monochrome grain so captions sit inside the film stock."""
+    import numpy as np
+    from PIL import Image, ImageFilter  # type: ignore[import-untyped]
+
+    softened = rgba_img.filter(ImageFilter.GaussianBlur(radius=0.32))
+    arr = np.asarray(softened, dtype=np.float32).copy()
+    alpha_mask = arr[..., 3] > 24.0
+    if np.any(alpha_mask):
+        rng = np.random.default_rng(seed + 1337)
+        noise = rng.normal(0.0, grain_sigma, size=arr[..., 0].shape).astype(np.float32)
+        for ch in range(3):
+            arr[..., ch] = np.where(alpha_mask, np.clip(arr[..., ch] + noise, 0.0, 255.0), arr[..., ch])
+    return Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+
+
 def render_caption_overlay_pngs(
     events: list[CaptionEvent],
     style: CaptionStyleSpec,
@@ -326,6 +377,9 @@ def render_caption_overlay_pngs(
     height: int,
     output_dir: Path,
     emphasis_words: set[str] | None = None,
+    cut_timestamps_s: list[float] | None = None,
+    bg_luma_by_event: list[float] | None = None,
+    film_integrate: bool = True,
 ) -> list[tuple[Path, float, float]]:
     """Render word-highlighted kinetic safe-zone RGBA caption PNG overlays via Pillow."""
     try:
@@ -394,23 +448,25 @@ def render_caption_overlay_pngs(
         else:
             render_words = display_words
 
-        # Build per-word time slices with -80ms visual lead consistently applied to both start & chunk end
+        # Build per-word time slices with cut-aware -80ms visual lead (clamped at B-roll cut boundaries!)
         slices: list[tuple[int, float, float]] = []
         chunk_end_s = max(0.04, ev.end_ms / 1000.0 - visual_lead_s)
         if ev.words and len(ev.words) == len(display_words):
             for wi in range(0, len(ev.words), step_size):
-                w_start = max(0.0, ev.words[wi].start_ms / 1000.0 - visual_lead_s)
+                raw_ws = ev.words[wi].start_ms / 1000.0
+                w_start = clamp_visual_lead_for_cuts(raw_ws, visual_lead_s, cut_timestamps_s)
                 end_slot = min(wi + step_size - 1, len(ev.words) - 1)
                 w_end = max(w_start + 0.04, ev.words[end_slot].end_ms / 1000.0 - visual_lead_s)
                 if wi + step_size < len(ev.words):
-                    next_s = max(0.0, ev.words[wi + step_size].start_ms / 1000.0 - visual_lead_s)
+                    next_raw = ev.words[wi + step_size].start_ms / 1000.0
+                    next_s = clamp_visual_lead_for_cuts(next_raw, visual_lead_s, cut_timestamps_s)
                     w_end = max(w_end, min(next_s, chunk_end_s))
                 else:
                     w_end = max(w_end, chunk_end_s)
                 if w_end > w_start + 0.02:
                     slices.append((wi, w_start, w_end))
         if not slices:
-            s0 = max(0.0, ev.start_ms / 1000.0 - visual_lead_s)
+            s0 = clamp_visual_lead_for_cuts(ev.start_ms / 1000.0, visual_lead_s, cut_timestamps_s)
             slices = [(0, s0, max(s0 + 0.04, chunk_end_s))]
 
         # Measure full line width & wrap to 2 lines if wider than safe_w
@@ -448,8 +504,16 @@ def render_caption_overlay_pngs(
             bx0 = max(margin_l, (width - max_line_w) // 2)
             by0 = y_center - block_h // 2
 
-            # Freedom Charter uses a refined translucent cinema scrim instead of a clunky solid box
-            bg_alpha = 115 if is_freedom else 168
+            # Dynamic luminance-aware scrim & stroke so text stays legible across bright or dark B-roll cuts
+            ev_luma = (
+                bg_luma_by_event[ev_idx]
+                if bg_luma_by_event and ev_idx < len(bg_luma_by_event)
+                else (60.0 if is_freedom else 90.0)
+            )
+            dyn = compute_dynamic_caption_contrast_params(ev_luma, is_freedom=is_freedom)
+            bg_alpha = dyn["scrim_alpha"]
+            shadow_alpha = dyn["shadow_alpha"]
+            eff_stroke_w = max(2, int(round(stroke_w * dyn["stroke_scale"])))
             draw.rounded_rectangle(
                 [bx0 - pad_x, by0 - pad_y, bx0 + max_line_w + pad_x, by0 + block_h + pad_y],
                 radius=max(8, int(round(14 * scale))),
@@ -473,20 +537,22 @@ def render_caption_overlay_pngs(
                         (cx + shadow_off, cy + y_nudge + shadow_off),
                         render_words[wi],
                         font=use_font,
-                        fill=(0, 0, 0, 185),
-                        stroke_width=stroke_w,
-                        stroke_fill=(0, 0, 0, 185),
+                        fill=(0, 0, 0, shadow_alpha),
+                        stroke_width=eff_stroke_w,
+                        stroke_fill=(0, 0, 0, shadow_alpha),
                     )
                     draw.text(
                         (cx, cy + y_nudge),
                         render_words[wi],
                         font=use_font,
                         fill=fill_col,
-                        stroke_width=stroke_w,
+                        stroke_width=eff_stroke_w,
                         stroke_fill=(8, 8, 10, 255),
                     )
                     cx += word_widths[wi] + space_w
 
+            if film_integrate:
+                img = _integrate_caption_film_grain(img, seed=ov_idx)
             png_path = output_dir / f"cap_{ov_idx:03d}.png"
             img.save(png_path)
             overlays.append((png_path, s_sec, e_sec))
@@ -704,12 +770,15 @@ class Stage6CaptionsAudioService:
                     vf_parts.append(f"ass=filename='{_escape_ffmpeg_path(ass_path)}'")
                     caption_burn_mode = "libass"
                 else:
+                    cut_ts_s = [c.timeline_in_ms / 1000.0 for c in upstream_tl.clips[1:] if c.timeline_in_ms > 0]
                     overlay_pngs = render_caption_overlay_pngs(
                         caption_events,
                         style,
                         width=upstream_tl.width,
                         height=upstream_tl.height,
                         output_dir=tmp_dir / "caption_pngs",
+                        cut_timestamps_s=cut_ts_s,
+                        film_integrate=True,
                     )
                     caption_burn_mode = "pillow_overlay" if overlay_pngs else "ass_sidecar_only"
 
@@ -727,7 +796,7 @@ class Stage6CaptionsAudioService:
                 beat_ts: list[float] = []
                 if effect_id == "punchline_zoom_hits":
                     try:
-                        m_local = self.storage.materialize_uri(manifest.master_audio_uri, cache_dir)
+                        m_local = self.storage.materialize_uri(manifest.master_uri, cache_dir)
                         beat_ts = extract_audio_beat_times_s(
                             m_local,
                             start_ms=upstream_tl.window_start_ms,
@@ -781,6 +850,7 @@ class Stage6CaptionsAudioService:
                 audio_fade_in_ms=resolved_fade_in,
                 audio_fade_out_ms=resolved_fade_out,
                 add_cut_sfx=False,
+                target_lufs=-14.0,
             )
             measured_lufs = measure_integrated_lufs(clean_mp4)
             exposure_audit = audit_final_render_exposure(clean_mp4)
@@ -805,6 +875,7 @@ class Stage6CaptionsAudioService:
                     audio_fade_in_ms=resolved_fade_in,
                     audio_fade_out_ms=resolved_fade_out,
                     add_cut_sfx=True,
+                    target_lufs=-14.0,
                 )
                 final_sfx_uri = self.storage.upload_file(
                     sfx_mp4, bucket, f"{prefix}/final_sfx.mp4"

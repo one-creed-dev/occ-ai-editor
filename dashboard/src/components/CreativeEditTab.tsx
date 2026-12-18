@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Cloud,
@@ -8,7 +8,6 @@ import {
   Film,
   Layers,
   Loader2,
-  Play,
   RefreshCw,
   Scissors,
   Sparkles,
@@ -42,39 +41,27 @@ const CATEGORY_LABELS: Record<string, string> = {
   genai_opt_in: "Opt-In GenAI",
 };
 
-function ConceptExamplePlayer({
+function ConceptSnippetPlayer({
   videoUrl,
-  jumpSeconds,
+  durationBadge,
   label,
 }: {
   videoUrl: string;
-  jumpSeconds?: number;
+  durationBadge: string;
   label: string;
 }) {
-  const ref = useRef<HTMLVideoElement | null>(null);
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[10px] font-mono text-zinc-400 truncate">{label}</span>
-        {typeof jumpSeconds === "number" && jumpSeconds > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              if (ref.current) {
-                ref.current.currentTime = Math.max(0, jumpSeconds - 0.35);
-                void ref.current.play();
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-400/25 shrink-0"
-          >
-            <Play className="h-2.5 w-2.5" /> Jump to {jumpSeconds.toFixed(1)}s
-          </button>
-        )}
+        <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200 shrink-0">
+          {durationBadge} · loops
+        </span>
       </div>
       <video
-        ref={ref}
         src={videoUrl}
         controls
+        loop
         playsInline
         preload="metadata"
         className="w-full max-h-56 rounded-lg border border-zinc-800 bg-black object-contain"
@@ -305,7 +292,7 @@ export function CreativeEditTab({
               const isolatedUrl = mediaUrl(c.demo_plan?.rendered_video_url);
               const isolatedSheet = mediaUrl(c.demo_plan?.transition_contact_sheet_url);
               const liveEx = c.live_examples[0];
-              const liveUrl = mediaUrl(liveEx?.rendered_video_url);
+              const snippetUrl = mediaUrl(liveEx?.snippet_url || liveEx?.rendered_video_url);
               const firstTs = liveEx?.timestamps?.[0];
               const isDemoBusy = demoLoadingTool === c.tool;
 
@@ -388,9 +375,9 @@ export function CreativeEditTab({
                           ) : null}
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <ConceptExamplePlayer
+                          <ConceptSnippetPlayer
                             videoUrl={isolatedUrl}
-                            jumpSeconds={c.demo_plan?.cut_timestamps_s?.[0]}
+                            durationBadge="4.2s isolated demo"
                             label="Isolated Demo MP4"
                           />
                           {isolatedSheet && (
@@ -407,28 +394,27 @@ export function CreativeEditTab({
                           )}
                         </div>
                       </div>
-                    ) : liveUrl && liveEx ? (
+                    ) : snippetUrl && liveEx ? (
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
                           <span className="text-cyan-300 font-semibold">
-                            Live Example in {liveEx.plan_id} ({liveEx.style_name})
+                            Focused Micro-Clip ({liveEx.snippet_start_s?.toFixed(1) ?? "0.0"}s → {liveEx.snippet_end_s?.toFixed(1) ?? "2.5"}s from {liveEx.plan_id})
                           </span>
                           <div className="flex flex-wrap gap-1">
-                            {liveEx.timestamps.map((ts, idx) => (
+                            {liveEx.timestamps.slice(0, 2).map((ts, idx) => (
                               <span
                                 key={idx}
                                 className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
                               >
-                                {ts.start_s.toFixed(1)}s–{ts.end_s.toFixed(1)}s
-                                {ts.clips[0] ? ` · ${ts.clips[0]}` : ""}
+                                {ts.clips[0] ? ts.clips[0] : `${ts.start_s.toFixed(1)}s`}
                               </span>
                             ))}
                           </div>
                         </div>
-                        <ConceptExamplePlayer
-                          videoUrl={liveUrl}
-                          jumpSeconds={firstTs?.start_s}
-                          label={firstTs?.rationale || `Example from ${liveEx.plan_id}`}
+                        <ConceptSnippetPlayer
+                          videoUrl={snippetUrl}
+                          durationBadge={`${(liveEx.snippet_duration_s ?? 2.4).toFixed(1)}s clip`}
+                          label={firstTs?.rationale || `Trimmed strictly to ${c.label}`}
                         />
                       </div>
                     ) : c.demo_plan ? (
@@ -586,7 +572,7 @@ export function CreativeEditTab({
         {modeTab === "davinci" ? (
           <form onSubmit={handleImportDavinci} className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
             <p className="text-xs text-zinc-300">
-              In DaVinci Resolve: <span className="font-mono text-amber-300">File → Export → Timeline... → FCPXML 1.10 (.fcpxml)</span>. Upload it here — we auto-link every clip straight to your raw 4K masters in <span className="font-mono">gs://occ-raw-footage</span>!
+              In DaVinci Resolve: <span className="font-mono text-amber-300">File → Export → Timeline... → FCPXML 1.10</span>. DaVinci saves a <span className="font-mono text-zinc-200">.fcpxmld</span> folder — upload the <span className="font-mono text-amber-300">Info.fcpxml</span> file inside it and we auto-link every Sony clip straight to your raw 4K masters in <span className="font-mono">gs://occ-raw-footage</span>!
             </p>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <label className="inline-flex items-center gap-2 rounded-xl border border-dashed border-zinc-700 bg-zinc-900 px-4 py-2 text-xs text-zinc-200 hover:border-amber-400 cursor-pointer shrink-0">

@@ -476,8 +476,9 @@ class CreativeEditCaptain:
         catalog_clips: list[FootageCatalogItem],
         clip_id: str | None = None,
     ) -> CreativeEditPlan:
-        """Build an isolated single-concept demo EDL using Tex's real clips to verify one technique at a time."""
-        duration_ms = max(4000, window_end_ms - window_start_ms)
+        """Build a tight 4.2-second isolated single-concept demo EDL using Tex's real clips."""
+        # Always keep isolated concept demos tight & punchy (~4.2s) so Alex sees ONLY the technique!
+        duration_ms = min(4200, max(3000, window_end_ms - window_start_ms))
         by_id = {c.clip_id: c for c in catalog_clips}
 
         # Pick clean, atmospheric B-roll clips from the archive (respecting explicit clip_id if supplied)
@@ -507,14 +508,13 @@ class CreativeEditCaptain:
             if all(p.clip_id != c.clip_id for p in picks):
                 picks.append(c)
 
-        t1 = min(2000, max(600, duration_ms // 6))
-        t2 = min(duration_ms - 2200, max(t1 + 3200, duration_ms // 2))
+        t1 = 900
+        t2 = 2400
         raw_events: list[CreativeEditEvent] = []
 
         if picks:
             c0 = picks[0]
             c1 = picks[1 % len(picks)]
-            c2 = picks[2 % len(picks)]
 
             if tool == "broll_cutaway":
                 raw_events = [
@@ -522,22 +522,11 @@ class CreativeEditCaptain:
                         event_id="demo_01",
                         tool="broll_cutaway",
                         timeline_start_ms=t1,
-                        timeline_end_ms=min(duration_ms - 200, t1 + 1800),
+                        timeline_end_ms=t1 + 1800,
                         clip_ids=[c0.clip_id],
                         clip_filenames=[c0.filename],
                         clip_in_ms=400,
-                        rationale=f"Concept demo: clean B-roll cutaway ({c0.filename}).",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_02",
-                        tool="broll_cutaway",
-                        timeline_start_ms=t2,
-                        timeline_end_ms=min(duration_ms - 200, t2 + 1800),
-                        clip_ids=[c1.clip_id],
-                        clip_filenames=[c1.filename],
-                        clip_in_ms=400,
-                        rationale=f"Concept demo: second B-roll cutaway ({c1.filename}).",
+                        rationale=f"Focused 4.2s demo: clean B-roll cutaway ({c0.filename}).",
                         source="ai_director",
                     ),
                 ]
@@ -549,24 +538,12 @@ class CreativeEditCaptain:
                         event_id="demo_01",
                         tool="rapid_flicker_burst",
                         timeline_start_ms=t1,
-                        timeline_end_ms=min(duration_ms - 200, t1 + 950),
+                        timeline_end_ms=t1 + 1200,
                         clip_ids=burst_ids,
                         clip_filenames=burst_files,
                         clip_in_ms=300,
                         params={"frames_per_shot": 3},
-                        rationale="Concept demo: 3-frame rhythmic archive flicker burst.",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_02",
-                        tool="rapid_flicker_burst",
-                        timeline_start_ms=t2,
-                        timeline_end_ms=min(duration_ms - 200, t2 + 950),
-                        clip_ids=list(reversed(burst_ids)),
-                        clip_filenames=list(reversed(burst_files)),
-                        clip_in_ms=600,
-                        params={"frames_per_shot": 2},
-                        rationale="Concept demo: tighter 2-frame archive flicker burst.",
+                        rationale="Focused 4.2s demo: 3-frame rhythmic archive flicker burst.",
                         source="ai_director",
                     ),
                 ]
@@ -575,25 +552,13 @@ class CreativeEditCaptain:
                     CreativeEditEvent(
                         event_id="demo_01",
                         tool="behind_tex_matte_broll",
-                        timeline_start_ms=t1,
-                        timeline_end_ms=min(duration_ms - 200, t1 + 2600),
+                        timeline_start_ms=700,
+                        timeline_end_ms=3400,
                         clip_ids=[c0.clip_id],
                         clip_filenames=[c0.filename],
                         clip_in_ms=400,
-                        params={"double_exposure_mix": 0.24},
-                        rationale=f"Concept demo: archival B-roll behind/through Tex ({c0.filename}).",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_02",
-                        tool="behind_tex_matte_broll",
-                        timeline_start_ms=t2,
-                        timeline_end_ms=min(duration_ms - 200, t2 + 2600),
-                        clip_ids=[c1.clip_id],
-                        clip_filenames=[c1.filename],
-                        clip_in_ms=400,
-                        params={"double_exposure_mix": 0.30},
-                        rationale=f"Concept demo: stronger double-exposure behind Tex ({c1.filename}).",
+                        params={"double_exposure_mix": 0.26},
+                        rationale=f"Focused 4.2s demo: archival B-roll behind/through Tex ({c0.filename}).",
                         source="ai_director",
                     ),
                 ]
@@ -602,38 +567,23 @@ class CreativeEditCaptain:
                     CreativeEditEvent(
                         event_id="demo_01",
                         tool="archival_4x3_inset",
-                        timeline_start_ms=t1,
-                        timeline_end_ms=min(duration_ms - 200, t1 + 2200),
+                        timeline_start_ms=700,
+                        timeline_end_ms=3300,
                         clip_ids=[c0.clip_id],
                         clip_filenames=[c0.filename],
                         clip_in_ms=400,
                         params={"width_frac": 0.58, "y_center_frac": 0.66},
-                        rationale=f"Concept demo: lower-chest 4:3 archival inset ({c0.filename}).",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_02",
-                        tool="archival_4x3_inset",
-                        timeline_start_ms=t2,
-                        timeline_end_ms=min(duration_ms - 200, t2 + 2200),
-                        clip_ids=[c1.clip_id],
-                        clip_filenames=[c1.filename],
-                        clip_in_ms=400,
-                        params={"width_frac": 0.58, "y_center_frac": 0.66},
-                        rationale=f"Concept demo: second 4:3 archival inset ({c1.filename}).",
+                        rationale=f"Focused 4.2s demo: lower-chest 4:3 archival inset ({c0.filename}).",
                         source="ai_director",
                     ),
                 ]
             elif tool in ("film_flash_cut", "whip_pan_blur"):
-                # Pair clean B-roll inserts with the transition straddling BOTH entry & exit so the transition is unmistakably visible!
-                cut1_end = min(duration_ms - 400, t1 + 1600)
-                cut2_end = min(duration_ms - 400, t2 + 1600)
                 raw_events = [
                     CreativeEditEvent(
                         event_id="demo_base_1",
                         tool="broll_cutaway",
                         timeline_start_ms=t1,
-                        timeline_end_ms=cut1_end,
+                        timeline_end_ms=t2 + 300,
                         clip_ids=[c0.clip_id],
                         clip_filenames=[c0.filename],
                         clip_in_ms=400,
@@ -643,42 +593,24 @@ class CreativeEditCaptain:
                     CreativeEditEvent(
                         event_id="demo_tr_1a",
                         tool=tool,
-                        timeline_start_ms=max(0, t1 - 110),
-                        timeline_end_ms=min(duration_ms, t1 + 110),
+                        timeline_start_ms=t1 - 110,
+                        timeline_end_ms=t1 + 110,
                         params={"direction": "horizontal"},
-                        rationale=f"Concept demo: {tool} entering cutaway.",
+                        rationale=f"Focused 4.2s demo: {tool} entering cutaway.",
                         source="ai_director",
                     ),
                     CreativeEditEvent(
                         event_id="demo_tr_1b",
                         tool=tool,
-                        timeline_start_ms=max(0, cut1_end - 110),
-                        timeline_end_ms=min(duration_ms, cut1_end + 110),
+                        timeline_start_ms=t2 + 190,
+                        timeline_end_ms=t2 + 410,
                         params={"direction": "horizontal"},
-                        rationale=f"Concept demo: {tool} exiting back to Tex.",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_base_2",
-                        tool="broll_cutaway",
-                        timeline_start_ms=t2,
-                        timeline_end_ms=cut2_end,
-                        clip_ids=[c2.clip_id],
-                        clip_filenames=[c2.filename],
-                        clip_in_ms=400,
-                        rationale=f"Second target shot for {tool} demo ({c2.filename}).",
-                        source="ai_director",
-                    ),
-                    CreativeEditEvent(
-                        event_id="demo_tr_2a",
-                        tool=tool,
-                        timeline_start_ms=max(0, t2 - 110),
-                        timeline_end_ms=min(duration_ms, t2 + 110),
-                        params={"direction": "vertical" if tool == "whip_pan_blur" else "horizontal"},
-                        rationale=f"Concept demo: second {tool} transition.",
+                        rationale=f"Focused 4.2s demo: {tool} exiting back to Tex.",
                         source="ai_director",
                     ),
                 ]
+                if c1.clip_id != c0.clip_id:
+                    raw_events[0].clip_ids = [c0.clip_id]
 
         clean_events, cuts_s = self._enforce_plan_guardrails(
             raw_events,
@@ -692,12 +624,12 @@ class CreativeEditCaptain:
             project_id=project_id,
             mode="from_scratch",
             style_name=f"demo:{tool}",
-            brief=f"Isolated technique demo for '{tool}' using Tex's real archive clips.",
-            window_start_ms=window_start_ms,
-            window_end_ms=window_end_ms,
+            brief=f"Focused 4.2s isolated technique demo for '{tool}' using Tex's real clips.",
+            window_start_ms=0,
+            window_end_ms=duration_ms,
             events=clean_events,
             cut_timestamps_s=cuts_s,
-            critic_summary=f"Isolated single-concept demo ready for '{tool}' ({len(clean_events)} events).",
+            critic_summary=f"Focused 4.2s demo ready for '{tool}' ({len(clean_events)} events).",
             model_used="deterministic_concept_demo",
         )
         self.save_plan(plan)

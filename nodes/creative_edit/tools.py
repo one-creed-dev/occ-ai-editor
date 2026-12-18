@@ -319,12 +319,20 @@ def render_creative_edit_plan(
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
     pool = _BrollReaderPool(clip_paths_by_id)
     events: list[CreativeEditEvent] = list(plan.events)
+    max_demo_ms: int | None = None
+    if plan.style_name.startswith("demo:"):
+        planned_dur = plan.window_end_ms - plan.window_start_ms
+        if 1500 <= planned_dur <= 10000:
+            max_demo_ms = planned_dur
 
     try:
         f_idx = 0
         while True:
             ok, bgr = cap_base.read()
             if not ok or bgr is None:
+                break
+            t_ms = int(round((f_idx / max(fps, 1.0)) * 1000.0))
+            if max_demo_ms is not None and t_ms >= max_demo_ms:
                 break
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             if rgb.shape[1] != out_w or rgb.shape[0] != out_h:
@@ -337,7 +345,6 @@ def render_creative_edit_plan(
                     a_gray = cv2.cvtColor(a_bgr, cv2.COLOR_BGR2GRAY)
                     alpha_01 = a_gray.astype(np.float32) / 255.0
 
-            t_ms = int(round((f_idx / max(fps, 1.0)) * 1000.0))
             active = [ev for ev in events if ev.timeline_start_ms <= t_ms < ev.timeline_end_ms]
             # Always composite content layers FIRST, then optical transitions (flash / whip-pan) ON TOP!
             transition_tools = {"film_flash_cut", "whip_pan_blur", "veo_keyframe_bridge_transition"}

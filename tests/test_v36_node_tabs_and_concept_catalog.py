@@ -76,9 +76,56 @@ def test_plan_single_tool_demo_all_programmatic_tools(tmp_path: Path) -> None:
             catalog_clips=clips,
         )
         assert plan.style_name == f"demo:{tool}"
-        assert len(plan.events) >= 2
+        assert plan.window_end_ms - plan.window_start_ms <= 4500
+        assert len(plan.events) >= 1
         tools_used = {ev.tool for ev in plan.events}
         assert tool in tools_used
         # Ensure persisted and loadable
         reloaded = cap.load_plan("test_reel", plan.plan_id)
         assert reloaded.plan_id == plan.plan_id
+
+
+def test_davinci_fcpxml_tcstart_and_secondary_spine_parsing() -> None:
+    from nodes.creative_edit.fcpxml_importer import import_davinci_fcpxml
+
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+    <fcpxml version="1.10">
+      <resources>
+        <format id="r0" frameDuration="1/24s" width="1920" height="1080"/>
+        <asset id="r1" name="C0186.MP4" hasVideo="1">
+          <media-rep kind="original-media" src="file:///Volumes/Untitled/TEX/C0186.MP4"/>
+        </asset>
+        <asset id="r2" name="C0668.MP4" hasVideo="1">
+          <media-rep kind="original-media" src="file:///Volumes/Untitled/TEX/C0668.MP4"/>
+        </asset>
+      </resources>
+      <library><event name="E"><project name="Main edit plus">
+        <sequence format="r0" tcStart="3600/1s" duration="190/1s">
+          <spine>
+            <gap name="Gap" offset="3600/1s" start="3600/1s" duration="190/1s">
+              <clip name="C0186.MP4" lane="3" offset="3600/1s" start="0/1s" duration="5/1s">
+                <video ref="r1" offset="0/1s" duration="5/1s"/>
+              </clip>
+              <spine lane="4" offset="3606/1s">
+                <transition name="Cross Dissolve" offset="0/1s" duration="1/1s"/>
+                <clip name="C0668.MP4" offset="0/1s" start="0/1s" duration="3/1s">
+                  <video ref="r2" offset="0/1s" duration="3/1s"/>
+                </clip>
+              </spine>
+            </gap>
+          </spine>
+        </sequence>
+      </project></event></library>
+    </fcpxml>"""
+
+    clips = [_make_broll_clip("arc_c0186", "C0186.MP4"), _make_broll_clip("arc_c0668", "C0668.MP4")]
+    res = import_davinci_fcpxml(xml_text, clips)
+    assert res.fps == 24.0
+    assert res.duration_ms == 190000
+    assert res.total_video_clips == 2
+    assert res.resolved_count == 2
+    assert res.clips[0].timeline_start_ms == 0
+    assert res.clips[1].timeline_start_ms == 6000
+    assert len(res.transitions) == 1
+    assert res.transitions[0].name == "Cross Dissolve"
+    assert res.transitions[0].timeline_start_ms == 6000

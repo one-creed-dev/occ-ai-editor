@@ -31,6 +31,16 @@ class ImportedTimelineClip(BaseModel):
     matched_raw_uri: str | None = None
     matched_role: str = ""
     is_audio_only: bool = False
+    has_speed_ramp: bool = False
+    has_blend: bool = False
+    has_crop: bool = False
+
+
+class ImportedTransition(BaseModel):
+    name: str
+    lane: int = 0
+    timeline_start_ms: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
 
 
 class DaVinciImportResult(BaseModel):
@@ -40,6 +50,8 @@ class DaVinciImportResult(BaseModel):
     total_video_clips: int = 0
     resolved_count: int = 0
     unresolved_filenames: list[str] = Field(default_factory=list)
+    title_count: int = 0
+    transitions: list[ImportedTransition] = Field(default_factory=list)
     clips: list[ImportedTimelineClip] = Field(default_factory=list)
     events: list[CreativeEditEvent] = Field(default_factory=list)
     cut_timestamps_s: list[float] = Field(default_factory=list)
@@ -120,11 +132,14 @@ def import_davinci_fcpxml(
     if resources is not None:
         for fmt in resources.findall("format"):
             fid = fmt.attrib.get("id", "")
-            fdur = fmt.attrib.get("frameDuration", "")
+            fdur = fmt.attrib.get("frameDuration", "").strip().rstrip("s")
             if fdur:
-                ms = parse_fcpxml_time_ms(fdur)
-                if ms > 0:
-                    formats_fps[fid] = round(1000.0 / ms, 3)
+                try:
+                    frac = Fraction(fdur)
+                    if frac > 0:
+                        formats_fps[fid] = round(float(1 / frac), 3)
+                except Exception:
+                    pass
         for asset in resources.findall("asset"):
             aid = asset.attrib.get("id", "")
             aname = asset.attrib.get("name", "")
@@ -146,16 +161,32 @@ def import_davinci_fcpxml(
     seq_el = root.find(".//sequence")
     fps = 25.0
     seq_dur_ms = 0
+    seq_tc_start_ms = 0
     if seq_el is not None:
         fmt_ref = seq_el.attrib.get("format", "")
         if fmt_ref in formats_fps:
             fps = formats_fps[fmt_ref]
         seq_dur_ms = parse_fcpxml_time_ms(seq_el.attrib.get("duration"))
+        seq_tc_start_ms = parse_fcpxml_time_ms(seq_el.attrib.get("tcStart"))
 
     spine = seq_el.find("spine") if seq_el is not None else root.find(".//spine")
     imported: list[ImportedTimelineClip] = []
+    transitions: list[ImportedTransition] = []
+    title_count = len(root.findall(".//title"))
 
-    def _process_clip_node(node: ET.Element, *, parent_offset_ms: int = 0, parent_start_ms: int = 0) -> None:
+    def _to_rel_ms(abs_ms: int) -> int:
+        if seq_tc_start_ms > 0 and abs_ms >= seq_tc_start_ms:
+            return abs_ms - seq_tc_start_ms
+        return max(0, abs_ms)
+
+    def _process_clip_node(
+        node: ET.Element,
+        *,
+        parent_offset_ms: int = 0,
+        parent_start_ms: int = 0,
+        inherited_lane: int | None = None,
+        in_secondary_spine: bool = False,
+    ) -> None:
         tag = node.tag.lower()
         if tag in ("asset-clip", "clip", "video"):
             ref = node.attrib.get("ref", "")
@@ -168,16 +199,17 @@ def import_davinci_fcpxml(
             if Path(fn).suffix.lower() in {".wav", ".mp3", ".m4a", ".aac", ".flac"}:
                 has_vid = False
 
-            lane = int(node.attrib.get("lane", "0") or 0)
+            lane = int(node.attrib.get("lane", str(inherited_lane or 0)) or 0)
             raw_offset_ms = parse_fcpxml_time_ms(node.attrib.get("offset"))
             dur_ms = parse_fcpxml_time_ms(node.attrib.get("duration"))
             src_in_ms = parse_fcpxml_time_ms(node.attrib.get("start"))
 
-            # Connected clips (lane != 0) inside a primary spine clip are relative to parent start
-            if lane != 0 and parent_start_ms > 0:
-                tl_start_ms = max(0, parent_offset_ms + (raw_offset_ms - parent_start_ms))
+            if in_secondary_spine:
+                tl_start_ms = max(0, _to_rel_ms(parent_offset_ms) + raw_offset_ms)
+            elif lane != 0 and parent_start_ms > 0:
+                tl_start_ms = max(0, _to_rel_ms(parent_offset_ms) + (raw_offset_ms - parent_start_ms))
             else:
-                tl_start_ms = raw_offset_ms
+                tl_start_ms = _to_rel_ms(raw_offset_ms)
             tl_end_ms = tl_start_ms + dur_ms
 
             if has_vid and dur_ms > 0:
@@ -199,18 +231,54 @@ def import_davinci_fcpxml(
                             else (matched.classification if matched else "")
                         ),
                         is_audio_only=False,
+                        has_speed_ramp=node.find("timeMap") is not None,
+                        has_blend=node.find("adjust-blend") is not None,
+                        has_crop=node.find("adjust-crop") is not None,
                     )
                 )
 
             # Inspect nested connected B-roll clips attached to this spine clip
             for child in list(node):
                 if child.tag.lower() in ("asset-clip", "clip", "video") and child.attrib.get("lane"):
-                    _process_clip_node(child, parent_offset_ms=tl_start_ms, parent_start_ms=src_in_ms)
+                    _process_clip_node(child, parent_offset_ms=raw_offset_ms, parent_start_ms=src_in_ms)
+        elif tag == "transition":
+            t_off = parse_fcpxml_time_ms(node.attrib.get("offset"))
+            t_dur = parse_fcpxml_time_ms(node.attrib.get("duration"))
+            abs_t = (
+                max(0, _to_rel_ms(parent_offset_ms) + t_off)
+                if in_secondary_spine
+                else _to_rel_ms(t_off)
+            )
+            transitions.append(
+                ImportedTransition(
+                    name=node.attrib.get("name", "Transition"),
+                    lane=inherited_lane or 0,
+                    timeline_start_ms=abs_t,
+                    duration_ms=t_dur,
+                )
+            )
+        elif tag == "spine":
+            sp_lane = int(node.attrib.get("lane", "0") or 0)
+            sp_off = parse_fcpxml_time_ms(node.attrib.get("offset"))
+            # Resolve secondary spine offset relative to parent gap if needed
+            eff_sp_off = (
+                parent_offset_ms + (sp_off - parent_start_ms)
+                if parent_start_ms > 0 and sp_off >= parent_start_ms
+                else sp_off
+            )
+            for child in list(node):
+                _process_clip_node(
+                    child,
+                    parent_offset_ms=eff_sp_off,
+                    parent_start_ms=0,
+                    inherited_lane=sp_lane,
+                    in_secondary_spine=True,
+                )
         elif tag == "gap":
             g_off = parse_fcpxml_time_ms(node.attrib.get("offset"))
             g_start = parse_fcpxml_time_ms(node.attrib.get("start"))
             for child in list(node):
-                if child.tag.lower() in ("asset-clip", "clip", "video"):
+                if child.tag.lower() in ("asset-clip", "clip", "video", "spine", "transition"):
                     _process_clip_node(child, parent_offset_ms=g_off, parent_start_ms=g_start)
 
     if spine is not None:
@@ -242,7 +310,13 @@ def import_davinci_fcpxml(
                     clip_ids=[ic.matched_clip_id] if ic.matched_clip_id else [],
                     clip_filenames=[ic.filename],
                     clip_in_ms=ic.source_in_ms,
-                    params={"lane": ic.lane, "from_davinci": True},
+                    params={
+                        "lane": ic.lane,
+                        "from_davinci": True,
+                        "has_speed_ramp": ic.has_speed_ramp,
+                        "has_blend": ic.has_blend,
+                        "has_crop": ic.has_crop,
+                    },
                     rationale=f"Imported from DaVinci timeline '{timeline_name}' (lane {ic.lane}).",
                     source="davinci_fcpxml",
                 )
@@ -250,7 +324,7 @@ def import_davinci_fcpxml(
 
     resolved_count = sum(1 for c in imported if c.matched_clip_id is not None)
     notes = [
-        f"Parsed DaVinci FCPXML '{timeline_name}': {len(imported)} video clip(s), {resolved_count}/{len(imported)} matched to GCS catalog.",
+        f"Parsed DaVinci FCPXML '{timeline_name}': {len(imported)} video clip(s) ({resolved_count}/{len(imported)} matched to GCS catalog), {len(transitions)} transition(s), {title_count} title(s).",
     ]
     if unresolved:
         notes.append(f"Unmatched filenames (upload to GCS or swap from catalog): {', '.join(unresolved[:8])}")
@@ -262,6 +336,8 @@ def import_davinci_fcpxml(
         total_video_clips=len(imported),
         resolved_count=resolved_count,
         unresolved_filenames=unresolved,
+        title_count=title_count,
+        transitions=transitions,
         clips=imported,
         events=events,
         cut_timestamps_s=sorted(cut_ts_set),
@@ -276,6 +352,16 @@ def summarize_davinci_for_llm(res: DaVinciImportResult) -> dict[str, Any]:
         "duration_s": round(res.duration_ms / 1000.0, 2),
         "fps": res.fps,
         "resolved_ratio": f"{res.resolved_count}/{res.total_video_clips}",
+        "title_count": res.title_count,
+        "transitions": [
+            {
+                "name": t.name,
+                "lane": t.lane,
+                "t_s": round(t.timeline_start_ms / 1000.0, 2),
+                "dur_s": round(t.duration_ms / 1000.0, 2),
+            }
+            for t in res.transitions[:20]
+        ],
         "cut_timestamps_s": res.cut_timestamps_s[:40],
         "shots": [
             {
@@ -284,6 +370,15 @@ def summarize_davinci_for_llm(res: DaVinciImportResult) -> dict[str, Any]:
                 "lane": c.lane,
                 "role": c.matched_role or "unmatched",
                 "clip_id": c.matched_clip_id,
+                "fx": [
+                    k
+                    for k, on in (
+                        ("speed_ramp", c.has_speed_ramp),
+                        ("blend", c.has_blend),
+                        ("crop", c.has_crop),
+                    )
+                    if on
+                ],
             }
             for c in res.clips[:50]
         ],

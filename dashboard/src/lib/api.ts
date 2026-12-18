@@ -378,6 +378,10 @@ export interface CreativeEditConceptLiveExample {
   style_name: string;
   is_isolated_demo: boolean;
   rendered_video_url?: string | null;
+  snippet_url?: string | null;
+  snippet_start_s?: number;
+  snippet_end_s?: number;
+  snippet_duration_s?: number;
   transition_contact_sheet_url?: string | null;
   critic_score?: number;
   timestamps: {

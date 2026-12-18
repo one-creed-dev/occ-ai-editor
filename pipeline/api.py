@@ -441,12 +441,27 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 matching_events = [ev for ev in p.get("events", []) if ev.get("tool") == tool_id]
                 if not matching_events:
                     continue
+                first_ev = matching_events[0]
+                ev_s = round(int(first_ev.get("timeline_start_ms", 0)) / 1000.0, 2)
+                ev_e = round(int(first_ev.get("timeline_end_ms", 0)) / 1000.0, 2)
+                # Tight 1.8s–3.2s focused snippet centered strictly on the effect (NOT the full 37s reel!)
+                pad = 0.65 if (ev_e - ev_s) < 0.75 else 0.45
+                snip_s = max(0.0, round(ev_s - pad, 2))
+                snip_e = round(max(snip_s + 1.8, min(ev_e + pad, snip_s + 3.2)), 2)
+                snippet_url = (
+                    f"/api/projects/{project_id}/creative-edit/snippet/{p['plan_id']}"
+                    f"?start_s={snip_s:.2f}&end_s={snip_e:.2f}"
+                )
                 live_examples.append(
                     {
                         "plan_id": p["plan_id"],
                         "style_name": p["style_name"],
                         "is_isolated_demo": p.get("style_name") == f"demo:{tool_id}",
                         "rendered_video_url": p.get("rendered_video_url"),
+                        "snippet_url": snippet_url,
+                        "snippet_start_s": snip_s,
+                        "snippet_end_s": snip_e,
+                        "snippet_duration_s": round(snip_e - snip_s, 2),
                         "transition_contact_sheet_url": p.get("transition_contact_sheet_url"),
                         "critic_score": p.get("critic_score"),
                         "timestamps": [
@@ -498,6 +513,78 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             "brain_rules": rules,
             "proposals": proposals,
         }
+
+    @app.get("/api/projects/{project_id}/creative-edit/snippet/{plan_id}")
+    def stream_creative_edit_snippet(
+        project_id: str,
+        plan_id: str,
+        start_s: float = 0.0,
+        end_s: float = 2.5,
+    ) -> FileResponse:
+        """Serve a cached 2-3s looping micro-clip trimmed strictly around a single editing technique."""
+        import subprocess
+
+        if "/" in project_id or ".." in project_id or "/" in plan_id or ".." in plan_id:
+            raise HTTPException(status_code=400, detail="Invalid snippet path.")
+        s = max(0.0, round(float(start_s), 2))
+        e = round(max(s + 1.0, min(float(end_s), s + 4.5)), 2)
+        dur = round(e - s, 2)
+
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        snip_dir = cache_dir / "concept_snippets"
+        snip_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = snip_dir / f"{project_id}_{plan_id}_{int(round(s * 1000))}_{int(round(e * 1000))}.mp4"
+        if out_mp4.exists() and out_mp4.stat().st_size > 1024:
+            return FileResponse(path=out_mp4, media_type="video/mp4")
+
+        orch = get_orch()
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        try:
+            plan = cap.load_plan(project_id, plan_id)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found.") from exc
+        if not plan.rendered_video_uri:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' has no rendered video yet.")
+
+        src_local = orch.storage.materialize_uri(plan.rendered_video_uri, cache_dir)
+        tmp_out = out_mp4.with_suffix(".tmp.mp4")
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{s:.3f}",
+                "-i",
+                str(src_local),
+                "-t",
+                f"{dur:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "21",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Snippet trim failed: {proc.stderr.strip()}")
+        tmp_out.replace(out_mp4)
+        return FileResponse(path=out_mp4, media_type="video/mp4")
 
     @app.post("/api/projects/{project_id}/creative-edit/demo-tool")
     def create_and_dispatch_tool_demo(project_id: str, body: dict[str, Any]) -> dict[str, Any]:

@@ -27,6 +27,7 @@ interface DagRecipeBarProps {
   onCompose: (payload: ComposePayload, statusLabel: string) => Promise<void>;
   dagEvidence?: DagEvidenceResponse | null;
   onOpenEvidence?: () => void;
+  onOpenNodeWorkspace?: (nodeId: string) => void;
 }
 
 export function DagRecipeBar({
@@ -40,6 +41,7 @@ export function DagRecipeBar({
   onCompose,
   dagEvidence,
   onOpenEvidence,
+  onOpenNodeWorkspace,
 }: DagRecipeBarProps) {
   const activeS3 = (project.stages.stage3_rough || []).find(
     (s) => s.version === project.head.active_versions.stage3_rough
@@ -90,11 +92,13 @@ export function DagRecipeBar({
               <React.Fragment key={node.id}>
                 <button
                   type="button"
+                  title={`Open dedicated ${node.num}. ${node.label} Captain tab`}
                   onClick={() => {
-                    if (node.focusKey) onFocusNode(node.focusKey);
-                    if (node.scrollToId) {
-                      document.getElementById(node.scrollToId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    if (onOpenNodeWorkspace) {
+                      onOpenNodeWorkspace(node.id);
+                      return;
                     }
+                    if (node.focusKey) onFocusNode(node.focusKey);
                   }}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
                     isFocused

@@ -33,6 +33,7 @@ export interface SongManifest {
   sections: { label: string; start_ms: number; end_ms: number }[];
   reel_windows: ReelWindow[];
   lines: { line_id: string; text: string; start_ms: number; end_ms: number }[];
+  drama_map?: SongDramaMap | null;
 }
 
 export interface RichCatalogProfile {
@@ -370,6 +371,44 @@ export interface CreativeEditPlansResponse {
   plans: CreativeEditPlan[];
   styles: Record<string, { label: string; description: string; default_search: string }>;
   tools: { tool: string; kind: string; description: string; max_duration_s?: number }[];
+}
+
+export interface CreativeEditConceptLiveExample {
+  plan_id: string;
+  style_name: string;
+  is_isolated_demo: boolean;
+  rendered_video_url?: string | null;
+  transition_contact_sheet_url?: string | null;
+  critic_score?: number;
+  timestamps: {
+    start_s: number;
+    end_s: number;
+    clips: string[];
+    rationale: string;
+  }[];
+}
+
+export interface CreativeEditConceptItem {
+  tool: string;
+  label: string;
+  category: string;
+  kind: "programmatic" | "genai_opt_in";
+  supports_demo: boolean;
+  max_duration_s?: number;
+  description: string;
+  best_used_for: string;
+  default_params?: Record<string, unknown>;
+  demo_plan?: CreativeEditPlan | null;
+  live_examples: CreativeEditConceptLiveExample[];
+}
+
+export interface CreativeEditCatalogResponse {
+  project_id: string;
+  concepts: CreativeEditConceptItem[];
+  camera_rhythm_effects: EffectRecipeItem[];
+  reference_concepts: BrainSummary["references"];
+  brain_rules: BrainRule[];
+  proposals: ProcessImprovementProposal[];
 }
 
 export interface ProcessImprovementProposal {
@@ -992,6 +1031,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId || "little_history_reel_3", persist_proposals: true }),
     }),
+  getSongDramaMap: (songId: string) =>
+    apiFetch<{ song_id: string; title: string; has_drama_map: boolean; drama_map: SongDramaMap | null }>(
+      `/api/songs/${encodeURIComponent(songId)}/drama-map`
+    ),
   computeSongDramaMap: (
     songId: string,
     payload?: { privacy_mode?: "vertex_private" | "acoustic_only"; force?: boolean }
@@ -1002,6 +1045,16 @@ export const api = {
     ),
   listCreativeEditPlans: (projectId: string) =>
     apiFetch<CreativeEditPlansResponse>(`/api/projects/${encodeURIComponent(projectId)}/creative-edit/plans`),
+  creativeEditCatalog: (projectId: string) =>
+    apiFetch<CreativeEditCatalogResponse>(`/api/projects/${encodeURIComponent(projectId)}/creative-edit/catalog`),
+  demoCreativeEditTool: (
+    projectId: string,
+    payload: { tool: string; clip_id?: string | null; dispatch_cloud?: boolean; target_height?: number }
+  ) =>
+    apiFetch<{ plan: CreativeEditPlan; tool: string; dispatched: boolean; region: string; output: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/creative-edit/demo-tool`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   createCreativeEditPlan: (
     projectId: string,
     payload: { style_name: string; brief?: string; allow_genai?: boolean }

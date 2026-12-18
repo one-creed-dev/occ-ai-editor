@@ -356,6 +356,20 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/songs/{song_id}/drama-map")
+    def get_song_drama_map(song_id: str) -> dict[str, Any]:
+        """Read persisted SongDramaMap for a track (instant, 0 compute)."""
+        try:
+            manifest = get_orch().stage1.load_manifest(song_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Song '{song_id}' not found.") from exc
+        return {
+            "song_id": song_id,
+            "title": manifest.title,
+            "has_drama_map": manifest.drama_map is not None,
+            "drama_map": manifest.drama_map.model_dump(mode="json") if manifest.drama_map else None,
+        }
+
     @app.post("/api/songs/{song_id}/drama-map")
     def compute_song_drama_map(song_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run Node 1 (`song_intel`): local DSP beat/dropout anatomy + optional private Vertex Pro phrasing."""
@@ -401,6 +415,147 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         return {
             "styles": CREATIVE_EDIT_STYLES,
             "tools": STARTER_TOOL_CATALOG,
+        }
+
+    @app.get("/api/projects/{project_id}/creative-edit/catalog")
+    def get_project_creative_edit_catalog(project_id: str) -> dict[str, Any]:
+        """Full visual Concept & Technique Catalog for Node 5: tools, isolated demos, live plan examples, camera effects & Brain edit refs."""
+        orch = get_orch()
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        plans = cap.list_plans(project_id)
+        decorated_plans = [_decorate_edit_plan(p) for p in plans]
+
+        concepts: list[dict[str, Any]] = []
+        for entry in STARTER_TOOL_CATALOG:
+            tool_id = str(entry["tool"])
+            # Latest isolated demo plan specifically for this tool
+            demo_plan = next(
+                (p for p in decorated_plans if p.get("style_name") == f"demo:{tool_id}"),
+                None,
+            )
+            # Live examples from any rendered plan that actually used this tool
+            live_examples: list[dict[str, Any]] = []
+            for p in decorated_plans:
+                if not p.get("rendered_video_url"):
+                    continue
+                matching_events = [ev for ev in p.get("events", []) if ev.get("tool") == tool_id]
+                if not matching_events:
+                    continue
+                live_examples.append(
+                    {
+                        "plan_id": p["plan_id"],
+                        "style_name": p["style_name"],
+                        "is_isolated_demo": p.get("style_name") == f"demo:{tool_id}",
+                        "rendered_video_url": p.get("rendered_video_url"),
+                        "transition_contact_sheet_url": p.get("transition_contact_sheet_url"),
+                        "critic_score": p.get("critic_score"),
+                        "timestamps": [
+                            {
+                                "start_s": round(int(ev.get("timeline_start_ms", 0)) / 1000.0, 2),
+                                "end_s": round(int(ev.get("timeline_end_ms", 0)) / 1000.0, 2),
+                                "clips": ev.get("clip_filenames") or [],
+                                "rationale": ev.get("rationale") or "",
+                            }
+                            for ev in matching_events[:4]
+                        ],
+                    }
+                )
+            concepts.append(
+                {
+                    **entry,
+                    "demo_plan": demo_plan,
+                    "live_examples": live_examples[:3],
+                }
+            )
+
+        fx_svc = EffectsLibraryService(cfg, storage=orch.storage)
+        camera_effects = [e.model_dump(mode="json") for e in fx_svc.list_effects()]
+
+        brain_summary = orch.brain.get_summary()
+        ref_concepts = [
+            {
+                **r,
+                "asset_url": uri_to_media_url(r.get("asset_uri")),
+            }
+            for r in brain_summary.get("references", [])
+            if str(r.get("category", "")).lower()
+            in ("edit_rhythm", "pacing", "editing", "transitions", "music_video", "camera_motion")
+        ]
+        rules = [
+            r.model_dump(mode="json")
+            for r in orch.brain.list_node_rules(node_id="creative_edit", project_id=project_id)
+        ]
+        proposals = [
+            p.model_dump(mode="json")
+            for p in orch.brain.list_process_proposals(from_node="creative_edit", limit=15)
+        ]
+
+        return {
+            "project_id": project_id,
+            "concepts": concepts,
+            "camera_rhythm_effects": camera_effects,
+            "reference_concepts": ref_concepts,
+            "brain_rules": rules,
+            "proposals": proposals,
+        }
+
+    @app.post("/api/projects/{project_id}/creative-edit/demo-tool")
+    def create_and_dispatch_tool_demo(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Author an isolated single-concept demo plan using Tex's real clips and optionally dispatch to Cloud Run."""
+        import subprocess
+
+        tool = str(body.get("tool") or "").strip()
+        valid_tools = {str(t["tool"]) for t in STARTER_TOOL_CATALOG}
+        if tool not in valid_tools:
+            raise HTTPException(status_code=400, detail=f"Unknown tool '{tool}'. Valid: {sorted(valid_tools)}")
+
+        orch = get_orch()
+        head = orch.versioning.get_head(project_id)
+        if head is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+
+        clips = orch.stage2.list_clips()
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        plan = cap.plan_single_tool_demo(
+            project_id=project_id,
+            tool=tool,  # type: ignore[arg-type]
+            window_start_ms=head.window_start_ms,
+            window_end_ms=head.window_end_ms,
+            catalog_clips=clips,
+            clip_id=str(body.get("clip_id")) if body.get("clip_id") else None,
+        )
+
+        dispatch_cloud = bool(body.get("dispatch_cloud", True))
+        target_height = int(body.get("target_height", 720))
+        dispatched = False
+        dispatch_output = ""
+        if dispatch_cloud:
+            env_arg = f"OCC_EDIT_PROJECT_ID={project_id},OCC_EDIT_PLAN_ID={plan.plan_id},OCC_EDIT_HEIGHT={target_height}"
+            cmd = [
+                "gcloud",
+                "run",
+                "jobs",
+                "execute",
+                "occ-creative-edit-worker",
+                "--account=96apowell@gmail.com",
+                f"--project={cfg.gcp_project_id}",
+                "--region=europe-west2",
+                "--async",
+                f"--update-env-vars={env_arg}",
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                dispatched = proc.returncode == 0
+                dispatch_output = (proc.stdout + "\n" + proc.stderr).strip()
+            except Exception as exc:
+                dispatch_output = str(exc)
+
+        return {
+            "plan": _decorate_edit_plan(plan),
+            "tool": tool,
+            "dispatched": dispatched,
+            "region": "europe-west2",
+            "output": dispatch_output,
         }
 
     @app.get("/api/projects/{project_id}/creative-edit/plans")

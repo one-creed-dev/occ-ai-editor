@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Film, Brain, GitBranch, Plus, Sparkles, Loader2, X, Download } from "lucide-react";
+import { Clapperboard, Layers, Brain, GitBranch, Plus, Sparkles, Loader2, X, Download, Scissors, ArrowRight } from "lucide-react";
 import {
   api,
   BrainSummary,
@@ -18,13 +18,13 @@ import {
 import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
-import { CreativeEditWorkbench } from "@/components/CreativeEditWorkbench";
+import { NodeCaptainHub, NodeWorkspaceId } from "@/components/NodeCaptainHub";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
-import { CatalogueTab } from "@/components/CatalogueTab";
 import { BrainTab } from "@/components/BrainTab";
 
 export default function StudioPage() {
-  const [tab, setTab] = useState<"studio" | "evidence" | "catalogue" | "brain">("studio");
+  const [tab, setTab] = useState<"studio" | "nodes" | "evidence" | "brain">("studio");
+  const [activeNodeWorkspace, setActiveNodeWorkspace] = useState<NodeWorkspaceId>("creative_edit");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exportBanner, setExportBanner] = useState<{ url: string; label: string } | null>(null);
@@ -285,6 +285,28 @@ export default function StudioPage() {
     return res.event;
   };
 
+  const handleApplyCameraEffect = async (fx: EffectRecipeItem) => {
+    if (!projectDetail) return;
+    setError(null);
+    setComposingLabel(`Applying effect: ${fx.label}...`);
+    setJobProgressPct(35);
+    try {
+      const updated = await api.applyEffect(projectDetail.head.project_id, fx.effect_id);
+      setProjectDetail(updated);
+      await refreshProjectAndPreviews(projectDetail.head.project_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply effect");
+    } finally {
+      setComposingLabel(null);
+      setJobProgressPct(0);
+    }
+  };
+
+  const openNodeWorkspace = (nodeId: string) => {
+    setActiveNodeWorkspace(nodeId as NodeWorkspaceId);
+    setTab("nodes");
+  };
+
   const handleLogClipNote = async (clipId: string, filename: string, note: string) => {
     const res = await api.submitFeedback({
       project_id: selectedProjectId || "tex_green_screen_01",
@@ -329,7 +351,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v3.5 · 9 Captains · Song Intel · Creative Edit &amp; DaVinci Polish · OCC Brain v{brain?.profile.version ?? 1}
+                v3.6 · 9 Captain Workspaces · Concept Catalog &amp; DaVinci Polish · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -337,8 +359,8 @@ export default function StudioPage() {
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
             {[
               { id: "studio", label: "Review Studio", icon: Clapperboard },
+              { id: "nodes", label: "Node Workspaces (9)", icon: Layers },
               { id: "evidence", label: "DAG & Evidence", icon: GitBranch },
-              { id: "catalogue", label: "Catalogue & Takes", icon: Film },
               { id: "brain", label: "OCC Brain", icon: Brain },
             ].map((item) => {
               const Icon = item.icon;
@@ -347,7 +369,7 @@ export default function StudioPage() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id as "studio" | "evidence" | "catalogue" | "brain")}
+                  onClick={() => setTab(item.id as "studio" | "nodes" | "evidence" | "brain")}
                   className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     active
                       ? "bg-amber-400 text-zinc-950 font-semibold"
@@ -403,7 +425,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.5...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.6...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -549,6 +571,7 @@ export default function StudioPage() {
                   onCompose={handleComposeDag}
                   dagEvidence={dagEvidence}
                   onOpenEvidence={() => setTab("evidence")}
+                  onOpenNodeWorkspace={openNodeWorkspace}
                 />
                 <ABVideoPlayer
                   projectId={projectDetail.head.project_id}
@@ -570,14 +593,28 @@ export default function StudioPage() {
                   onLogClipNote={handleLogClipNote}
                 />
 
-                {/* Node 1 Song Intel + Node 5 Creative Edit Captain Workbench (Mode A Brief + Mode B DaVinci .fcpxml) */}
-                <div id="creative-edit-workbench">
-                  <CreativeEditWorkbench
-                    projectId={projectDetail.head.project_id}
-                    songId={projectDetail.head.song_id}
-                    songTitle={projectDetail.head.song_title}
-                    onRefreshProject={() => refreshProjectAndPreviews(projectDetail.head.project_id)}
-                  />
+                {/* Sleek jump card into the dedicated Node 5 Creative Edit Concept Catalog & DaVinci .fcpxml tab */}
+                <div className="rounded-2xl border border-amber-500/25 bg-zinc-900/50 px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-300">
+                      <Scissors className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <div className="text-xs font-bold text-zinc-100">
+                        Node 5 · Creative Edit Concept Catalog &amp; DaVinci .fcpxml Workbench
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Browse all 8 editing techniques, run isolated real-clip demos in Cloud Run, or upload your DaVinci Resolve timeline.
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openNodeWorkspace("creative_edit")}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition"
+                  >
+                    Open 5. Creative Edit Tab <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
 
                 {/* Opt-In Camera & Edit Rhythm Effects Bar (Pure Single Take locked default) */}
@@ -600,22 +637,7 @@ export default function StudioPage() {
                             key={fx.effect_id}
                             type="button"
                             disabled={composingLabel !== null}
-                            onClick={async () => {
-                              if (!projectDetail) return;
-                              setError(null);
-                              setComposingLabel(`Applying effect: ${fx.label}...`);
-                              setJobProgressPct(35);
-                              try {
-                                const updated = await api.applyEffect(projectDetail.head.project_id, fx.effect_id);
-                                setProjectDetail(updated);
-                                await refreshProjectAndPreviews(projectDetail.head.project_id);
-                              } catch (err) {
-                                setError(err instanceof Error ? err.message : "Failed to apply effect");
-                              } finally {
-                                setComposingLabel(null);
-                                setJobProgressPct(0);
-                              }
-                            }}
+                            onClick={() => void handleApplyCameraEffect(fx)}
                             title={fx.description}
                             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition disabled:opacity-40 ${
                               activeFx
@@ -668,8 +690,33 @@ export default function StudioPage() {
               }
             }}
           />
-        ) : tab === "catalogue" ? (
-          <CatalogueTab songs={songs} footage={footage} onRefresh={loadAll} />
+        ) : tab === "nodes" ? (
+          <NodeCaptainHub
+            activeNode={activeNodeWorkspace}
+            onSelectNode={setActiveNodeWorkspace}
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={selectProject}
+            projectDetail={projectDetail}
+            nodePreviews={nodePreviews}
+            dagEvidence={dagEvidence}
+            songs={songs}
+            footage={footage}
+            brain={brain}
+            composingLabel={composingLabel}
+            exporting1080p={exporting1080p}
+            onExport1080p={handleExport1080p}
+            onCompose={handleComposeDag}
+            onGenerateSet={handleGenerateSet}
+            onSaveCurrentLook={handleSaveCurrentLook}
+            onApplyCameraEffect={handleApplyCameraEffect}
+            onRefreshAll={loadAll}
+            onRefreshProject={async () => {
+              if (selectedProjectId) await refreshProjectAndPreviews(selectedProjectId);
+            }}
+            onOpenBrain={() => setTab("brain")}
+            onOpenEvidence={() => setTab("evidence")}
+          />
         ) : (
           <BrainTab brain={brain} onBrainUpdated={setBrain} />
         )}

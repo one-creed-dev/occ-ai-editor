@@ -311,7 +311,7 @@ def run_world_3d_fiend_loop(
 
         try:
             review = gemini.generate_structured(
-                tier="flash",
+                capability="visual_critic",
                 prompt=(
                     f"You are an UNCHAINED Senior 3D Production Designer & Cinematographer for One Creed Collective.\n"
                     f"You are inspecting the RAW 3D Blender environment '{cur.label}' (world_type={cur.world_type}) "

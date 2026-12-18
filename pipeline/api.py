@@ -28,6 +28,7 @@ from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogIte
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from effects.registry import EffectsLibraryService
+from nodes.captains_council import get_captains_roster, run_captains_review_session
 from nodes.catalog_manager import CatalogManagerAgent
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
@@ -1238,6 +1239,23 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
     def list_process_proposals(status: Literal["open", "applied", "dismissed"] | None = None) -> dict[str, Any]:
         props = get_orch().brain.list_process_proposals(status=status, limit=50)
         return {"proposals": [p.model_dump(mode="json") for p in props]}
+
+    @app.get("/api/captains/roster")
+    def captains_roster(project_id: str | None = None) -> dict[str, Any]:
+        """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""
+        return get_captains_roster(get_orch(), project_id=project_id)
+
+    @app.post("/api/captains/review-session")
+    def trigger_captains_review_session(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run an All-Captains Review Session across all 8 nodes (cloud Pro reflection, 0% local render CPU)."""
+        payload = body or {}
+        project_id = str(payload.get("project_id") or "little_history_reel_3")
+        persist = bool(payload.get("persist_proposals", True))
+        return run_captains_review_session(
+            get_orch(),
+            project_id=project_id,
+            persist_proposals=persist,
+        )
 
     @app.patch("/api/brain/proposals/{proposal_id}")
     def update_process_proposal(proposal_id: str, body: dict[str, Any]) -> dict[str, Any]:

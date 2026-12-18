@@ -615,6 +615,53 @@ export interface CatalogStatsResponse {
   proposals: ProcessImprovementProposal[];
 }
 
+export interface CaptainRosterItem {
+  node_id: string;
+  order: number;
+  title: string;
+  node_kind: "operational" | "taste" | "orchestrator";
+  owns: string;
+  primary_engine: string;
+  tool_bench: string[];
+  critic_model: string;
+  reflection_model: string;
+  active_rules_count: number;
+  ops_policies_count: number;
+  open_proposals_count: number;
+  applied_proposals_count: number;
+  rules_preview: string[];
+}
+
+export interface CaptainsRosterResponse {
+  total_captains: number;
+  routing_table: Record<string, { model: string; tier: string; purpose: string }>;
+  captains: CaptainRosterItem[];
+}
+
+export interface CaptainReviewEntry {
+  node_id: string;
+  title: string;
+  node_kind: "operational" | "taste" | "orchestrator";
+  health_grade: string;
+  what_is_working: string;
+  biggest_bottleneck: string;
+  proposed_upgrade: string;
+  target_scope: string;
+  severity: string;
+  quick_win: boolean;
+  proposal_id?: string | null;
+  model_used: string;
+}
+
+export interface CaptainsReviewSessionResponse {
+  session_id: string;
+  project_id: string;
+  model_used: string;
+  generated_at: string;
+  total_captains: number;
+  reviews: CaptainReviewEntry[];
+}
+
 export const api = {
   health: () => apiFetch<{ status: string; project_id: string; flash_model: string }>("/api/health"),
   presets: () => apiFetch<PresetsResponse>("/api/presets"),
@@ -854,6 +901,15 @@ export const api = {
       `/api/footage/${encodeURIComponent(clipId)}`,
       { method: "DELETE" }
     ),
+  captainsRoster: (projectId?: string | null) =>
+    apiFetch<CaptainsRosterResponse>(
+      `/api/captains/roster${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`
+    ),
+  runCaptainsReviewSession: (projectId?: string | null) =>
+    apiFetch<CaptainsReviewSessionResponse>("/api/captains/review-session", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId || "little_history_reel_3", persist_proposals: true }),
+    }),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();
     const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";

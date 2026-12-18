@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
-from core.schemas import EditTimeline, StageSnapshot
+from core.schemas import EditTimeline, ProcessImprovementProposal, StageSnapshot
 from nodes.base import NodeQCEval
 
 
@@ -64,6 +65,20 @@ def evaluate_base_take(
         "lip_sync_score": round(lip_sync, 3),
         "window_duration_s": round(window_ms / 1000.0, 2),
     }
+    proposals: list[ProcessImprovementProposal] = []
+    if lip_sync < 0.85:
+        proposals.append(
+            ProcessImprovementProposal(
+                proposal_id=f"prop_base_{uuid.uuid4().hex[:8]}",
+                from_node="base_take",
+                target_scope="self",
+                severity="high" if lip_sync < 0.72 else "minor",
+                observation=f"Primary take {primary_file} scored {lip_sync:.0%} lip-sync over this {window_ms / 1000.0:.1f}s window.",
+                proposed_upgrade="Add mouth-ROI optical-flow / audio-envelope correlation alongside Vision lip-sync scoring so minor lyric slips are caught deterministically.",
+                rationale="Reduces false positives on single-take ranking when head movement hides brief stumbles.",
+            )
+        )
+
     return NodeQCEval(
         passed=passed,
         score=max(1.0, min(10.0, score)),
@@ -75,4 +90,5 @@ def evaluate_base_take(
         trigger_metric=trigger,
         issues=issues,
         suggestions=suggestions,
+        improvement_proposals=proposals,
     )

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Box,
@@ -27,6 +27,8 @@ import {
 } from "lucide-react";
 import {
   api,
+  CaptainsReviewSessionResponse,
+  CaptainsRosterResponse,
   DagEvidenceResponse,
   DagNodeEvidence,
   DagNodeId,
@@ -128,6 +130,32 @@ export function DagEvidenceTab({
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [roster, setRoster] = useState<CaptainsRosterResponse | null>(null);
+  const [runningCouncil, setRunningCouncil] = useState(false);
+  const [councilReport, setCouncilReport] = useState<CaptainsReviewSessionResponse | null>(null);
+
+  useEffect(() => {
+    void api
+      .captainsRoster(selectedProjectId)
+      .then((res) => setRoster(res))
+      .catch(() => {});
+  }, [selectedProjectId, evidence?.process_proposals?.length]);
+
+  const handleRunCouncil = async () => {
+    setRunningCouncil(true);
+    setLocalError(null);
+    try {
+      const res = await api.runCaptainsReviewSession(selectedProjectId);
+      setCouncilReport(res);
+      await onRefreshEvidence();
+      const refreshedRoster = await api.captainsRoster(selectedProjectId);
+      setRoster(refreshedRoster);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Captains Review Session failed");
+    } finally {
+      setRunningCouncil(false);
+    }
+  };
 
   const toggleDrawer = (nodeId: string) => {
     setExpandedNodes((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
@@ -912,6 +940,117 @@ export function DagEvidenceTab({
               );
             })}
           </div>
+
+          {/* 8-Node Captains Roster & Capability Routing */}
+          {roster && (
+            <div className="rounded-2xl border border-amber-500/25 bg-zinc-900/55 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Cpu className="h-4 w-4 text-amber-400" />
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                      All {roster.total_captains} Node Captains &amp; Capability Model Routing
+                    </h3>
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    1 Captain per domain node (Tool Bench + Hard Gates + Brain Rules + Pro Self-Reflection) — zero conversational sub-agent bloat.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={runningCouncil}
+                  onClick={() => void handleRunCouncil()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition disabled:opacity-50"
+                >
+                  {runningCouncil ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {runningCouncil ? "Auditing all 8 Captains..." : "Run All-Captains Review Session"}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {roster.captains.map((cap) => (
+                  <div
+                    key={cap.node_id}
+                    className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-3 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-bold text-zinc-100">
+                        {cap.order}. {cap.node_id}
+                      </span>
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                          cap.node_kind === "taste"
+                            ? "bg-purple-500/20 text-purple-200 border border-purple-500/30"
+                            : cap.node_kind === "orchestrator"
+                              ? "bg-amber-500/20 text-amber-200 border border-amber-500/30"
+                              : "bg-emerald-500/15 text-emerald-200 border border-emerald-500/30"
+                        }`}
+                      >
+                        {cap.node_kind}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-medium text-zinc-300 leading-snug">{cap.title}</div>
+                    <div className="text-[10px] text-zinc-500 leading-snug">{cap.primary_engine}</div>
+                    <div className="flex flex-wrap gap-1 pt-1 text-[10px] font-mono">
+                      <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 text-zinc-300">
+                        Critic: {cap.critic_model.replace("gemini-", "").replace("-preview", "")}
+                      </span>
+                      <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 text-cyan-300">
+                        {cap.active_rules_count} rules · {cap.open_proposals_count} open
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {councilReport && (
+                <div className="border-t border-zinc-800 pt-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-emerald-300">
+                      Latest All-Captains Audit ({councilReport.reviews.length}/8 Captains via {councilReport.model_used})
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">
+                      Project: {councilReport.project_id}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {councilReport.reviews.map((rev) => (
+                      <div
+                        key={rev.node_id}
+                        className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3 space-y-1 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-zinc-100">{rev.node_id}</span>
+                          <div className="flex items-center gap-1.5">
+                            {rev.quick_win && (
+                              <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                Quick Win
+                              </span>
+                            )}
+                            <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                              Grade {rev.health_grade}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-zinc-400">
+                          <strong className="text-zinc-300">Bottleneck:</strong> {rev.biggest_bottleneck}
+                        </p>
+                        {rev.proposed_upgrade && (
+                          <p className="text-[11px] text-cyan-200">
+                            <strong className="text-cyan-300">Proposal:</strong> {rev.proposed_upgrade}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Agent Self-Reflection & Process Improvement Proposals Inbox */}
           <div className="rounded-2xl border border-cyan-500/30 bg-zinc-900/55 p-5 space-y-3">

@@ -50,9 +50,14 @@ class OCCSettings(BaseSettings):
     # Firestore
     firestore_database: str = Field(default="(default)", alias="FIRESTORE_DATABASE")
 
-    # Vertex AI / Gemini model routing
+    # Vertex AI / Gemini capability-based model routing
     gemini_model_flash: str = Field(default="gemini-3-flash-preview", alias="GEMINI_MODEL_FLASH")
     gemini_model_pro: str = Field(default="gemini-3.1-pro-preview", alias="GEMINI_MODEL_PRO")
+    model_bulk_vision: str = Field(default="", alias="OCC_MODEL_BULK_VISION")
+    model_visual_critic: str = Field(default="", alias="OCC_MODEL_VISUAL_CRITIC")
+    model_orchestrator: str = Field(default="", alias="OCC_MODEL_ORCHESTRATOR")
+    model_reflection: str = Field(default="", alias="OCC_MODEL_REFLECTION")
+    model_code_architect: str = Field(default="", alias="OCC_MODEL_CODE_ARCHITECT")
     offline_no_llm: bool = Field(default=False, alias="OCC_OFFLINE_NO_LLM")
 
     # Stage 1: Whisper & audio analysis

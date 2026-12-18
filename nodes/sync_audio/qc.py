@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from core.qc_reviewer import audit_word_timestamps
-from core.schemas import FootageCatalogItem, SongManifest
+from core.schemas import FootageCatalogItem, ProcessImprovementProposal, SongManifest
 from nodes.base import NodeQCEval
 
 
@@ -81,6 +82,32 @@ def evaluate_sync_audio(
         "sync_pnr": round(sync_pnr, 2),
         "sync_offset_ms": sync_offset_ms,
     }
+    proposals: list[ProcessImprovementProposal] = []
+    if not is_whisper:
+        proposals.append(
+            ProcessImprovementProposal(
+                proposal_id=f"prop_sync_{uuid.uuid4().hex[:8]}",
+                from_node="sync_audio",
+                target_scope="self",
+                severity="high",
+                observation=f"Manifest '{manifest.song_id}' used coarse transcription engine '{manifest.transcription_engine}' instead of faster-whisper.",
+                proposed_upgrade="Auto-escalate non-Whisper song manifests through faster-whisper word-level forced alignment on ingest.",
+                rationale="Prevents caption word drift and stacked timestamps downstream.",
+            )
+        )
+    elif len(window_words) >= 6 and avg_word_conf < 0.72:
+        proposals.append(
+            ProcessImprovementProposal(
+                proposal_id=f"prop_sync_{uuid.uuid4().hex[:8]}",
+                from_node="sync_audio",
+                target_scope="self",
+                severity="minor",
+                observation=f"Average Whisper word confidence in target window was {avg_word_conf:.2f} (< 0.72) on {tool_name}.",
+                proposed_upgrade="Add vocal-stem isolation (Demucs/bandpass vocal boost) before faster-whisper alignment on dense UK rap cadences.",
+                rationale="Separating backing beats from vocals sharpens word-boundary confidence for kinetic captions.",
+            )
+        )
+
     return NodeQCEval(
         passed=passed,
         score=max(1.0, min(10.0, score)),
@@ -90,4 +117,5 @@ def evaluate_sync_audio(
         trigger_metric=trigger,
         issues=issues,
         suggestions=suggestions,
+        improvement_proposals=proposals,
     )

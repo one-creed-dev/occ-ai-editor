@@ -637,7 +637,7 @@ def run_colorist_fiend_review_loop(
             memory_block = _format_pass_memory(passes, cur_spec)
             try:
                 v_out = gemini.generate_structured(
-                    tier="flash",
+                    capability="visual_critic",
                     prompt=(
                         f"You are an elite Parisian DI film finishing colorist (Cannes 35mm standard: La Haine, Athena, "
                         f"Portrait of a Lady on Fire, Kodak 2383 / Fuji 3513 / Double-X 5222).\n"

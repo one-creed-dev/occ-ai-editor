@@ -485,7 +485,7 @@ class CatalogManagerAgent:
             if not self.settings.offline_no_llm and sheet_path and sheet_path.exists():
                 try:
                     v_out = self.gemini.generate_structured(
-                        tier="flash",
+                        capability="bulk_vision",
                         prompt=(
                             "You are the OCC Catalog Manager Agent for UK rapper Tex (One Creed Collective).\n"
                             "You are watching a 6-frame storyboard (with timestamps) of a raw video clip from our archive.\n"
@@ -623,7 +623,7 @@ class CatalogManagerAgent:
         ]
         try:
             out = self.gemini.generate_structured(
-                tier="flash",
+                capability="reflection",
                 prompt=(
                     "You are the OCC Catalog Manager Agent reflecting on a freshly tagged footage batch.\n"
                     f"Batch: {batch_label} ({len(items)} clips)\n"
@@ -727,7 +727,7 @@ class CatalogManagerAgent:
         if not self.settings.offline_no_llm and ranked_pool:
             try:
                 out = self.gemini.generate_structured(
-                    tier="flash",
+                    capability="bulk_vision",
                     prompt=(
                         "You are the OCC Catalog Manager Agent translating an editor's creative brief into ranked footage picks.\n"
                         f"CREATIVE BRIEF: \"{q}\"\n\n"

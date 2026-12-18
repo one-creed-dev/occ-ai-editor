@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
-from core.schemas import StageSnapshot
+from core.schemas import ProcessImprovementProposal, StageSnapshot
 from nodes.base import NodeQCEval
 
 
@@ -78,6 +79,23 @@ def evaluate_set_matte_snapshot(
         else f"Matte QC flagged '{set_label}' on {tool_name}: {trigger or '; '.join(issues[:2])}"
     )
 
+    proposals: list[ProcessImprovementProposal] = []
+    if flicker > 0.28 or missing > 0.45 or spill > 0.032:
+        proposals.append(
+            ProcessImprovementProposal(
+                proposal_id=f"prop_matte_{uuid.uuid4().hex[:8]}",
+                from_node="set_matte",
+                target_scope="self",
+                severity="high" if not passed else "minor",
+                observation=(
+                    f"Matte telemetry on '{set_label}' approached guardrails "
+                    f"(flicker={flicker:.2f}%, missing_fg={missing:.2f}%, spill={spill:.3f}, edge_width={edge_w:.1f}px)."
+                ),
+                proposed_upgrade="Add optional BiRefNet / SAM2 trimap refinement pass on frames with temporal flicker spikes or low-contrast hood edges.",
+                rationale="Eliminates rare frame-to-frame edge jitter on dark clothing against uneven green screens without softening sharp hair/finger detail.",
+            )
+        )
+
     return NodeQCEval(
         passed=passed,
         score=score,
@@ -101,4 +119,5 @@ def evaluate_set_matte_snapshot(
         issues=issues,
         suggestions=suggestions,
         trigger_metric=trigger,
+        improvement_proposals=proposals,
     )

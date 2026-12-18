@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.qc_reviewer import audit_caption_timing_integrity
-from core.schemas import CaptionEvent, CaptionStyleSpec
+from core.schemas import CaptionEvent, CaptionStyleSpec, ProcessImprovementProposal
 from nodes.base import NodeQCEval
 
 
@@ -33,6 +34,8 @@ class CaptionVisionQCOutput(BaseModel):
     margin_bottom_delta: int = Field(default=0, ge=-100, le=120)
     outline_width_delta: float = Field(default=0.0, ge=-1.5, le=2.5)
     issues: list[str] = Field(default_factory=list)
+    process_improvement_observation: str = ""
+    process_improvement_proposal: str = ""
 
 
 @dataclass
@@ -46,6 +49,7 @@ class CaptionVisualAuditResult:
     passes_run: int = 1
     issues: list[str] = field(default_factory=list)
     lessons: list[str] = field(default_factory=list)
+    proposals: list[ProcessImprovementProposal] = field(default_factory=list)
 
 
 def run_caption_visual_fiend_audit(
@@ -115,6 +119,7 @@ def run_caption_visual_fiend_audit(
     best_issues: list[str] = []
     lessons: list[str] = []
     prior_notes: list[str] = []
+    proposals: list[ProcessImprovementProposal] = []
     use_vision = settings is not None and gemini is not None and not settings.offline_no_llm
     best_contrast = 8.0
 
@@ -182,7 +187,7 @@ def run_caption_visual_fiend_audit(
                 try:
                     mem = "\n".join(prior_notes) if prior_notes else "First pass."
                     v_out = gemini.generate_structured(
-                        tier="flash",
+                        capability="visual_critic",
                         prompt=(
                             f"You are OCC's Senior Typography & Music-Video Caption QC Director.\n"
                             f"Inspect these 4 real rendered frames (Pass {p_num}/{max_passes}) using font '{cur_style.font_name}' "
@@ -193,7 +198,9 @@ def run_caption_visual_fiend_audit(
                             "1. Are the hand-inscribed letters crisp, legible, and clear of Tex's mouth/chin and 9:16 TikTok/Reels right-side icons?\n"
                             "2. Does the typography feel bespoke, editorial, and balanced against the 35mm color grade?\n"
                             "3. If anything is slightly too big/small/high/low or hard to read, return exact deltas "
-                            "(font_size_delta, margin_bottom_delta, outline_width_delta) and set passed=false."
+                            "(font_size_delta, margin_bottom_delta, outline_width_delta) and set passed=false.\n"
+                            "4. SELF-REFLECTION: If you spot a repeatable typography/spacing/contrast process upgrade, populate "
+                            "`process_improvement_observation` and `process_improvement_proposal`."
                         ),
                         media_paths=[sheet_p],
                         response_schema=CaptionVisionQCOutput,
@@ -202,6 +209,18 @@ def run_caption_visual_fiend_audit(
                     p_passed = bool(v_out.passed) and p_score >= 8.6
                     p_summary = v_out.critique_summary or p_summary
                     p_issues.extend(v_out.issues)
+                    if v_out.process_improvement_proposal.strip():
+                        proposals.append(
+                            ProcessImprovementProposal(
+                                proposal_id=f"prop_cap_{uuid.uuid4().hex[:8]}",
+                                from_node="captions",
+                                target_scope="self",
+                                severity="minor" if p_passed else "high",
+                                observation=v_out.process_improvement_observation.strip() or p_summary,
+                                proposed_upgrade=v_out.process_improvement_proposal.strip(),
+                                rationale=v_out.what_needs_fix.strip() or p_summary,
+                            )
+                        )
                     if abs(v_out.font_size_delta) >= 2:
                         patch["font_size"] = max(36, min(80, cur_style.font_size + int(v_out.font_size_delta)))
                     if abs(v_out.margin_bottom_delta) >= 15:
@@ -244,6 +263,7 @@ def run_caption_visual_fiend_audit(
         passes_run=len(prior_notes) or 1,
         issues=best_issues if best_score < 8.6 else [],
         lessons=lessons,
+        proposals=proposals,
     )
 
 

@@ -664,6 +664,10 @@ class Stage6CaptionsAudioService:
                             bucket,
                             f"{prefix}/caption_qc_contact_sheet.jpg",
                         )
+                    for cap_prop in getattr(vis_res, "proposals", []):
+                        self.brain.record_process_proposal(
+                            cap_prop.model_copy(update={"project_id": project_id})
+                        )
                 except Exception:
                     pass
 

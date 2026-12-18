@@ -1099,7 +1099,7 @@ Return strict JSON matching the schema:
 - `new_taste_principle`: optional single concise brand taste principle if this reveals a lasting OCC preference.
 """
             out = self.gemini.generate_structured(
-                tier="pro",
+                capability="orchestrator",
                 prompt=prompt,
                 response_schema=FeedbackTranslationOutput,
                 temperature=0.2,

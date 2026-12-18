@@ -229,7 +229,7 @@ def evaluate_cross_node_coherence(
     if use_vision and visual_sheet_path is not None and gemini is not None:
         try:
             v_out = gemini.generate_structured(
-                tier="flash",
+                capability="visual_critic",
                 prompt=(
                     "You are OCC's Executive Finishing Supervisor (Overall Cross-Node Coherence Critic).\n"
                     "Inspect this 6-frame sheet sampled directly from the FINAL RENDERED MP4 (Set + Matte + Relight + "

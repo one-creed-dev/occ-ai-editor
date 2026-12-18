@@ -22,6 +22,13 @@ from core.schemas import (
 )
 
 ModelTier = Literal["flash", "pro"]
+ModelCapability = Literal[
+    "bulk_vision",
+    "visual_critic",
+    "orchestrator",
+    "reflection",
+    "code_architect",
+]
 TModel = TypeVar("TModel", bound=BaseModel)
 
 
@@ -238,6 +245,43 @@ class GeminiRouter:
             else self.settings.gemini_model_pro
         )
 
+    def model_for_capability(self, capability: ModelCapability) -> str:
+        """Resolve a cognitive capability to its configured Vertex AI / specialist model."""
+        routing = self.describe_routing_table()
+        return routing[capability]["model"]
+
+    def describe_routing_table(self) -> dict[str, dict[str, str]]:
+        """Transparent capability -> model routing table surfaced in DAG & Evidence."""
+        flash = self.settings.gemini_model_flash
+        pro = self.settings.gemini_model_pro
+        return {
+            "bulk_vision": {
+                "model": self.settings.model_bulk_vision or flash,
+                "tier": "flash",
+                "purpose": "High-volume clip tagging, storyboard scans, creative catalog search, fast intermediate checks.",
+            },
+            "visual_critic": {
+                "model": self.settings.model_visual_critic or pro,
+                "tier": "pro",
+                "purpose": "High-judgment visual & taste critique (Color DI, 3D World realism, Captions, Final Coherence).",
+            },
+            "orchestrator": {
+                "model": self.settings.model_orchestrator or pro,
+                "tier": "pro",
+                "purpose": "OCC Brain human feedback distillation, rule scoping, and cross-node conflict resolution.",
+            },
+            "reflection": {
+                "model": self.settings.model_reflection or pro,
+                "tier": "pro",
+                "purpose": "Node Captain post-run self-reflection, Captains' Review Session, and ProcessImprovementProposals.",
+            },
+            "code_architect": {
+                "model": self.settings.model_code_architect or pro,
+                "tier": "pro",
+                "purpose": "Procedural 3D shader/scene architecture, complex edit recipes, and pipeline design.",
+            },
+        }
+
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai
@@ -254,7 +298,8 @@ class GeminiRouter:
     def generate_structured(
         self,
         *,
-        tier: ModelTier,
+        tier: ModelTier = "flash",
+        capability: ModelCapability | None = None,
         prompt: str,
         response_schema: type[TModel],
         media_paths: list[Path] | None = None,
@@ -271,8 +316,9 @@ class GeminiRouter:
             parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
         parts.append(prompt)
 
+        target_model = self.model_for_capability(capability) if capability else self.model_for(tier)
         response = client.models.generate_content(
-            model=self.model_for(tier),
+            model=target_model,
             contents=parts,
             config=types.GenerateContentConfig(
                 temperature=temperature,

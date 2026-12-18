@@ -42,6 +42,7 @@ const ROLE_LABELS: Record<string, string> = {
   cctv_surveillance: "CCTV",
   walking_tracking: "Walking / Tracking",
   bts_chatter: "BTS / Chatter",
+  post_production_asset: "Post-Prod Asset",
   junk_unusable: "Junk",
 };
 
@@ -318,6 +319,20 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
     }
   };
 
+  const handleDeleteClip = async (clip: FootageItem) => {
+    await api.deleteFootage(clip.clip_id);
+    setSearchResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            total_catalog_clips: Math.max(0, prev.total_catalog_clips - 1),
+            hits: prev.hits.filter((h) => h.clip_id !== clip.clip_id),
+          }
+        : null
+    );
+    await onRefresh();
+  };
+
   const logTakeNote = async (clip: FootageItem, note: string) => {
     await api.submitFeedback({
       project_id: clip.shoot_id,
@@ -468,6 +483,7 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
                       rationale={hit.why_it_fits}
                       isSelected={idx === 0}
                       onLogNote={(note) => logTakeNote(clip, note)}
+                      onDelete={() => handleDeleteClip(clip)}
                       extraDetails={<ClipRichDetails clip={clip} />}
                     />
                   );
@@ -837,7 +853,7 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
                         : "Unmatched"
                   }
                   badgeTone={
-                    cp?.is_junk
+                    cp?.is_junk || cp?.content_role === "post_production_asset"
                       ? "red"
                       : cp || clip.sync.matched
                         ? "emerald"
@@ -848,6 +864,7 @@ export function CatalogueTab({ songs, footage, onRefresh }: CatalogueTabProps) {
                   score={cp ? cp.quality_score : null}
                   rationale={cp?.editor_pitch || ""}
                   onLogNote={(note) => logTakeNote(clip, note)}
+                  onDelete={() => handleDeleteClip(clip)}
                   extraDetails={cp ? <ClipRichDetails clip={clip} /> : undefined}
                 />
               );

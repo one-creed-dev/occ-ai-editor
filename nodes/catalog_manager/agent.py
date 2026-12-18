@@ -248,6 +248,7 @@ class VisionCatalogTagOutput(BaseModel):
     """Structured objective visual truth + creative reach-for output from Gemini Flash Vision."""
 
     content_role: CatalogContentRole = "b_roll_environment"
+    source_origin: Literal["in_camera_raw", "post_production_asset"] = "in_camera_raw"
     visual_elements: list[str] = Field(default_factory=list)
     subjects: list[str] = Field(default_factory=list)
     actions: list[str] = Field(default_factory=list)
@@ -499,6 +500,7 @@ class CatalogManagerAgent:
                             "   - `subjects` & `actions`: who is on screen and what is physically happening.\n"
                             "   - `shot_scale`, `camera_motion`, `motion_intensity`, `setting`, `time_of_day`, `lighting_mood`.\n"
                             "   - `usable_start_s` / `usable_end_s`: trim off accidental camera-floor / setup fumble seconds at start or end if visible.\n"
+                            "   - `source_origin`: 'post_production_asset' if this is a stock transition, VHS/glitch overlay, light leak, film burn, or downloaded editing pack asset (NOT real camera footage shot on set); otherwise 'in_camera_raw'. If 'post_production_asset', ALSO set `content_role='post_production_asset'`.\n"
                             "   - `is_junk`: set true ONLY if completely unusable (black lens cap, accidental pocket/floor recording, total blur).\n"
                             "   - `editor_pitch`: 1 sharp sentence on when an editor should reach for this clip (e.g. 'Gritty night tracking shot past East London brick flats — strong Wire-style flicker B-roll').\n"
                             "   - `vibe_references`: 2-4 visual/cultural anchors (e.g. 'The Wire', 'La Haine', 'Top Boy', '90s_cctv', 'brutalist_texture', 'high_fashion_editorial').\n"
@@ -534,8 +536,14 @@ class CatalogManagerAgent:
             u_end = float(v_out.usable_end_s) if float(v_out.usable_end_s) > u_start + 0.3 else dur_s
             u_end = min(u_end, dur_s)
 
+            resolved_role: CatalogContentRole = (
+                "post_production_asset"
+                if v_out.source_origin == "post_production_asset" or v_out.content_role == "post_production_asset"
+                else ("performance_lipsync" if (sync_res.matched and not v_out.is_junk) else v_out.content_role)
+            )
             profile = RichCatalogProfile(
-                content_role="performance_lipsync" if (sync_res.matched and not v_out.is_junk) else v_out.content_role,
+                content_role=resolved_role,
+                source_origin="post_production_asset" if resolved_role == "post_production_asset" else "in_camera_raw",
                 source_folder_hints=list(entry.source_folder_hints),
                 duplicate_uris=list(entry.duplicate_uris),
                 gcs_crc32c=entry.crc32c,
@@ -668,6 +676,11 @@ class CatalogManagerAgent:
             cp = c.catalog_profile
             if cp is not None:
                 if cp.is_junk and "junk" not in q.lower():
+                    continue
+                if (
+                    (cp.content_role == "post_production_asset" or cp.source_origin == "post_production_asset")
+                    and not any(w in q.lower() for w in ("asset", "transition", "overlay", "vhs", "glitch"))
+                ):
                     continue
                 compact_rows.append(
                     {

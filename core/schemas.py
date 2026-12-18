@@ -216,6 +216,7 @@ CatalogContentRole = Literal[
     "cctv_surveillance",
     "walking_tracking",
     "bts_chatter",
+    "post_production_asset",
     "junk_unusable",
 ]
 
@@ -224,6 +225,7 @@ class RichCatalogProfile(BaseModel):
     """Brainy Catalog Manager visual truth & editor reach-for profile for any raw footage clip."""
 
     content_role: CatalogContentRole = "b_roll_environment"
+    source_origin: Literal["in_camera_raw", "post_production_asset"] = "in_camera_raw"
     source_folder_hints: list[str] = Field(default_factory=list)
     duplicate_uris: list[str] = Field(default_factory=list)
     gcs_crc32c: str = ""

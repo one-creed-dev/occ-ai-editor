@@ -163,6 +163,38 @@ def test_catalog_manager_search_and_api_endpoints(tmp_path: Path) -> None:
     assert sdata["by_role"]["walking_tracking"] == 1
     assert len(sdata["brain_rules"]) >= 2
 
+    # Post-production assets are excluded from normal B-roll search unless explicitly requested
+    clip_asset = FootageCatalogItem(
+        clip_id="arc_vhs_transition_03",
+        shoot_id="tex_archive_drive",
+        filename="Transition 01.mp4",
+        raw_uri="local://occ-raw-footage/archive/tex_drive/Assets/Transition 01.mp4",
+        sha256="abc3",
+        technical=ClipTechnicalMetadata(duration_ms=2000, width=1920, height=1080, fps=30.0),
+        classification="b_roll",
+        sync=SyncResult(matched=False),
+        summary_tags=["post_production_asset", "vhs", "brick_wall"],
+        catalog_profile=RichCatalogProfile(
+            content_role="post_production_asset",
+            source_origin="post_production_asset",
+            visual_elements=["vhs_static", "brick_wall"],
+            editor_pitch="VHS glitch transition overlay.",
+        ),
+    )
+    agent.footage_service.catalog.upsert(FOOTAGE_COLLECTION, clip_asset.clip_id, clip_asset.model_dump(mode="json"))
+
+    resp_no_asset = client.post("/api/catalog/search", json={"query": "brick wall night", "top_k": 5})
+    assert all(h["clip_id"] != "arc_vhs_transition_03" for h in resp_no_asset.json()["hits"])
+
+    resp_with_asset = client.post("/api/catalog/search", json={"query": "vhs transition overlay", "top_k": 5})
+    assert any(h["clip_id"] == "arc_vhs_transition_03" for h in resp_with_asset.json()["hits"])
+
+    # One-click delete removes clip from catalog cleanly
+    del_resp = client.delete(f"/api/footage/{clip_asset.clip_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+    assert client.delete(f"/api/footage/{clip_asset.clip_id}").status_code == 404
+
 
 def test_catalog_gcs_entry_end_to_end_local_storage(tmp_path: Path) -> None:
     """Exercise the entire catalog_gcs_entry pipeline (download -> probe -> proxy -> storyboard -> signal -> upsert)."""

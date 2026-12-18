@@ -375,6 +375,16 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         results.sort(key=lambda c: c.get("filename", ""))
         return results
 
+    @app.delete("/api/footage/{clip_id}")
+    def delete_footage_clip(clip_id: str) -> dict[str, Any]:
+        """Remove an unwanted clip from the searchable footage catalog (raw GCS backup stays untouched)."""
+        orch = get_orch()
+        doc = orch.stage2.catalog.get(FOOTAGE_COLLECTION, clip_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Clip '{clip_id}' not found.")
+        orch.stage2.catalog.delete(FOOTAGE_COLLECTION, clip_id)
+        return {"deleted": True, "clip_id": clip_id}
+
     @app.post("/api/catalog/search")
     def search_catalog(body: CatalogSearchRequest) -> dict[str, Any]:
         """Natural-language creative brief search powered by the Catalog Manager Agent."""

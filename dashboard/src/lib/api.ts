@@ -37,6 +37,7 @@ export interface SongManifest {
 
 export interface RichCatalogProfile {
   content_role: string;
+  source_origin?: "in_camera_raw" | "post_production_asset";
   source_folder_hints: string[];
   duplicate_uris: string[];
   gcs_crc32c: string;
@@ -848,6 +849,11 @@ export const api = {
       body: JSON.stringify({ query, top_k, shoot_id: shoot_id || null }),
     }),
   catalogStats: () => apiFetch<CatalogStatsResponse>("/api/catalog/stats"),
+  deleteFootage: (clipId: string) =>
+    apiFetch<{ deleted: boolean; clip_id: string }>(
+      `/api/footage/${encodeURIComponent(clipId)}`,
+      { method: "DELETE" }
+    ),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();
     const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";

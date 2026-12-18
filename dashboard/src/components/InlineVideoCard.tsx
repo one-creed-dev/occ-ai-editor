@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Play, Pause, Check, ChevronDown, ChevronUp, Sparkles } from "lucide-react";
+import { Play, Pause, Check, ChevronDown, ChevronUp, Sparkles, Trash2 } from "lucide-react";
 import { mediaUrl } from "@/lib/api";
 
 const PLAY_EVENT = "occ-inline-video-play";
@@ -22,6 +22,7 @@ interface InlineVideoCardProps {
   onPromote?: () => Promise<void> | void;
   promoteLabel?: string;
   onLogNote?: (note: string) => Promise<void>;
+  onDelete?: () => Promise<void>;
   extraDetails?: React.ReactNode;
 }
 
@@ -41,6 +42,7 @@ export function InlineVideoCard({
   onPromote,
   promoteLabel = "Make #1",
   onLogNote,
+  onDelete,
   extraDetails,
 }: InlineVideoCardProps) {
   const playerId = useId();
@@ -50,6 +52,8 @@ export function InlineVideoCard({
   const [loadingVideo, setLoadingVideo] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [promoting, setPromoting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [note, setNote] = useState("");
   const [noteSaved, setNoteSaved] = useState(false);
 
@@ -259,16 +263,57 @@ export function InlineVideoCard({
           ) : (
             <div />
           )}
-          {(onLogNote || extraDetails) && (
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-[11px] text-zinc-400 hover:text-zinc-200"
-            >
-              {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-              Notes
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {onDelete && (
+              confirmDelete ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={async () => {
+                      setDeleting(true);
+                      try {
+                        await onDelete();
+                      } finally {
+                        setDeleting(false);
+                        setConfirmDelete(false);
+                      }
+                    }}
+                    className="rounded-lg bg-red-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-50 transition"
+                  >
+                    {deleting ? "Removing..." : "Remove"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-2 text-[11px] text-zinc-400 hover:text-zinc-200"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  title="Delete clip from catalog (keeps raw GCS backup safe)"
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-2 text-[11px] text-zinc-500 hover:border-red-500/40 hover:text-red-300 transition"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )
+            )}
+            {(onLogNote || extraDetails) && (
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-[11px] text-zinc-400 hover:text-zinc-200"
+              >
+                {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                Notes
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Inline expandable details & OCC Brain note (zero pop-ups!) */}

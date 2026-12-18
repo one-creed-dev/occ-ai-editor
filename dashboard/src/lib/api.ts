@@ -282,13 +282,95 @@ export interface PresetsResponse {
 }
 
 export type DagNodeId =
+  | "catalog_manager"
   | "sync_audio"
   | "base_take"
   | "3d_set_world"
   | "set_matte"
+  | "creative_edit"
   | "color_grade"
   | "captions"
   | "final_composite";
+
+export interface SongDramaMap {
+  song_id: string;
+  privacy_mode: "vertex_private" | "acoustic_only";
+  bpm: number;
+  snare_timestamps_ms: number[];
+  beat_dropouts: { start_ms: number; end_ms: number; low_end_drop_ratio: number; note: string }[];
+  phrases: {
+    phrase_id: string;
+    start_ms: number;
+    end_ms: number;
+    text: string;
+    display_mode: "solo_impact" | "tight_pair" | "clause" | "normal";
+    is_punchline: boolean;
+    is_beat_dropout: boolean;
+    safe_for_broll_cutaway: boolean;
+    visual_imagery_cues: string[];
+  }[];
+  solo_impact_words: string[];
+  drama_summary: string;
+}
+
+export interface BrollHandoffMarker {
+  marker_id: string;
+  start_ms: number;
+  end_ms: number;
+  kind: "safe_broll_cutaway" | "punchline_hold_face" | "beat_dropout_hero";
+  reason: string;
+  lyric_context: string;
+}
+
+export interface CreativeEditEvent {
+  event_id: string;
+  tool: string;
+  timeline_start_ms: number;
+  timeline_end_ms: number;
+  clip_ids: string[];
+  clip_filenames: string[];
+  clip_in_ms: number;
+  params: Record<string, unknown>;
+  rationale: string;
+  source: string;
+}
+
+export interface CreativeEditPlan {
+  plan_id: string;
+  project_id: string;
+  mode: "passthrough" | "from_scratch" | "davinci_polish";
+  style_name: string;
+  brief: string;
+  source_fcpxml_name?: string | null;
+  window_start_ms: number;
+  window_end_ms: number;
+  events: CreativeEditEvent[];
+  cut_timestamps_s: number[];
+  color_hint: {
+    recommended_preset: string;
+    broll_shot_match_note: string;
+    shadow_floor_guidance: string;
+    halation_guidance: string;
+  };
+  rendered_video_uri?: string | null;
+  rendered_video_url?: string | null;
+  transition_contact_sheet_uri?: string | null;
+  transition_contact_sheet_url?: string | null;
+  critic_score: number;
+  critic_summary: string;
+  model_used: string;
+  created_at: string;
+}
+
+export interface CreativeEditPlansResponse {
+  project_id: string;
+  song_id: string;
+  has_drama_map: boolean;
+  handoff_markers: BrollHandoffMarker[];
+  plans: CreativeEditPlan[];
+  styles: Record<string, { label: string; description: string; default_search: string }>;
+  tools: { tool: string; kind: string; description: string; max_duration_s?: number }[];
+}
 
 export interface ProcessImprovementProposal {
   proposal_id: string;
@@ -910,6 +992,64 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId || "little_history_reel_3", persist_proposals: true }),
     }),
+  computeSongDramaMap: (
+    songId: string,
+    payload?: { privacy_mode?: "vertex_private" | "acoustic_only"; force?: boolean }
+  ) =>
+    apiFetch<{ song_id: string; cached: boolean; drama_map: SongDramaMap }>(
+      `/api/songs/${encodeURIComponent(songId)}/drama-map`,
+      { method: "POST", body: JSON.stringify(payload || {}) }
+    ),
+  listCreativeEditPlans: (projectId: string) =>
+    apiFetch<CreativeEditPlansResponse>(`/api/projects/${encodeURIComponent(projectId)}/creative-edit/plans`),
+  createCreativeEditPlan: (
+    projectId: string,
+    payload: { style_name: string; brief?: string; allow_genai?: boolean }
+  ) =>
+    apiFetch<{ plan: CreativeEditPlan }>(`/api/projects/${encodeURIComponent(projectId)}/creative-edit/plan`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importDavinciFcpxml: async (
+    projectId: string,
+    file: File,
+    polishBrief: string,
+    allowGenai = false
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("polish_brief", polishBrief);
+    fd.append("allow_genai", String(allowGenai));
+    const res = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(projectId)}/creative-edit/import-fcpxml`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      let msg = `DaVinci FCPXML import failed (${res.status})`;
+      try {
+        const err = await res.json();
+        msg = err.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{
+      plan: CreativeEditPlan;
+      import_summary: {
+        timeline_name: string;
+        total_video_clips: number;
+        resolved_count: number;
+        unresolved_filenames: string[];
+        notes: string[];
+      };
+    }>;
+  },
+  renderCreativeEditCloud: (projectId: string, planId: string, targetHeight = 720) =>
+    apiFetch<{ dispatched: boolean; region: string; plan_id: string; output: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/creative-edit/render-cloud`,
+      { method: "POST", body: JSON.stringify({ plan_id: planId, target_height: targetHeight }) }
+    ),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();
     const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";

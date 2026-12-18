@@ -18,6 +18,7 @@ import {
 import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
+import { CreativeEditWorkbench } from "@/components/CreativeEditWorkbench";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
 import { CatalogueTab } from "@/components/CatalogueTab";
 import { BrainTab } from "@/components/BrainTab";
@@ -328,7 +329,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v3.1 Gothic 3D World · Freedom Charter v2 · Agent Self-Feedback · OCC Brain v{brain?.profile.version ?? 1}
+                v3.5 · 9 Captains · Song Intel · Creative Edit &amp; DaVinci Polish · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -402,7 +403,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.0...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.5...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -568,6 +569,16 @@ export default function StudioPage() {
                   onSaveCurrentLook={handleSaveCurrentLook}
                   onLogClipNote={handleLogClipNote}
                 />
+
+                {/* Node 1 Song Intel + Node 5 Creative Edit Captain Workbench (Mode A Brief + Mode B DaVinci .fcpxml) */}
+                <div id="creative-edit-workbench">
+                  <CreativeEditWorkbench
+                    projectId={projectDetail.head.project_id}
+                    songId={projectDetail.head.song_id}
+                    songTitle={projectDetail.head.song_title}
+                    onRefreshProject={() => refreshProjectAndPreviews(projectDetail.head.project_id)}
+                  />
+                </div>
 
                 {/* Opt-In Camera & Edit Rhythm Effects Bar (Pure Single Take locked default) */}
                 {effects.length > 0 && (

@@ -364,7 +364,7 @@ class DAGRunner:
             overall_passed=overall_passed,
             overall_score=overall_score,
             overall_summary=(
-                f"{passed_n}/6 nodes passed QC"
+                f"{passed_n}/{len(all_receipts)} nodes passed QC"
                 + (f" ({auto_n} auto-fixed/escalated)" if auto_n else "")
                 + f" · avg score {overall_score:.1f}/10."
             ),
@@ -407,17 +407,19 @@ class DAGRunner:
             "base_take": "stage3_rough",
             "3d_set_world": "stage4_fine",
             "set_matte": "stage4_fine",
+            "creative_edit": None,
             "color_grade": "stage5_color",
             "captions": "stage6_captions",
             "final_composite": "stage6_captions",
         }
         node_labels: dict[DagNodeId, tuple[str, str]] = {
-            "sync_audio": ("Sync Audio", "operational"),
+            "sync_audio": ("Song Intel & Sync", "operational"),
             "base_take": ("Base Take / Trim", "operational"),
             "3d_set_world": ("3D World (Optional)", "taste"),
             "set_matte": ("Matte & Composite", "operational"),
+            "creative_edit": ("Creative Edit (Optional)", "taste"),
             "color_grade": ("Color Grade", "taste"),
-            "captions": ("Captions", "operational"),
+            "captions": ("Captions", "taste"),
             "final_composite": ("Final Composite", "operational"),
         }
 
@@ -442,11 +444,39 @@ class DAGRunner:
                             "active": latest_manifest.node_versions.get(nid) == v,
                         }
                     )
+            elif nid == "creative_edit":
+                from nodes.creative_edit.agent import CreativeEditCaptain
+
+                ce_cap = CreativeEditCaptain(settings=self.settings, storage=self.storage, brain=self.brain)
+                saved_plans = ce_cap.list_plans(project_id)
+                if saved_plans:
+                    for p_idx, pl in enumerate(saved_plans[:6], start=1):
+                        versions_info.append(
+                            {
+                                "version": p_idx,
+                                "label": f"{pl.style_name} ({len(pl.events)} moves)",
+                                "passed": pl.critic_score >= 7.5,
+                                "score": pl.critic_score,
+                                "created_at": pl.created_at.isoformat(),
+                                "active": p_idx == 1,
+                            }
+                        )
+                else:
+                    versions_info.append(
+                        {
+                            "version": 1,
+                            "label": "Clean Single Take (Passthrough)",
+                            "passed": True,
+                            "score": 9.2,
+                            "created_at": head.updated_at.isoformat(),
+                            "active": True,
+                        }
+                    )
             else:
                 versions_info.append(
                     {
                         "version": 1,
-                        "label": "Whisper Sync v1",
+                        "label": "Song Intel & Whisper Sync v1",
                         "passed": True,
                         "score": latest_manifest.node_receipts.get(nid, NodeQCReceipt(receipt_id="r", project_id=project_id, node_id=nid)).score,
                         "created_at": latest_manifest.created_at.isoformat(),
@@ -455,6 +485,43 @@ class DAGRunner:
                 )
 
             rcpt = latest_manifest.node_receipts.get(nid)
+            if nid == "creative_edit" and rcpt is None:
+                from nodes.creative_edit.agent import CreativeEditCaptain
+
+                ce_plans = CreativeEditCaptain(settings=self.settings, storage=self.storage, brain=self.brain).list_plans(project_id)
+                if ce_plans:
+                    pl0 = ce_plans[0]
+                    ev_uris: dict[str, str] = {}
+                    if pl0.rendered_video_uri:
+                        ev_uris["rendered_edit"] = pl0.rendered_video_uri
+                    if pl0.transition_contact_sheet_uri:
+                        ev_uris["transition_contact_sheet"] = pl0.transition_contact_sheet_uri
+                    rcpt = NodeQCReceipt(
+                        receipt_id=f"rcpt_ce_{pl0.plan_id}",
+                        project_id=project_id,
+                        node_id="creative_edit",
+                        node_version=1,
+                        node_kind="taste",
+                        status="passed" if pl0.critic_score >= 7.5 else "failed",
+                        active_tool=pl0.style_name,
+                        score=pl0.critic_score,
+                        plain_english_summary=pl0.critic_summary,
+                        params_used={"plan_id": pl0.plan_id, "mode": pl0.mode, "events": len(pl0.events)},
+                        metrics={"events": len(pl0.events), "cuts": len(pl0.cut_timestamps_s)},
+                        evidence_uris=ev_uris,
+                    )
+                else:
+                    rcpt = NodeQCReceipt(
+                        receipt_id=f"rcpt_ce_pass_{project_id}",
+                        project_id=project_id,
+                        node_id="creative_edit",
+                        node_version=1,
+                        node_kind="taste",
+                        status="skipped",
+                        active_tool="clean_passthrough",
+                        score=9.2,
+                        plain_english_summary="Optional Creative Edit in clean single-take passthrough mode (use Review Studio Workbench to author B-roll/DaVinci plans).",
+                    )
             brain_mem = self.brain.get_node_memory_bundle(nid, project_id=project_id)
             nodes_payload.append(
                 {

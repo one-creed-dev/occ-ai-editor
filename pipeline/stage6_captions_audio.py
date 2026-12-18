@@ -177,9 +177,62 @@ def build_caption_events(
         window_words = strip_adlib_words(window_words)
     events: list[CaptionEvent] = []
     if window_words:
-        chunk_size = style.max_words_per_chunk
-        for idx in range(0, len(window_words), chunk_size):
-            chunk = window_words[idx : idx + chunk_size]
+        from nodes.sync_audio.song_intel import segment_words_into_editorial_phrases
+
+        # Use persisted SongDramaMap phrases if present, else compute natural breath/punctuation phrases cleanly
+        drama = manifest.drama_map
+        phrases_in_window = (
+            [
+                p
+                for p in drama.phrases
+                if p.end_ms > window_start_ms and p.start_ms < window_end_ms
+            ]
+            if drama and drama.phrases
+            else []
+        )
+
+        grouped_chunks: list[tuple[list[WordTimestamp], str, bool]] = []
+        if phrases_in_window:
+            used_indices: set[int] = set()
+            for ph in phrases_in_window:
+                ph_words = [
+                    (i, w)
+                    for i, w in enumerate(window_words)
+                    if i not in used_indices
+                    and w.end_ms > ph.start_ms - 25
+                    and w.start_ms < ph.end_ms + 25
+                ]
+                if not ph_words:
+                    continue
+                for i, _ in ph_words:
+                    used_indices.add(i)
+                words_only = [w for _, w in ph_words]
+                # Guard against overly long phrases while keeping solo_impact / tight_pair intact
+                if len(words_only) > max(style.max_words_per_chunk, 4):
+                    for sub_i in range(0, len(words_only), style.max_words_per_chunk):
+                        grouped_chunks.append(
+                            (words_only[sub_i : sub_i + style.max_words_per_chunk], "clause", ph.is_punchline)
+                        )
+                else:
+                    grouped_chunks.append((words_only, ph.display_mode, ph.is_punchline))
+        else:
+            auto_phrases = segment_words_into_editorial_phrases(
+                window_words,
+                max_clause_words=style.max_words_per_chunk,
+            )
+            cursor = 0
+            for ph in auto_phrases:
+                n_toks = max(1, len(ph.text.split()))
+                chunk = window_words[cursor : cursor + n_toks]
+                cursor += len(chunk)
+                if chunk:
+                    grouped_chunks.append((chunk, ph.display_mode, ph.is_punchline))
+            if cursor < len(window_words):
+                grouped_chunks.append((window_words[cursor:], "clause", False))
+
+        for chunk, d_mode, is_punch in grouped_chunks:
+            if not chunk:
+                continue
             rel_words: list[WordTimestamp] = []
             for w in chunk:
                 s = max(0, w.start_ms - window_start_ms)
@@ -192,6 +245,8 @@ def build_caption_events(
                     end_ms=rel_words[-1].end_ms,
                     text=raw_text.upper() if style.uppercase else raw_text,
                     words=rel_words,
+                    display_mode=d_mode if d_mode in ("normal", "solo_impact", "tight_pair", "clause") else "clause",  # type: ignore[arg-type]
+                    is_punchline=is_punch,
                 )
             )
         return events
@@ -399,16 +454,19 @@ def render_caption_overlay_pngs(
 
     font_obj = None
     font_emph = None
+    font_solo = None
     if resolved_font:
         try:
             font_obj = ImageFont.truetype(resolved_font, size=font_size)
             font_emph = ImageFont.truetype(resolved_font, size=max(font_size + 2, int(round(font_size * 1.10))))
+            font_solo = ImageFont.truetype(resolved_font, size=max(font_size + 6, int(round(font_size * 1.24))))
         except Exception:
             font_obj = None
     if font_obj is None:
         font_obj = ImageFont.load_default()
         font_emph = font_obj
-    assert font_emph is not None
+        font_solo = font_obj
+    assert font_emph is not None and font_solo is not None
 
     highlight_rgba = (
         (56, 217, 255, 255)
@@ -469,13 +527,16 @@ def render_caption_overlay_pngs(
             s0 = clamp_visual_lead_for_cuts(ev.start_ms / 1000.0, visual_lead_s, cut_timestamps_s)
             slices = [(0, s0, max(s0 + 0.04, chunk_end_s))]
 
-        # Measure full line width & wrap to 2 lines if wider than safe_w
+        # Measure full line width & wrap to 2 lines if wider than safe_w (solo_impact renders +24% larger!)
+        is_solo_event = ev.display_mode == "solo_impact" and len(render_words) <= 2
+        ev_base_font = font_solo if is_solo_event else font_obj
+        ev_line_h = int(round(font_size * (1.42 if is_solo_event else 1.28)))
         probe_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         probe_draw = ImageDraw.Draw(probe_img)
-        space_w = max(6, probe_draw.textbbox((0, 0), " ", font=font_obj, stroke_width=stroke_w)[2])
+        space_w = max(6, probe_draw.textbbox((0, 0), " ", font=ev_base_font, stroke_width=stroke_w)[2])
         word_widths = [
-            probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[2]
-            - probe_draw.textbbox((0, 0), wd, font=font_obj, stroke_width=stroke_w)[0]
+            probe_draw.textbbox((0, 0), wd, font=ev_base_font, stroke_width=stroke_w)[2]
+            - probe_draw.textbbox((0, 0), wd, font=ev_base_font, stroke_width=stroke_w)[0]
             for wd in render_words
         ]
         total_w = sum(word_widths) + space_w * max(0, len(display_words) - 1)
@@ -485,7 +546,7 @@ def render_caption_overlay_pngs(
         else:
             lines_idx = [list(range(len(display_words)))]
 
-        line_h = int(round(font_size * 1.28))
+        line_h = ev_line_h
         pad_x = max(12, int(round(22 * scale)))
         pad_y = max(7, int(round(12 * scale)))
 
@@ -528,8 +589,8 @@ def render_caption_overlay_pngs(
                 for wi in ln:
                     wd_clean = re.sub(r"[^A-Za-z0-9']", "", display_words[wi]).upper()
                     is_active = wi in active_set
-                    is_punch = is_active and wd_clean in emph_set
-                    use_font = font_emph if is_punch else font_obj
+                    is_punch = is_active and (wd_clean in emph_set or ev.is_punchline)
+                    use_font = font_solo if is_solo_event else (font_emph if is_punch else font_obj)
                     y_nudge = -max(1, int(round(font_size * 0.05))) if is_punch else 0
                     fill_col = highlight_rgba if is_active else (246, 244, 236, 255)
                     # Crisp film drop-shadow for editorial legibility against any color grade

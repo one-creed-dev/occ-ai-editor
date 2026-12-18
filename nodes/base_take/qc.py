@@ -5,8 +5,57 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from core.schemas import EditTimeline, ProcessImprovementProposal, StageSnapshot
+from core.schemas import (
+    BrollHandoffMarker,
+    EditTimeline,
+    ProcessImprovementProposal,
+    SongManifest,
+    StageSnapshot,
+)
 from nodes.base import NodeQCEval
+
+
+def build_broll_handoff_markers(
+    manifest: SongManifest,
+    *,
+    window_start_ms: int,
+    window_end_ms: int,
+) -> list[BrollHandoffMarker]:
+    """Emit safe B-roll cutaway windows vs locked punchline-face holds for Node 5 (`creative_edit`)."""
+    from nodes.sync_audio.song_intel import segment_words_into_editorial_phrases
+
+    drama = manifest.drama_map
+    if drama and drama.phrases:
+        phrases = [p for p in drama.phrases if p.end_ms > window_start_ms and p.start_ms < window_end_ms]
+    else:
+        win_words = [w for w in manifest.words if w.end_ms > window_start_ms and w.start_ms < window_end_ms]
+        phrases = segment_words_into_editorial_phrases(win_words)
+
+    markers: list[BrollHandoffMarker] = []
+    for idx, ph in enumerate(phrases):
+        rel_s = max(0, ph.start_ms - window_start_ms)
+        rel_e = max(rel_s + 200, min(window_end_ms - window_start_ms, ph.end_ms - window_start_ms))
+        if ph.is_beat_dropout:
+            kind = "beat_dropout_hero"
+            reason = "Instrumental beat dropped out — hold tight on Tex's vocal delivery."
+        elif ph.is_punchline or not ph.safe_for_broll_cutaway:
+            kind = "punchline_hold_face"
+            reason = "Key punchline bar — keep Tex's face/lip-sync visible (use behind-Tex matte or 4:3 inset only)."
+        else:
+            kind = "safe_broll_cutaway"
+            cues = f" Visual cues: {', '.join(ph.visual_imagery_cues)}." if ph.visual_imagery_cues else ""
+            reason = f"Transitional bar safe for B-roll cutaway / flicker burst.{cues}"
+        markers.append(
+            BrollHandoffMarker(
+                marker_id=f"bm_{idx:03d}",
+                start_ms=rel_s,
+                end_ms=rel_e,
+                kind=kind,  # type: ignore[arg-type]
+                reason=reason,
+                lyric_context=ph.text,
+            )
+        )
+    return markers
 
 
 def evaluate_base_take(

@@ -28,8 +28,11 @@ from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogIte
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from effects.registry import EffectsLibraryService
+from nodes.base_take.qc import build_broll_handoff_markers
 from nodes.captains_council import get_captains_roster, run_captains_review_session
 from nodes.catalog_manager import CatalogManagerAgent
+from nodes.creative_edit import CREATIVE_EDIT_STYLES, STARTER_TOOL_CATALOG, CreativeEditCaptain
+from nodes.sync_audio.song_intel import build_song_drama_map
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
 from pipeline.stage5_color_grade import COLOR_PRESETS
@@ -352,6 +355,220 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             return manifest.model_dump(mode="json")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/songs/{song_id}/drama-map")
+    def compute_song_drama_map(song_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run Node 1 (`song_intel`): local DSP beat/dropout anatomy + optional private Vertex Pro phrasing."""
+        payload = body or {}
+        privacy = str(payload.get("privacy_mode") or "vertex_private")
+        if privacy not in ("vertex_private", "acoustic_only"):
+            privacy = "vertex_private"
+        force = bool(payload.get("force", False))
+        orch = get_orch()
+        try:
+            manifest = orch.stage1.load_manifest(song_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Song '{song_id}' not found.") from exc
+        if manifest.drama_map is not None and not force and manifest.drama_map.privacy_mode == privacy:
+            return {"song_id": song_id, "cached": True, "drama_map": manifest.drama_map.model_dump(mode="json")}
+
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        audio_local: Path | None = None
+        try:
+            audio_local = orch.storage.materialize_uri(manifest.master_uri, cache_dir)
+        except Exception:
+            audio_local = None
+
+        dmap = build_song_drama_map(
+            manifest,
+            audio_path=audio_local,
+            settings=cfg,
+            privacy_mode=privacy,  # type: ignore[arg-type]
+        )
+        updated_manifest = manifest.model_copy(update={"drama_map": dmap})
+        orch.stage1._save_manifest(updated_manifest)
+        return {"song_id": song_id, "cached": False, "drama_map": dmap.model_dump(mode="json")}
+
+    # --- Node 5: Creative Edit Captain (Mode A Brief + Mode B DaVinci .fcpxml Polish + Cloud Run Render) ---
+    def _decorate_edit_plan(plan: Any) -> dict[str, Any]:
+        d = plan.model_dump(mode="json")
+        d["rendered_video_url"] = uri_to_media_url(plan.rendered_video_uri)
+        d["transition_contact_sheet_url"] = uri_to_media_url(plan.transition_contact_sheet_uri)
+        return d
+
+    @app.get("/api/creative-edit/styles")
+    def list_creative_edit_styles() -> dict[str, Any]:
+        return {
+            "styles": CREATIVE_EDIT_STYLES,
+            "tools": STARTER_TOOL_CATALOG,
+        }
+
+    @app.get("/api/projects/{project_id}/creative-edit/plans")
+    def list_project_creative_edit_plans(project_id: str) -> dict[str, Any]:
+        orch = get_orch()
+        head = orch.versioning.get_head(project_id)
+        if head is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        plans = [_decorate_edit_plan(p) for p in cap.list_plans(project_id)]
+        try:
+            manifest = orch.stage1.load_manifest(head.song_id)
+        except FileNotFoundError:
+            manifest = None
+        markers = (
+            [
+                m.model_dump(mode="json")
+                for m in build_broll_handoff_markers(
+                    manifest,
+                    window_start_ms=head.window_start_ms,
+                    window_end_ms=head.window_end_ms,
+                )
+            ]
+            if manifest is not None
+            else []
+        )
+        return {
+            "project_id": project_id,
+            "song_id": head.song_id,
+            "has_drama_map": bool(manifest and manifest.drama_map is not None),
+            "handoff_markers": markers,
+            "plans": plans,
+            "styles": CREATIVE_EDIT_STYLES,
+            "tools": STARTER_TOOL_CATALOG,
+        }
+
+    @app.post("/api/projects/{project_id}/creative-edit/plan")
+    def create_creative_edit_plan(project_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Mode A: Author a Declarative Creative Edit EDL from brief + SongDramaMap + 520-clip catalog."""
+        payload = body or {}
+        orch = get_orch()
+        head = orch.versioning.get_head(project_id)
+        if head is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        try:
+            manifest = orch.stage1.load_manifest(head.song_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Song '{head.song_id}' not found.") from exc
+        clips = orch.stage2.list_clips()
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        cat_agent = CatalogManagerAgent(
+            settings=cfg,
+            storage=orch.storage,
+            brain=orch.brain,
+            song_service=orch.stage1,
+            footage_service=orch.stage2,
+        )
+        plan = cap.plan_from_brief(
+            project_id=project_id,
+            manifest=manifest,
+            window_start_ms=head.window_start_ms,
+            window_end_ms=head.window_end_ms,
+            catalog_clips=clips,
+            brief=str(payload.get("brief") or ""),
+            style_name=str(payload.get("style_name") or "archival_wire_flicker"),
+            allow_genai=bool(payload.get("allow_genai", False)),
+            catalog_agent=cat_agent,
+        )
+        return {"plan": _decorate_edit_plan(plan)}
+
+    @app.post("/api/projects/{project_id}/creative-edit/import-fcpxml")
+    async def import_davinci_fcpxml_endpoint(
+        project_id: str,
+        file: Annotated[UploadFile, File(...)],
+        polish_brief: Annotated[
+            str,
+            Form(),
+        ] = "Keep the core edit backbone, polish weak transitions with 35mm optical flashes/whip-pans, and finish the intro & outro cleanly.",
+        allow_genai: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
+        """Mode B: Upload a DaVinci Resolve `.fcpxml` timeline, resolve clips to GCS catalog, and plan polish pass."""
+        orch = get_orch()
+        head = orch.versioning.get_head(project_id)
+        manifest = None
+        if head:
+            try:
+                manifest = orch.stage1.load_manifest(head.song_id)
+            except FileNotFoundError:
+                manifest = None
+        raw_xml = (await file.read()).decode("utf-8", errors="replace")
+        if not raw_xml.strip():
+            raise HTTPException(status_code=400, detail="Empty FCPXML file.")
+        clips = orch.stage2.list_clips()
+        cap = CreativeEditCaptain(settings=cfg, storage=orch.storage, brain=orch.brain)
+        cat_agent = CatalogManagerAgent(
+            settings=cfg,
+            storage=orch.storage,
+            brain=orch.brain,
+            song_service=orch.stage1,
+            footage_service=orch.stage2,
+        )
+        try:
+            plan, imported = cap.plan_davinci_polish(
+                project_id=project_id,
+                fcpxml_text=raw_xml,
+                fcpxml_filename=file.filename or "davinci_timeline.fcpxml",
+                manifest=manifest,
+                catalog_clips=clips,
+                polish_brief=polish_brief,
+                allow_genai=allow_genai,
+                catalog_agent=cat_agent,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to parse DaVinci FCPXML: {exc}") from exc
+        return {
+            "plan": _decorate_edit_plan(plan),
+            "import_summary": imported.model_dump(mode="json"),
+        }
+
+    @app.post("/api/projects/{project_id}/creative-edit/render-cloud")
+    def trigger_cloud_creative_edit_render(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Offload heavy multi-clip Creative Edit rendering to Cloud Run (`europe-west2`, 0% laptop CPU)."""
+        import subprocess
+
+        plan_id = str(body.get("plan_id") or "").strip()
+        target_height = int(body.get("target_height", 720))
+        if not plan_id:
+            raise HTTPException(status_code=400, detail="plan_id is required.")
+        env_arg = f"OCC_EDIT_PROJECT_ID={project_id},OCC_EDIT_PLAN_ID={plan_id},OCC_EDIT_HEIGHT={target_height}"
+        cmd = [
+            "gcloud",
+            "run",
+            "jobs",
+            "execute",
+            "occ-creative-edit-worker",
+            "--account=96apowell@gmail.com",
+            f"--project={cfg.gcp_project_id}",
+            "--region=europe-west2",
+            "--async",
+            f"--update-env-vars={env_arg}",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Cloud Run trigger failed: {proc.stderr.strip() or proc.stdout.strip()}",
+            )
+        return {
+            "dispatched": True,
+            "region": "europe-west2",
+            "project_id": project_id,
+            "plan_id": plan_id,
+            "output": (proc.stdout + "\n" + proc.stderr).strip(),
+        }
+
+    @app.get("/api/preprod/brief-stub")
+    def get_preprod_brief_stub() -> dict[str, Any]:
+        """Reserved Pre-Production / Shoot Director Captain slot (activates after 10 Hero Videos are loaded)."""
+        return {
+            "status": "reserved_framework_ready",
+            "node_id": "preprod_shoot_director",
+            "description": (
+                "Pre-Production Shoot Director will read Stage 1 SongDramaMap + OCC Brain's 10 Hero Videos "
+                "to output a 1-page Shoot Call Sheet (green-screen camera angles, key/rim lighting direction "
+                "for 3D Blender/Gaussian Splat matching, and targeted London B-roll shot lists)."
+            ),
+            "ready_when": "10 Hero Videos decomposed into OCC Brain Reference Library.",
+        }
 
     # --- Stage 2: Footage, Brainy Catalog Manager Search & Shortlists ---
     def _serialize_footage_clip(clip: FootageCatalogItem) -> dict[str, Any]:

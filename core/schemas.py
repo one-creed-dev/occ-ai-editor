@@ -74,6 +74,46 @@ class AudioMetadata(BaseModel):
     overall_energy: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
+class BeatDropoutSpan(BaseModel):
+    """Detected span where instrumental beat/low-end drops out leaving exposed vocals."""
+
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    low_end_drop_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    note: str = ""
+
+
+class LyricDramaPhrase(BaseModel):
+    """Editorial lyric phrasing unit driven by spoken pauses, beat dropouts, and punchline drama."""
+
+    phrase_id: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    text: str
+    display_mode: Literal["solo_impact", "tight_pair", "clause", "normal"] = "clause"
+    is_punchline: bool = False
+    is_beat_dropout: bool = False
+    safe_for_broll_cutaway: bool = True
+    visual_imagery_cues: list[str] = Field(default_factory=list)
+    energy_score: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class SongDramaMap(BaseModel):
+    """Unified upstream musical & lyrical drama intelligence shared by Base Take, Creative Edit, Color & Captions."""
+
+    song_id: str
+    privacy_mode: Literal["vertex_private", "acoustic_only"] = "vertex_private"
+    bpm: float = Field(default=0.0, ge=0.0)
+    snare_timestamps_ms: list[int] = Field(default_factory=list)
+    beat_dropouts: list[BeatDropoutSpan] = Field(default_factory=list)
+    phrases: list[LyricDramaPhrase] = Field(default_factory=list)
+    solo_impact_words: list[str] = Field(default_factory=list)
+    safe_broll_windows_ms: list[tuple[int, int]] = Field(default_factory=list)
+    punchline_hold_windows_ms: list[tuple[int, int]] = Field(default_factory=list)
+    drama_summary: str = ""
+    generated_at: datetime = Field(default_factory=utc_now)
+
+
 class SongManifest(BaseModel):
     schema_version: str = "1.0"
     song_id: str
@@ -91,6 +131,7 @@ class SongManifest(BaseModel):
     sections: list[SongSection] = Field(default_factory=list)
     reel_windows: list[ReelWindow] = Field(default_factory=list)
     lyric_corrections: list[LyricCorrection] = Field(default_factory=list)
+    drama_map: SongDramaMap | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -401,6 +442,8 @@ class CaptionEvent(BaseModel):
     end_ms: int = Field(ge=0)
     text: str
     words: list[WordTimestamp] = Field(default_factory=list)
+    display_mode: Literal["normal", "solo_impact", "tight_pair", "clause"] = "normal"
+    is_punchline: bool = False
 
 
 class AudioMixSpec(BaseModel):
@@ -674,10 +717,81 @@ DagNodeId = Literal[
     "base_take",
     "3d_set_world",
     "set_matte",
+    "creative_edit",
     "color_grade",
     "captions",
     "final_composite",
 ]
+
+
+class BrollHandoffMarker(BaseModel):
+    """Safe cutaway vs punchline-hold marker emitted by Node 2 (`base_take`) for Node 5 (`creative_edit`)."""
+
+    marker_id: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    kind: Literal["safe_broll_cutaway", "punchline_hold_face", "beat_dropout_hero"] = "safe_broll_cutaway"
+    reason: str = ""
+    lyric_context: str = ""
+
+
+CreativeEditToolName = Literal[
+    "broll_cutaway",
+    "rapid_flicker_burst",
+    "behind_tex_matte_broll",
+    "film_flash_cut",
+    "whip_pan_blur",
+    "archival_4x3_inset",
+    "veo_atmospheric_broll_flash",
+    "veo_keyframe_bridge_transition",
+]
+
+
+class CreativeEditEvent(BaseModel):
+    """Single atomic edit move inside a Declarative Creative Edit Plan (EDL)."""
+
+    event_id: str
+    tool: CreativeEditToolName
+    timeline_start_ms: int = Field(ge=0)
+    timeline_end_ms: int = Field(ge=0)
+    clip_ids: list[str] = Field(default_factory=list)
+    clip_filenames: list[str] = Field(default_factory=list)
+    clip_in_ms: int = Field(default=0, ge=0)
+    params: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    source: Literal["ai_director", "davinci_fcpxml", "davinci_polish"] = "ai_director"
+
+
+class DownstreamColorHint(BaseModel):
+    """Structured grading guidance passed from Node 5 (`creative_edit`) -> Node 6 (`color_grade`)."""
+
+    recommended_preset: str = "french_nocturne_35mm"
+    broll_shot_match_note: str = ""
+    shadow_floor_guidance: str = ""
+    halation_guidance: str = ""
+    cut_heavy_segments_s: list[tuple[float, float]] = Field(default_factory=list)
+
+
+class CreativeEditPlan(BaseModel):
+    """Declarative Edit Decision List authored by Node 5 (`creative_edit`) — Mode A (Brief) or Mode B (DaVinci Polish)."""
+
+    plan_id: str
+    project_id: str
+    mode: Literal["passthrough", "from_scratch", "davinci_polish"] = "from_scratch"
+    style_name: str = "archival_wire_flicker"
+    brief: str = ""
+    source_fcpxml_name: str | None = None
+    window_start_ms: int = Field(default=0, ge=0)
+    window_end_ms: int = Field(default=0, ge=0)
+    events: list[CreativeEditEvent] = Field(default_factory=list)
+    cut_timestamps_s: list[float] = Field(default_factory=list)
+    color_hint: DownstreamColorHint = Field(default_factory=DownstreamColorHint)
+    rendered_video_uri: str | None = None
+    transition_contact_sheet_uri: str | None = None
+    critic_score: float = Field(default=8.5, ge=0.0, le=10.0)
+    critic_summary: str = ""
+    model_used: str = "gemini-3.1-pro-preview"
+    created_at: datetime = Field(default_factory=utc_now)
 NodeKind = Literal["operational", "taste"]
 RuleScope = Literal["one_off", "brain_preference", "hard_rule"]
 QCReceiptStatus = Literal["passed", "auto_fixed", "escalated_passed", "failed", "skipped"]

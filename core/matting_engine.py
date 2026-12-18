@@ -286,6 +286,71 @@ def refine_greenscreen_alpha(
     return (out_alpha, stats) if return_stats else out_alpha
 
 
+def sample_background_lighting_profile(bg_rgb_01: np.ndarray) -> dict[str, Any]:
+    """Sample dominant luminance, left-vs-right key direction, and color cast from any 2D/3D background plate."""
+    h, w = bg_rgb_01.shape[:2]
+    luma = 0.2126 * bg_rgb_01[..., 0] + 0.7152 * bg_rgb_01[..., 1] + 0.0722 * bg_rgb_01[..., 2]
+    avg_luma = float(np.mean(luma))
+    left_luma = float(np.mean(luma[:, : max(1, w // 2)]))
+    right_luma = float(np.mean(luma[:, max(1, w // 2) :]))
+    # Key direction in [-1 (left), +1 (right)]
+    key_dir_x = float(np.clip((right_luma - left_luma) / max(left_luma + right_luma, 0.05), -1.0, 1.0))
+
+    # Dominant tint sampled from brighter 40% of background pixels
+    bright_mask = luma >= float(np.percentile(luma, 60))
+    dom_rgb = (
+        np.mean(bg_rgb_01[bright_mask], axis=0)
+        if np.any(bright_mask)
+        else np.mean(bg_rgb_01.reshape(-1, 3), axis=0)
+    )
+    dom_norm = dom_rgb / max(float(np.mean(dom_rgb)), 1e-4)
+    return {
+        "avg_luma": round(avg_luma, 4),
+        "left_luma": round(left_luma, 4),
+        "right_luma": round(right_luma, 4),
+        "key_dir_x": round(key_dir_x, 3),
+        "dominant_tint_rgb": [round(float(x), 3) for x in np.clip(dom_norm, 0.65, 1.45)],
+    }
+
+
+def relight_foreground_from_background_plate(
+    fg_rgb_01: np.ndarray,
+    alpha: np.ndarray,
+    bg_rgb_01: np.ndarray,
+    *,
+    strength: float = 0.22,
+) -> np.ndarray:
+    """Background-aware directional relighting: aligns Tex's exposure, key side & rim tint to the active background plate."""
+    if strength <= 0.005:
+        return fg_rgb_01
+    prof = sample_background_lighting_profile(bg_rgb_01)
+    h, w = fg_rgb_01.shape[:2]
+    a = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+    # 1. Gentle exposure adaptation toward background mood (capped so skin never crushes or blows out)
+    fg_luma = 0.2126 * fg_rgb_01[..., 0] + 0.7152 * fg_rgb_01[..., 1] + 0.0722 * fg_rgb_01[..., 2]
+    fg_mask = a > 0.5
+    fg_med = float(np.median(fg_luma[fg_mask])) if np.any(fg_mask) else 0.35
+    target_luma = float(np.clip(0.16 + 0.62 * prof["avg_luma"], 0.18, 0.56))
+    exp_ratio = float(np.clip(target_luma / max(fg_med, 0.08), 0.78, 1.24))
+    blended_gain = 1.0 + (exp_ratio - 1.0) * (strength * 1.1)
+
+    # 2. Subtle directional horizontal key gradient matching the background's bright side
+    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    dir_shade = 1.0 + (xs * float(prof["key_dir_x"]) * strength * 0.42)
+
+    # 3. Background color-temp ambient rim + shadow cast (strongest on silhouette edges & dark shadows, protecting skin!)
+    blur_a = cv2.GaussianBlur(a, (0, 0), sigmaX=7.0)
+    rim_mask = np.clip((a - blur_a) * 2.6, 0.0, 1.0)[..., None]
+    shadow_w = np.clip((0.35 - fg_luma) / 0.35, 0.0, 1.0)[..., None]
+    tint = np.array(prof["dominant_tint_rgb"], dtype=np.float32)[None, None, :]
+
+    out = fg_rgb_01 * blended_gain * dir_shade[..., None]
+    tint_blend = np.clip(rim_mask * (strength * 0.75) + shadow_w * (strength * 0.28), 0.0, 0.40)
+    out = out * (1.0 - tint_blend) + (out * tint) * tint_blend
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
 def composite_frame_with_light_wrap(
     fg_despilled_rgb_01: np.ndarray,
     alpha_01: np.ndarray,
@@ -690,6 +755,13 @@ def composite_matte_on_background_video(
                 from core.blender_sets import relight_foreground_from_3d_scene
 
                 fg_rgb = relight_foreground_from_3d_scene(fg_rgb, alpha, blender_spec)
+            else:
+                fg_rgb = relight_foreground_from_background_plate(
+                    fg_rgb,
+                    alpha,
+                    bg_frame,
+                    strength=min(0.26, max(0.10, light_wrap_strength)),
+                )
 
             comp = composite_frame_with_light_wrap(
                 fg_rgb,

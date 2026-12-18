@@ -17,6 +17,7 @@ import {
   Music,
   Palette,
   RefreshCw,
+  Scissors,
   Send,
   ShieldCheck,
   Sparkles,
@@ -50,10 +51,12 @@ interface DagEvidenceTabProps {
 }
 
 const NODE_ICONS: Record<DagNodeId, React.ElementType> = {
+  catalog_manager: Film,
   sync_audio: Music,
   base_take: Film,
   "3d_set_world": Box,
   set_matte: Layers,
+  creative_edit: Scissors,
   color_grade: Palette,
   captions: Type,
   final_composite: ShieldCheck,

@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { ArrowRight, Download, Film, GitBranch, Layers, Palette, Type, Loader2, Lock, ShieldCheck, Zap } from "lucide-react";
+import { ArrowRight, Box, Download, Film, GitBranch, Layers, Music, Palette, Scissors, Type, Loader2, Lock, ShieldCheck, Zap } from "lucide-react";
 import { DagEvidenceResponse, DecisionOption, NodePreviewsResponse, ProjectDetail } from "@/lib/api";
 
 export type DagNodeKey = "base_take" | "set_background" | "color_grade" | "captions_master";
@@ -55,9 +55,84 @@ export function DagRecipeBar({
 
   const busy = composingLabel !== null || exporting1080p;
 
+  const fullDagPills: {
+    id: string;
+    num: number;
+    label: string;
+    optional?: boolean;
+    focusKey?: DagNodeKey;
+    scrollToId?: string;
+    Icon: React.ElementType;
+  }[] = [
+    { id: "sync_audio", num: 1, label: "Song Intel", scrollToId: "creative-edit-workbench", Icon: Music },
+    { id: "base_take", num: 2, label: "Base Take", focusKey: "base_take", Icon: Film },
+    { id: "3d_set_world", num: 3, label: "3D World", optional: true, focusKey: "set_background", Icon: Box },
+    { id: "set_matte", num: 4, label: "Set & Matte", focusKey: "set_background", Icon: Layers },
+    { id: "creative_edit", num: 5, label: "Creative Edit", optional: true, scrollToId: "creative-edit-workbench", Icon: Scissors },
+    { id: "color_grade", num: 6, label: "Color Grade", focusKey: "color_grade", Icon: Palette },
+    { id: "captions", num: 7, label: "Captions", focusKey: "captions_master", Icon: Type },
+    { id: "final_composite", num: 8, label: "Final Master", focusKey: "captions_master", Icon: ShieldCheck },
+  ];
+
+  const evidenceByNode = new Map((dagEvidence?.nodes || []).map((n) => [n.node_id, n]));
+
   return (
     <div className="space-y-3">
-      {/* 4 Composable DAG Nodes: swap any ONE node, freeze the other three */}
+      {/* Full 8-Node Studio Pipeline Strip — exact 1-to-1 mirror with DAG & Evidence */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {fullDagPills.map((node, idx) => {
+            const evNode = evidenceByNode.get(node.id as never);
+            const st = evNode?.receipt?.status;
+            const isFocused = node.focusKey === focusedNode && !node.optional;
+            const NodeIcon = node.Icon;
+            return (
+              <React.Fragment key={node.id}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (node.focusKey) onFocusNode(node.focusKey);
+                    if (node.scrollToId) {
+                      document.getElementById(node.scrollToId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                    isFocused
+                      ? "border-amber-400 bg-amber-400/15 text-amber-200 font-semibold"
+                      : node.id === "creative_edit"
+                        ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400"
+                        : "border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
+                  <NodeIcon className="h-3 w-3 text-amber-400" />
+                  <span>
+                    {node.num}. {node.label}
+                  </span>
+                  {node.optional && (
+                    <span className="text-[9px] uppercase text-zinc-500">opt</span>
+                  )}
+                  {st === "passed" && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
+                  {st === "escalated_passed" && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />}
+                </button>
+                {idx < fullDagPills.length - 1 && (
+                  <ArrowRight className="h-3 w-3 text-zinc-700 shrink-0" />
+                )}
+              </React.Fragment>
+            );
+          })}
+        </div>
+        {onOpenEvidence && (
+          <button
+            type="button"
+            onClick={onOpenEvidence}
+            className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 shrink-0"
+          >
+            <GitBranch className="h-3 w-3" /> Inspect Receipts
+          </button>
+        )}
+      </div>
+
+      {/* 4 Quick-Swap Composable Studio Controls: swap any ONE node, freeze the other three */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
         {/* NODE 1: BASE TAKE */}
         <div

@@ -35,7 +35,7 @@ def test_capability_model_routing_defaults_and_overrides() -> None:
 
 
 def test_captains_roster_and_review_session_api(tmp_path: Path) -> None:
-    assert len(CAPTAIN_ROSTER) == 8
+    assert len(CAPTAIN_ROSTER) == 9
     node_ids = [c.node_id for c in CAPTAIN_ROSTER]
     assert node_ids == [
         "catalog_manager",
@@ -43,6 +43,7 @@ def test_captains_roster_and_review_session_api(tmp_path: Path) -> None:
         "base_take",
         "3d_set_world",
         "set_matte",
+        "creative_edit",
         "color_grade",
         "captions",
         "final_composite",
@@ -58,7 +59,7 @@ def test_captains_roster_and_review_session_api(tmp_path: Path) -> None:
     roster_resp = client.get("/api/captains/roster")
     assert roster_resp.status_code == 200
     rdata = roster_resp.json()
-    assert rdata["total_captains"] == 8
+    assert rdata["total_captains"] == 9
     assert "visual_critic" in rdata["routing_table"]
     assert rdata["routing_table"]["visual_critic"]["tier"] == "pro"
     assert rdata["routing_table"]["bulk_vision"]["tier"] == "flash"
@@ -66,6 +67,6 @@ def test_captains_roster_and_review_session_api(tmp_path: Path) -> None:
     session_resp = client.post("/api/captains/review-session", json={"project_id": "test_proj"})
     assert session_resp.status_code == 200
     sdata = session_resp.json()
-    assert sdata["total_captains"] == 8
-    assert len(sdata["reviews"]) == 8
+    assert sdata["total_captains"] == 9
+    assert len(sdata["reviews"]) == 9
     assert [r["node_id"] for r in sdata["reviews"]] == node_ids

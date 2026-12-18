@@ -28,6 +28,7 @@ from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogIte
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from effects.registry import EffectsLibraryService
+from nodes.catalog_manager import CatalogManagerAgent
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
 from pipeline.stage5_color_grade import COLOR_PRESETS
@@ -44,6 +45,12 @@ class ShortlistRequest(BaseModel):
     song_id: str
     passage_spec: str
     passage_label: str | None = None
+    shoot_id: str | None = None
+
+
+class CatalogSearchRequest(BaseModel):
+    query: str
+    top_k: int = Field(default=24, ge=1, le=60)
     shoot_id: str | None = None
 
 
@@ -345,7 +352,16 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- Stage 2: Footage & Shortlists ---
+    # --- Stage 2: Footage, Brainy Catalog Manager Search & Shortlists ---
+    def _serialize_footage_clip(clip: FootageCatalogItem) -> dict[str, Any]:
+        d = clip.model_dump(mode="json")
+        d["proxy_url"] = uri_to_media_url(clip.proxy_uri)
+        d["video_url"] = f"/api/footage/{clip.clip_id}/video"
+        d["keyframe_urls"] = [u for u in (uri_to_media_url(k) for k in clip.keyframe_uris) if u]
+        sb_uri = clip.catalog_profile.storyboard_uri if clip.catalog_profile else None
+        d["storyboard_url"] = uri_to_media_url(sb_uri) if sb_uri else None
+        return d
+
     @app.get("/api/footage")
     def list_footage(
         song_id: str | None = None,
@@ -355,15 +371,75 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         clips = get_orch().stage2.list_clips(
             shoot_id=shoot_id, song_id=song_id, classification=classification
         )
-        results: list[dict[str, Any]] = []
-        for clip in clips:
-            d = clip.model_dump(mode="json")
-            d["proxy_url"] = uri_to_media_url(clip.proxy_uri)
-            d["video_url"] = f"/api/footage/{clip.clip_id}/video"
-            d["keyframe_urls"] = [u for u in (uri_to_media_url(k) for k in clip.keyframe_uris) if u]
-            results.append(d)
+        results = [_serialize_footage_clip(clip) for clip in clips]
         results.sort(key=lambda c: c.get("filename", ""))
         return results
+
+    @app.post("/api/catalog/search")
+    def search_catalog(body: CatalogSearchRequest) -> dict[str, Any]:
+        """Natural-language creative brief search powered by the Catalog Manager Agent."""
+        orch = get_orch()
+        clips = orch.stage2.list_clips(shoot_id=body.shoot_id)
+        agent = CatalogManagerAgent(
+            settings=cfg,
+            storage=orch.storage,
+            brain=orch.brain,
+            song_service=orch.stage1,
+            footage_service=orch.stage2,
+        )
+        resp = agent.search_catalog(query=body.query, clips=clips, top_k=body.top_k)
+        by_id = {c.clip_id: _serialize_footage_clip(c) for c in clips}
+        enriched_hits: list[dict[str, Any]] = []
+        for h in resp.hits:
+            cid = str(h.get("clip_id", ""))
+            if cid in by_id:
+                enriched_hits.append(
+                    {
+                        **h,
+                        "clip": by_id[cid],
+                    }
+                )
+        return {
+            "query": resp.query,
+            "interpreted_brief": resp.interpreted_brief,
+            "total_catalog_clips": resp.total_catalog_clips,
+            "hits": enriched_hits,
+            "suggested_followups": resp.suggested_followups,
+        }
+
+    @app.get("/api/catalog/stats")
+    def get_catalog_stats() -> dict[str, Any]:
+        """Breakdown of cataloged footage, deduplication savings, and Catalog Manager Brain rules."""
+        orch = get_orch()
+        clips = orch.stage2.list_clips()
+        by_shoot: dict[str, int] = {}
+        by_role: dict[str, int] = {}
+        by_time: dict[str, int] = {}
+        rich_count = 0
+        dup_merged = 0
+        for c in clips:
+            by_shoot[c.shoot_id] = by_shoot.get(c.shoot_id, 0) + 1
+            cp = c.catalog_profile
+            if cp is not None:
+                rich_count += 1
+                dup_merged += len(cp.duplicate_uris)
+                by_role[cp.content_role] = by_role.get(cp.content_role, 0) + 1
+                by_time[cp.time_of_day] = by_time.get(cp.time_of_day, 0) + 1
+            else:
+                role = "performance_lipsync" if c.sync.matched else "b_roll_environment"
+                by_role[role] = by_role.get(role, 0) + 1
+        rules = orch.brain.list_node_rules(node_id="catalog_manager")
+        proposals = orch.brain.list_process_proposals(from_node="catalog_manager", limit=10)
+        return {
+            "total_clips": len(clips),
+            "rich_cataloged_clips": rich_count,
+            "duplicates_merged": dup_merged,
+            "by_shoot": by_shoot,
+            "by_role": by_role,
+            "by_time_of_day": by_time,
+            "brain_rules": [r.model_dump(mode="json") for r in rules],
+            "proposals": [p.model_dump(mode="json") for p in proposals],
+        }
 
     @app.get("/api/footage/{clip_id}/video")
     def stream_footage_clip(clip_id: str) -> FileResponse:

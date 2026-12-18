@@ -60,8 +60,27 @@ ALL_DAG_NODES: tuple[DagNodeId, ...] = (
     "captions",
     "final_composite",
 )
+ALL_RULE_NODES: tuple[DagNodeId, ...] = (*ALL_DAG_NODES, "catalog_manager")
 
 SEEDED_NODE_RULES: list[dict[str, Any]] = [
+    {
+        "rule_id": "seed_catalog_objective_visual_truth",
+        "node_id": "catalog_manager",
+        "scope": "hard_rule",
+        "title": "Tag Objective Visual Truth (Subjects, Architecture, Motion, Light)",
+        "directive": "Describe tangible visual elements (brick walls, council flats, wet roads, people, hands, camera motion, night vs day) rather than over-prescribing final color/effects feel. Treat source folder names as weak hints only.",
+        "param_overrides": {"use_folder_as_weak_hint": True},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_catalog_dedup_first",
+        "node_id": "catalog_manager",
+        "scope": "hard_rule",
+        "title": "Deduplicate Identical Footage Before Vision Tagging",
+        "directive": "Deduplicate raw clips by GCS CRC32C hash first, merging folder hints into one canonical catalog record so the editor never sifts through duplicate takes.",
+        "param_overrides": {"dedup_by_crc32c": True},
+        "source": "seeded",
+    },
     {
         "rule_id": "seed_sync_whisper_words",
         "node_id": "sync_audio",
@@ -393,7 +412,7 @@ class OCCBrain:
 
     def seed_initial_node_memory(self) -> None:
         """Idempotently seed each node's OCC Brain memory with lessons proven across Little history."""
-        for node_id in ALL_DAG_NODES:
+        for node_id in ALL_RULE_NODES:
             r_key = self._node_rules_key(node_id)
             if not self.storage.exists(self.bucket, r_key):
                 seeded = [
@@ -464,7 +483,7 @@ class OCCBrain:
         active: bool | None = None,
         project_id: str | None = None,
     ) -> BrainRule | None:
-        for nid in ALL_DAG_NODES:
+        for nid in ALL_RULE_NODES:
             rules = self.list_node_rules(node_id=nid, include_inactive=True)
             for r in rules:
                 if r.rule_id == rule_id:
@@ -479,7 +498,7 @@ class OCCBrain:
         return None
 
     def delete_node_rule(self, rule_id: str) -> bool:
-        for nid in ALL_DAG_NODES:
+        for nid in ALL_RULE_NODES:
             rules = self.list_node_rules(node_id=nid, include_inactive=True)
             kept = [r for r in rules if r.rule_id != rule_id]
             if len(kept) != len(rules):

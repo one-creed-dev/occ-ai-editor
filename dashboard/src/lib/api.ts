@@ -35,6 +35,32 @@ export interface SongManifest {
   lines: { line_id: string; text: string; start_ms: number; end_ms: number }[];
 }
 
+export interface RichCatalogProfile {
+  content_role: string;
+  source_folder_hints: string[];
+  duplicate_uris: string[];
+  gcs_crc32c: string;
+  visual_elements: string[];
+  subjects: string[];
+  actions: string[];
+  shot_scale: string;
+  camera_motion: string;
+  motion_intensity: "still" | "subtle" | "kinetic" | "chaotic";
+  setting: string;
+  time_of_day: string;
+  lighting_mood: string;
+  raw_palette_tags: string[];
+  usable_start_s: number;
+  usable_end_s: number;
+  quality_score: number;
+  is_junk: boolean;
+  junk_reason: string;
+  editor_pitch: string;
+  vibe_references: string[];
+  storyboard_uri?: string | null;
+  catalog_agent_version: string;
+}
+
 export interface FootageItem {
   clip_id: string;
   shoot_id: string;
@@ -72,6 +98,7 @@ export interface FootageItem {
     notes: string;
   };
   summary_tags: string[];
+  catalog_profile?: RichCatalogProfile | null;
   performance_vibe?: string;
   active_performance_ratio?: number;
   is_usable_performance?: boolean;
@@ -83,6 +110,7 @@ export interface FootageItem {
   proxy_url?: string | null;
   video_url?: string | null;
   keyframe_urls?: string[];
+  storyboard_url?: string | null;
   moments: {
     moment_id: string;
     in_ms: number;
@@ -559,6 +587,33 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface CatalogSearchHit {
+  clip_id: string;
+  filename: string;
+  relevance_score: number;
+  why_it_fits: string;
+  clip: FootageItem;
+}
+
+export interface CatalogSearchResponse {
+  query: string;
+  interpreted_brief: string;
+  total_catalog_clips: number;
+  hits: CatalogSearchHit[];
+  suggested_followups: string[];
+}
+
+export interface CatalogStatsResponse {
+  total_clips: number;
+  rich_cataloged_clips: number;
+  duplicates_merged: number;
+  by_shoot: Record<string, number>;
+  by_role: Record<string, number>;
+  by_time_of_day: Record<string, number>;
+  brain_rules: BrainRule[];
+  proposals: ProcessImprovementProposal[];
+}
+
 export const api = {
   health: () => apiFetch<{ status: string; project_id: string; flash_model: string }>("/api/health"),
   presets: () => apiFetch<PresetsResponse>("/api/presets"),
@@ -787,6 +842,12 @@ export const api = {
       `/api/brain/proposals/${encodeURIComponent(proposalId)}`,
       { method: "PATCH", body: JSON.stringify({ status }) }
     ),
+  searchCatalog: (query: string, top_k = 24, shoot_id?: string | null) =>
+    apiFetch<CatalogSearchResponse>("/api/catalog/search", {
+      method: "POST",
+      body: JSON.stringify({ query, top_k, shoot_id: shoot_id || null }),
+    }),
+  catalogStats: () => apiFetch<CatalogStatsResponse>("/api/catalog/stats"),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();
     const ext = audioBlob.type.includes("mp4") ? "m4a" : "webm";

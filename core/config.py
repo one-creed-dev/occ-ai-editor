@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -25,6 +26,7 @@ class OCCSettings(BaseSettings):
     gcp_project_id: str = Field(default="occ-ai-517417", alias="GCP_PROJECT_ID")
     gcp_vertex_location: str = Field(default="global", alias="GCP_VERTEX_LOCATION")
     gcp_storage_region: str = Field(default="EU", alias="GCP_STORAGE_REGION")
+    google_application_credentials: str = Field(default="", alias="GOOGLE_APPLICATION_CREDENTIALS")
 
     # Storage & Catalog persistence mode
     storage_mode: Literal["local", "gcs"] = Field(default="local", alias="OCC_STORAGE_MODE")
@@ -68,6 +70,16 @@ class OCCSettings(BaseSettings):
     @classmethod
     def _resolve_workspace_dir(cls, v: Path) -> Path:
         return v if v.is_absolute() else (REPO_ROOT / v).resolve()
+
+    @field_validator("google_application_credentials", mode="after")
+    @classmethod
+    def _export_gac(cls, v: str) -> str:
+        clean = v.strip()
+        if clean and not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+            p = Path(clean).expanduser()
+            if p.exists():
+                os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(p)
+        return clean
 
 
 def get_settings(**overrides: object) -> OCCSettings:

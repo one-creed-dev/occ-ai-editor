@@ -206,6 +206,50 @@ class SubClipMoment(BaseModel):
     composite_candidate: bool = False
 
 
+CatalogContentRole = Literal[
+    "performance_lipsync",
+    "b_roll_subject",
+    "b_roll_environment",
+    "texture_surface",
+    "driving_vehicle",
+    "drone_aerial",
+    "cctv_surveillance",
+    "walking_tracking",
+    "bts_chatter",
+    "junk_unusable",
+]
+
+
+class RichCatalogProfile(BaseModel):
+    """Brainy Catalog Manager visual truth & editor reach-for profile for any raw footage clip."""
+
+    content_role: CatalogContentRole = "b_roll_environment"
+    source_folder_hints: list[str] = Field(default_factory=list)
+    duplicate_uris: list[str] = Field(default_factory=list)
+    gcs_crc32c: str = ""
+    visual_elements: list[str] = Field(default_factory=list)
+    subjects: list[str] = Field(default_factory=list)
+    actions: list[str] = Field(default_factory=list)
+    shot_scale: str = "medium"
+    camera_motion: str = "handheld"
+    motion_intensity: Literal["still", "subtle", "kinetic", "chaotic"] = "subtle"
+    setting: str = "unknown"
+    time_of_day: Literal[
+        "night", "dusk_golden", "overcast_day", "bright_day", "interior_dark", "studio", "unknown"
+    ] = "unknown"
+    lighting_mood: str = "natural"
+    raw_palette_tags: list[str] = Field(default_factory=list)
+    usable_start_s: float = Field(default=0.0, ge=0.0)
+    usable_end_s: float = Field(default=0.0, ge=0.0)
+    quality_score: float = Field(default=7.5, ge=0.0, le=10.0)
+    is_junk: bool = False
+    junk_reason: str = ""
+    editor_pitch: str = ""
+    vibe_references: list[str] = Field(default_factory=list)
+    storyboard_uri: str | None = None
+    catalog_agent_version: str = "v1_catalog_brain"
+
+
 class FootageCatalogItem(BaseModel):
     schema_version: str = "1.0"
     clip_id: str
@@ -223,6 +267,7 @@ class FootageCatalogItem(BaseModel):
     green_screen: GreenScreenAssessment = Field(default_factory=GreenScreenAssessment)
     moments: list[SubClipMoment] = Field(default_factory=list)
     summary_tags: list[str] = Field(default_factory=list)
+    catalog_profile: RichCatalogProfile | None = None
     performance_vibe: PerformanceVibe = "unknown"
     active_performance_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
     is_usable_performance: bool = True
@@ -620,6 +665,7 @@ class BrainFeedbackEvent(BaseModel):
 # =============================================================================
 
 DagNodeId = Literal[
+    "catalog_manager",
     "sync_audio",
     "base_take",
     "3d_set_world",

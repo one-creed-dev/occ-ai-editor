@@ -1,0 +1,54 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: occ-catalog-worker
+  labels:
+    app: occ-ai-editor
+    tier: catalog-manager-worker
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          serviceAccountName: occ-editor-runtime@occ-ai-517417.iam.gserviceaccount.com
+          timeoutSeconds: 3600
+          maxRetries: 1
+          containers:
+            - image: europe-west2-docker.pkg.dev/occ-ai-517417/occ-containers/occ-catalog-worker:latest
+              resources:
+                limits:
+                  cpu: "4"
+                  memory: 8Gi
+              env:
+                - name: GCP_PROJECT_ID
+                  value: "occ-ai-517417"
+                - name: GCP_VERTEX_LOCATION
+                  value: "global"
+                - name: OCC_STORAGE_MODE
+                  value: "gcs"
+                - name: OCC_OFFLINE_NO_LLM
+                  value: "false"
+                - name: GCS_BUCKET_RAW_FOOTAGE
+                  value: "occ-raw-footage"
+                - name: GCS_BUCKET_MANIFESTS
+                  value: "occ-song-and-catalog-manifests"
+                - name: GCS_BUCKET_PROXIES
+                  value: "occ-proxies-and-intermediates"
+                - name: GCS_BUCKET_FINAL_RENDERS
+                  value: "occ-final-renders"
+                - name: GCS_BUCKET_BRAIN
+                  value: "occ-brain-preferences"
+                - name: OCC_CATALOG_PREFIX
+                  value: "archive/tex_drive/"
+                - name: OCC_CATALOG_SHOOT_ID
+                  value: "tex_archive_drive"
+                - name: OCC_CATALOG_LIMIT
+                  value: "20"
+                - name: OCC_CATALOG_STRATIFIED
+                  value: "true"
+                - name: OCC_CATALOG_SKIP_EXISTING
+                  value: "true"

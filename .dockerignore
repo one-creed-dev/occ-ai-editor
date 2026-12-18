@@ -1,0 +1,25 @@
+# Keep Cloud Build upload tarball tiny (<500 KB) — zero heavy media or local venvs!
+.git/
+.venv/
+.occ_workspace/
+.env
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+**/__pycache__/
+*.pyc
+dashboard/
+docs/
+tests/
+assets/
+*.mp4
+*.mov
+*.mxf
+*.wav
+*.mp3
+*.arw
+*.jpg
+*.jpeg
+*.png
+*.cube
+*.ttf

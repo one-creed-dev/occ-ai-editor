@@ -1,0 +1,12 @@
+# Slim CPU-only runtime requirements for Cloud Run Job `occ-catalog-worker`
+pydantic>=2.7,<3.0
+pydantic-settings>=2.2,<3.0
+numpy>=1.26
+scipy>=1.11
+pillow>=10.0
+opencv-python-headless>=4.9
+rapidfuzz>=3.6
+google-genai>=1.0.0
+google-cloud-storage>=2.16
+google-cloud-firestore>=2.16
+python-dotenv>=1.0

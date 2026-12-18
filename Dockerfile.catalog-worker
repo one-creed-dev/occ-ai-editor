@@ -1,0 +1,25 @@
+# OCC AI Video Editor — Cloud Run Jobs CPU Catalog Manager Worker (`europe-west2`)
+# Runs next to `gs://occ-raw-footage` (London) for $0 egress & 0% laptop CPU load.
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    OCC_STORAGE_MODE=gcs \
+    OCC_WORKSPACE_DIR=/tmp/occ_workspace
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.catalog.txt /app/requirements.catalog.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /app/requirements.catalog.txt
+
+COPY core /app/core
+COPY pipeline /app/pipeline
+COPY nodes /app/nodes
+
+ENTRYPOINT ["python", "-m", "nodes.catalog_manager.worker"]

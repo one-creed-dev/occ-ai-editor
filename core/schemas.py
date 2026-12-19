@@ -895,6 +895,88 @@ class NodeLearningEntry(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+GapClassification = Literal["FIXABLE_NOW", "TOOL_CEILING", "TASTE_LOCKED"]
+
+
+class DefectGate(BaseModel):
+    """Zero-tolerance objective binary QC gate for an operational or visual requirement."""
+
+    gate_id: str
+    label: str
+    passed: bool = True
+    measured: str = ""
+    threshold: str = ""
+    evidence_timestamp_s: float | None = None
+
+
+class GapToTenItem(BaseModel):
+    """Explicit diagnosis of what stops a node/segment from earning a genuine 10/10."""
+
+    gap_id: str
+    classification: GapClassification = "FIXABLE_NOW"
+    target_node: DagNodeId = "creative_edit"
+    timestamp_s: float | None = None
+    clip_uid: str | None = None
+    description: str
+    fix_action: str = ""
+    missing_capability: str = ""
+
+
+class CrossNodeWorkOrder(BaseModel):
+    """Actionable dispatch issued by the Grand Critic / Showrunner to a specialist Captain."""
+
+    order_id: str
+    pass_index: int = Field(default=1, ge=1)
+    from_node: DagNodeId = "final_composite"
+    to_node: DagNodeId
+    clip_uid: str | None = None
+    timestamp_s: float | None = None
+    defect_summary: str
+    directive: str
+    params_patch: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["dispatched", "applied", "verified", "ceiling_hit"] = "dispatched"
+    artifact_uri: str | None = None
+    result_note: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class CrewCaptainSignOff(BaseModel):
+    """Per-Captain verification receipt for a multi-track timeline segment."""
+
+    node_id: DagNodeId
+    captain_title: str
+    status: Literal["passed", "converged", "ceiling_hit", "taste_locked", "failed", "skipped"] = "passed"
+    score: float = Field(default=9.0, ge=0.0, le=10.0)
+    engine_used: str = ""
+    binary_gates: list[DefectGate] = Field(default_factory=list)
+    gaps_to_ten: list[GapToTenItem] = Field(default_factory=list)
+    evidence_uris: dict[str, str] = Field(default_factory=dict)
+    summary: str = ""
+
+
+class SegmentCrewConvergenceReport(BaseModel):
+    """End-to-end multi-Captain convergence trace attached to a TimelineSegmentRender."""
+
+    report_id: str
+    passes_run: int = Field(default=1, ge=1)
+    converged: bool = False
+    stop_reason: Literal[
+        "all_gates_passed_converged",
+        "tool_ceiling_reached",
+        "taste_locked_ready_for_human",
+        "max_passes_reached",
+    ] = "all_gates_passed_converged"
+    final_score: float = Field(default=9.0, ge=0.0, le=10.0)
+    watched_full_video: bool = True
+    score_trajectory: list[float] = Field(default_factory=list)
+    captain_signoffs: list[CrewCaptainSignOff] = Field(default_factory=list)
+    work_orders: list[CrossNodeWorkOrder] = Field(default_factory=list)
+    binary_gates: list[DefectGate] = Field(default_factory=list)
+    gaps_to_ten: list[GapToTenItem] = Field(default_factory=list)
+    grand_critic_summary: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class NodeQCReceipt(BaseModel):
     """Structured Node QC & Decision Receipt emitted alongside every DAG node artifact."""
 
@@ -919,6 +1001,8 @@ class NodeQCReceipt(BaseModel):
     evidence_uris: dict[str, str] = Field(default_factory=dict)
     issues: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
+    binary_gates: list[DefectGate] = Field(default_factory=list)
+    gaps_to_ten: list[GapToTenItem] = Field(default_factory=list)
     improvement_proposals: list[ProcessImprovementProposal] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
 

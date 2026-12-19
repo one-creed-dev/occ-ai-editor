@@ -442,10 +442,88 @@ export interface TimelineClipItem {
   opacity: number;
   speed_factor: number;
   matte_mode: "none" | "rvm_person" | "luma_stars";
+  matte_tier?: "auto" | "tier1_rvm_resnet50" | "tier2_isnet_fused";
+  owner_node?: DagNodeId;
+  grade_black_floor_override?: number | null;
+  grade_gamma_override?: number | null;
+  replaced_by_set_uri?: string | null;
+  source_tc_offset_ms?: number;
   fade_in_ms: number;
   fade_out_ms: number;
   enabled: boolean;
   notes: string;
+}
+
+export type GapClassification = "FIXABLE_NOW" | "TOOL_CEILING" | "TASTE_LOCKED";
+
+export interface DefectGateItem {
+  gate_id: string;
+  label: string;
+  passed: boolean;
+  measured: string;
+  threshold: string;
+  evidence_timestamp_s?: number | null;
+}
+
+export interface GapToTenItem {
+  gap_id: string;
+  classification: GapClassification;
+  target_node: DagNodeId;
+  timestamp_s?: number | null;
+  clip_uid?: string | null;
+  description: string;
+  fix_action: string;
+  missing_capability: string;
+}
+
+export interface CrossNodeWorkOrderItem {
+  order_id: string;
+  pass_index: number;
+  from_node: DagNodeId;
+  to_node: DagNodeId;
+  clip_uid?: string | null;
+  timestamp_s?: number | null;
+  defect_summary: string;
+  directive: string;
+  params_patch: Record<string, unknown>;
+  status: "dispatched" | "applied" | "verified" | "ceiling_hit";
+  artifact_uri?: string | null;
+  artifact_url?: string | null;
+  result_note: string;
+  created_at: string;
+}
+
+export interface CrewCaptainSignOffItem {
+  node_id: DagNodeId;
+  captain_title: string;
+  status: "passed" | "converged" | "ceiling_hit" | "taste_locked" | "failed" | "skipped";
+  score: number;
+  engine_used: string;
+  binary_gates: DefectGateItem[];
+  gaps_to_ten: GapToTenItem[];
+  evidence_uris: Record<string, string>;
+  evidence_urls?: Record<string, string>;
+  summary: string;
+}
+
+export interface SegmentCrewConvergenceReportItem {
+  report_id: string;
+  passes_run: number;
+  converged: boolean;
+  stop_reason:
+    | "all_gates_passed_converged"
+    | "tool_ceiling_reached"
+    | "taste_locked_ready_for_human"
+    | "max_passes_reached";
+  final_score: number;
+  watched_full_video: boolean;
+  score_trajectory: number[];
+  captain_signoffs: CrewCaptainSignOffItem[];
+  work_orders: CrossNodeWorkOrderItem[];
+  binary_gates: DefectGateItem[];
+  gaps_to_ten: GapToTenItem[];
+  grand_critic_summary: string;
+  created_at: string;
 }
 
 export interface TimelineTransitionItem {
@@ -482,6 +560,7 @@ export interface TimelineSegmentRenderItem {
   critic_score: number;
   critic_summary: string;
   issues: string[];
+  crew_report?: SegmentCrewConvergenceReportItem | null;
   created_at: string;
 }
 
@@ -1253,7 +1332,14 @@ export const api = {
     }),
   renderTimelineSegmentCloud: (
     projectId: string,
-    payload: { start_s: number; end_s: number; label: string; grade_mode?: string; target_height?: number }
+    payload: {
+      start_s: number;
+      end_s: number;
+      label: string;
+      grade_mode?: string;
+      target_height?: number;
+      max_passes?: number;
+    }
   ) =>
     apiFetch<{ dispatched: boolean; region: string; label: string; output: string }>(
       `/api/projects/${encodeURIComponent(projectId)}/timeline/render-segment`,

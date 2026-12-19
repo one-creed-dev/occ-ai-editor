@@ -34,7 +34,13 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.matting_engine import slog3_to_neutral_rec709
-from core.schemas import FootageCatalogItem, utc_now
+from core.schemas import (
+    CrewCaptainSignOff,
+    DagNodeId,
+    FootageCatalogItem,
+    SegmentCrewConvergenceReport,
+    utc_now,
+)
 from core.storage import StorageBackend, build_storage
 from nodes.creative_edit.fcpxml_importer import parse_fcpxml_time_ms
 from nodes.creative_edit.tools import apply_whip_pan_blur_frame, cover_crop_resize
@@ -71,6 +77,12 @@ class TimelineClip(BaseModel):
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     speed_factor: float = Field(default=1.0, gt=0.05, le=16.0)
     matte_mode: MatteMode = "none"
+    matte_tier: Literal["auto", "tier1_rvm_resnet50", "tier2_isnet_fused"] = "auto"
+    owner_node: DagNodeId = "creative_edit"
+    grade_black_floor_override: float | None = None
+    grade_gamma_override: float | None = None
+    replaced_by_set_uri: str | None = None
+    source_tc_offset_ms: int = 0
     fade_in_ms: int = Field(default=0, ge=0)
     fade_out_ms: int = Field(default=0, ge=0)
     enabled: bool = True
@@ -108,6 +120,7 @@ class TimelineSegmentRender(BaseModel):
     critic_score: float = Field(default=0.0, ge=0.0, le=10.0)
     critic_summary: str = ""
     issues: list[str] = Field(default_factory=list)
+    crew_report: SegmentCrewConvergenceReport | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -532,24 +545,35 @@ def apply_bw_cinema_grade(
     is_slog3: bool = True,
     film_grain: float = 0.014,
     is_still: bool = False,
+    black_floor_override: float | None = None,
+    gamma_override: float | None = None,
 ) -> np.ndarray:
-    """Adaptive high-contrast 35mm monochrome cinema grade (velvet blacks + luminous skin/jacket highlights in night footage)."""
+    """Adaptive high-contrast 35mm monochrome cinema grade with per-shot Colorist Captain overrides."""
     luma_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
-    if is_still:
-        # Preserve crisp starry sky & moonlit skyline PNG contrast without shifting black floor
+    if is_still and black_floor_override is None and gamma_override is None:
         return cv2.cvtColor(luma_u8, cv2.COLOR_GRAY2RGB)
 
     f = luma_u8.astype(np.float32) / 255.0
+    if is_still:
+        bf = float(black_floor_override) if black_floor_override is not None else 0.0
+        gm = float(gamma_override) if gamma_override is not None else 1.0
+        f = np.clip((f - bf) / max(0.20, 1.0 - bf), 0.0, 1.0)
+        f = np.power(f, gm)
+        graded = np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(graded, cv2.COLOR_GRAY2RGB)
+
     if is_slog3:
-        # Sony S-Log3 night black floor sits around ~0.12-0.14; anchor true velvet obsidian black cleanly!
-        f = np.clip((f - 0.125) / 0.62, 0.0, 1.0)
-        f = np.power(f, 0.80)
+        bf = float(black_floor_override) if black_floor_override is not None else 0.125
+        gm = float(gamma_override) if gamma_override is not None else 0.80
+        f = np.clip((f - bf) / max(0.25, 0.745 - bf), 0.0, 1.0)
+        f = np.power(f, gm)
     else:
-        # Low-key night Rec.709 (e.g. C0186 / C0116): keep night skies pure black while preserving highlights
+        bf = float(black_floor_override) if black_floor_override is not None else 0.058
+        gm = float(gamma_override) if gamma_override is not None else 1.02
         p98 = float(np.percentile(f, 99.0))
-        gain = float(np.clip(0.80 / max(p98, 0.30), 1.0, 1.38))
-        f = np.clip((f - 0.058) * gain, 0.0, 1.0)
-        f = np.power(f, 1.02)
+        gain = float(np.clip(0.82 / max(p98, 0.28), 1.0, 1.42))
+        f = np.clip((f - bf) * gain, 0.0, 1.0)
+        f = np.power(f, gm)
 
     # Filmic high-contrast noir S-curve (keeps deep blacks clean while letting face/jacket highlights sing)
     f = np.clip(f + 0.045 * np.sin(2.0 * np.pi * f - np.pi), 0.0, 1.0)
@@ -716,7 +740,7 @@ def _draw_title_overlay(frame_rgb: np.ndarray, title: TimelineTitle) -> np.ndarr
     pil = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(pil)
 
-    font_size = int(round(h * (0.165 if title.style == "hero_yellow" else 0.028)))
+    font_size = int(round(h * (0.165 if title.style == "hero_yellow" else 0.036)))
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.load_default()
     # Clean bold sans-serif matching DaVinci's crisp yellow titles & readable subtitles
     hero_candidates = (
@@ -810,6 +834,9 @@ def render_timeline_segment(
     output_mp4: Path,
     models_dir: Path,
     storage: StorageBackend | None = None,
+    gemini: GeminiRouter | None = None,
+    gcs_evidence_prefix: str = "",
+    matte_signoffs_out: list[CrewCaptainSignOff] | None = None,
     target_height: int = 720,
     grade_mode: TimelineGradeMode | None = None,
 ) -> Path:
@@ -872,7 +899,7 @@ def render_timeline_segment(
                         dur_ms_file = int(round((ctot / max(cfps, 1.0)) * 1000.0))
                         if delta < dur_ms_file:
                             eff_in = delta
-                true_in_ms[c.clip_uid] = eff_in
+                true_in_ms[c.clip_uid] = max(0, eff_in + int(c.source_tc_offset_ms))
                 print(
                     f"  [timeline_render] {c.clip_uid} {c.filename}: cfps={cfps:.2f} true_in={eff_in / 1000.0:.2f}s (fallback={c.source_in_ms / 1000.0:.2f}s)",
                     flush=True,
@@ -907,7 +934,39 @@ def render_timeline_segment(
         last_rgb[c.clip_uid] = rgb
         return rgb
 
-    # Pre-compute neural RVM alphas for any clip with matte_mode == "rvm_person" (temporal recurrent pass!)
+    # Pre-compute luma-star RGBA layers FIRST so the Matte Captain can inspect live star-composite checkplates!
+    star_layers: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for c in seg_clips:
+        if c.matte_mode == "luma_stars" and c.clip_uid in still_cache:
+            resized = cover_crop_resize(still_cache[c.clip_uid], out_w, out_h)
+            star_layers[c.clip_uid] = extract_luma_stars_layer(resized)
+
+    def _build_bg_sample_for_clip(fg_clip: TimelineClip) -> np.ndarray | None:
+        """Render a representative background composite behind `fg_clip` (sky + stars) for Matte Captain QC."""
+        mid_ms = (max(start_ms, fg_clip.timeline_start_ms) + min(end_ms, fg_clip.timeline_end_ms)) // 2
+        bg_c = np.zeros((out_h, out_w, 3), dtype=np.float32)
+        lower = [x for x in seg_clips if x.lane < fg_clip.lane and x.timeline_start_ms <= mid_ms < x.timeline_end_ms]
+        lower.sort(key=lambda x: x.lane)
+        if not lower:
+            return None
+        for lc in lower:
+            if lc.matte_mode == "luma_stars" and lc.clip_uid in star_layers:
+                s_rgb, s_a = star_layers[lc.clip_uid]
+                if abs(lc.pos_y) > 0.05:
+                    dy = int(round((-lc.pos_y / 100.0) * out_h))
+                    s_a = cv2.warpAffine(s_a, np.float32([[1, 0, 0], [0, 1, dy]]), (out_w, out_h), borderValue=0.0)
+                a3 = np.clip(s_a, 0.0, 1.0)[..., None]
+                bg_c = np.clip(1.0 - (1.0 - bg_c) * (1.0 - s_rgb * a3), 0.0, 1.0)
+            elif lc.is_still and lc.clip_uid in still_cache:
+                lr, cm = _apply_crop_and_transform(still_cache[lc.clip_uid], lc, out_w, out_h)
+                lu = apply_bw_cinema_grade(lr, is_still=True) if eff_grade == "bw_cinema_high_contrast" else lr
+                a3 = np.clip(cm * lc.opacity, 0.0, 1.0)[..., None]
+                bg_c = bg_c * (1.0 - a3) + (lu.astype(np.float32) / 255.0) * a3
+        return np.clip(bg_c * 255.0, 0, 255).astype(np.uint8)
+
+    # Delegate EVERY foreground cutout clip to the real Nocturnal Matte Captain (ResNet50 + ISNet + Magenta QC)!
+    from nodes.set_matte.nocturnal import run_nocturnal_matte_captain
+
     rvm_alpha_maps: dict[str, dict[int, np.ndarray]] = {}
     for c in seg_clips:
         if c.matte_mode != "rvm_person" or c.is_still:
@@ -922,23 +981,29 @@ def render_timeline_segment(
                     frame_indices.append(f_i)
                     raw_frames.append(cover_crop_resize(fr, out_w, out_h))
         if raw_frames:
-            alphas = _compute_rvm_alphas_for_frames(
-                raw_frames,
-                models_dir,
-                storage=storage,
-                prefer_fast_preview=(target_height <= 720),
+            start_tier: Literal["tier1_rvm_resnet50", "tier2_isnet_fused"] = (
+                "tier2_isnet_fused" if c.matte_tier == "tier2_isnet_fused" else "tier1_rvm_resnet50"
             )
+            bg_sample = _build_bg_sample_for_clip(c)
+            alphas, signoff = run_nocturnal_matte_captain(
+                clip_uid=c.clip_uid,
+                frames_rgb=raw_frames,
+                models_dir=models_dir,
+                out_dir=output_mp4.parent / "matte_qc",
+                storage=storage,
+                gemini=gemini,
+                gcs_evidence_prefix=gcs_evidence_prefix,
+                bg_composite_rgb=bg_sample,
+                clip_start_s=max(start_ms, c.timeline_start_ms) / 1000.0,
+                fps=fps,
+                start_tier=start_tier,
+            )
+            if matte_signoffs_out is not None:
+                matte_signoffs_out.append(signoff)
             rvm_alpha_maps[c.clip_uid] = dict(zip(frame_indices, alphas, strict=False))
             # Reset reader state so the main encode loop starts cleanly at frame 0 of this clip
             last_pos[c.clip_uid] = -999
             last_rgb.pop(c.clip_uid, None)
-
-    # Pre-compute luma-star RGBA layers for checkerboard star-lettering PNGs
-    star_layers: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for c in seg_clips:
-        if c.matte_mode == "luma_stars" and c.clip_uid in still_cache:
-            resized = cover_crop_resize(still_cache[c.clip_uid], out_w, out_h)
-            star_layers[c.clip_uid] = extract_luma_stars_layer(resized)
 
     tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_noaudio.mp4")
     enc = subprocess.Popen(
@@ -1030,6 +1095,8 @@ def render_timeline_segment(
                         is_slog3=looks_slog,
                         film_grain=0.0 if c.is_still else 0.012,
                         is_still=c.is_still,
+                        black_floor_override=c.grade_black_floor_override,
+                        gamma_override=c.grade_gamma_override,
                     )
                 else:
                     layer_u8 = layer_raw_u8
@@ -1137,9 +1204,10 @@ def build_before_after_sheet(
     start_ms: int,
     end_ms: int,
     out_jpg: Path,
-    sample_count: int = 6,
+    sample_count: int = 8,
+    explicit_timestamps_s: list[float] | None = None,
 ) -> Path | None:
-    """Build a crisp side-by-side comparison grid: LEFT = Original DaVinci Cut | RIGHT = OCC Raw Rebuild."""
+    """Build a crisp FULL-FRAME aspect-preserving comparison sheet: TOP = Original | BOTTOM = OCC Rebuild."""
     cap_o = cv2.VideoCapture(str(original_video_path))
     cap_r = cv2.VideoCapture(str(rebuilt_video_path))
     if not cap_o.isOpened() or not cap_r.isOpened():
@@ -1148,33 +1216,64 @@ def build_before_after_sheet(
         return None
     fps_o = float(cap_o.get(cv2.CAP_PROP_FPS) or 24.0)
     fps_r = float(cap_r.get(cv2.CAP_PROP_FPS) or 24.0)
+    vw = int(cap_r.get(cv2.CAP_PROP_FRAME_WIDTH) or 720)
+    vh = int(cap_r.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1280)
     dur_s = max(0.5, (end_ms - start_ms) / 1000.0)
+    start_s = start_ms / 1000.0
+    end_s = end_ms / 1000.0
 
-    # Bias sample timestamps toward key action moments (intro/mid/masking/outro)
-    fracs = np.linspace(0.08, 0.94, max(2, sample_count))
-    rows: list[np.ndarray] = []
-    tw, th = 420, 236
-    for frac in fracs:
-        rel_s = float(frac * dur_s)
-        abs_s = (start_ms / 1000.0) + rel_s
+    if explicit_timestamps_s:
+        abs_times = sorted({max(start_s, min(end_s - 0.08, t)) for t in explicit_timestamps_s})
+    else:
+        abs_times = [start_s + float(f * dur_s) for f in np.linspace(0.06, 0.94, max(4, sample_count))]
+
+    # Match full portrait/landscape aspect ratio so ZERO moon, horizon, or subtitle ever gets cropped!
+    if vh >= vw:
+        tw, th = 240, 426
+    else:
+        tw, th = 384, 216
+
+    orig_tiles: list[np.ndarray] = []
+    rebuilt_tiles: list[np.ndarray] = []
+    for abs_s in abs_times:
+        rel_s = max(0.0, abs_s - start_s)
         cap_o.set(cv2.CAP_PROP_POS_FRAMES, int(round(abs_s * fps_o)))
         cap_r.set(cv2.CAP_PROP_POS_FRAMES, int(round(rel_s * fps_r)))
         ok_o, bgr_o = cap_o.read()
         ok_r, bgr_r = cap_r.read()
-        tile_o = cover_crop_resize(bgr_o, tw, th) if (ok_o and bgr_o is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
-        tile_r = cover_crop_resize(bgr_r, tw, th) if (ok_r and bgr_r is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
-        cv2.rectangle(tile_o, (0, 0), (195, 24), (12, 12, 16), -1)
-        cv2.putText(tile_o, f"ORIG {abs_s:.2f}s", (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (190, 190, 200), 1, cv2.LINE_AA)
-        cv2.rectangle(tile_r, (0, 0), (225, 24), (12, 12, 16), -1)
-        cv2.putText(tile_r, f"REBUILT {abs_s:.2f}s", (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (66, 220, 255), 1, cv2.LINE_AA)
-        rows.append(np.hstack([tile_o, tile_r]))
+        tile_o = cv2.resize(bgr_o, (tw, th), interpolation=cv2.INTER_AREA) if (ok_o and bgr_o is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
+        tile_r = cv2.resize(bgr_r, (tw, th), interpolation=cv2.INTER_AREA) if (ok_r and bgr_r is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
+        cv2.rectangle(tile_o, (0, 0), (tw, 26), (12, 12, 16), -1)
+        cv2.putText(tile_o, f"ORIG {abs_s:.2f}s", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 215, 60), 1, cv2.LINE_AA)
+        cv2.rectangle(tile_r, (0, 0), (tw, 26), (12, 12, 16), -1)
+        cv2.putText(tile_r, f"REBUILT {abs_s:.2f}s", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (70, 255, 175), 1, cv2.LINE_AA)
+        orig_tiles.append(tile_o)
+        rebuilt_tiles.append(tile_r)
 
     cap_o.release()
     cap_r.release()
-    if not rows:
+    if not orig_tiles:
         return None
+
+    # Pack into neat paired rows of up to 4 timestamps per row (ORIG row directly above REBUILT row!)
+    cols = 4
+    sep_v = np.full((th, 4, 3), 24, dtype=np.uint8)
+    blocks: list[np.ndarray] = []
+    for i in range(0, len(orig_tiles), cols):
+        chunk_o = orig_tiles[i : i + cols]
+        chunk_r = rebuilt_tiles[i : i + cols]
+        while len(chunk_o) < min(cols, len(orig_tiles)):
+            chunk_o.append(np.zeros((th, tw, 3), dtype=np.uint8))
+            chunk_r.append(np.zeros((th, tw, 3), dtype=np.uint8))
+        row_o = np.hstack([x for c in chunk_o for x in (c, sep_v)][:-1])
+        row_r = np.hstack([x for c in chunk_r for x in (c, sep_v)][:-1])
+        blocks.append(row_o)
+        blocks.append(np.full((4, row_o.shape[1], 3), 24, dtype=np.uint8))
+        blocks.append(row_r)
+        blocks.append(np.full((10, row_o.shape[1], 3), 40, dtype=np.uint8))
+
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_jpg), np.vstack(rows), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    cv2.imwrite(str(out_jpg), np.vstack(blocks[:-1]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     return out_jpg
 
 

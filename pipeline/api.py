@@ -815,6 +815,18 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 f"/api/projects/{tl.project_id}/timeline/ref-slice"
                 f"?start_s={sr['start_ms'] / 1000.0:.2f}&end_s={sr['end_ms'] / 1000.0:.2f}"
             )
+            cr = sr.get("crew_report")
+            if isinstance(cr, dict):
+                for cs in cr.get("captain_signoffs") or []:
+                    ev_urls: dict[str, str] = {}
+                    for ek, ev in (cs.get("evidence_uris") or {}).items():
+                        u = uri_to_media_url(str(ev))
+                        if u:
+                            ev_urls[ek] = u
+                    cs["evidence_urls"] = ev_urls
+                for wo in cr.get("work_orders") or []:
+                    if wo.get("artifact_uri"):
+                        wo["artifact_url"] = uri_to_media_url(str(wo["artifact_uri"]))
         return d
 
     @app.get("/api/projects/{project_id}/timeline")
@@ -869,6 +881,11 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Clip '{clip_uid}' not found.")
         allowed = {
             "matte_mode",
+            "matte_tier",
+            "owner_node",
+            "grade_black_floor_override",
+            "grade_gamma_override",
+            "source_tc_offset_ms",
             "blend_mode",
             "opacity",
             "fade_in_ms",
@@ -1030,6 +1047,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         label = str(body.get("label") or f"Segment {start_ms / 1000.0:.1f}s-{end_ms / 1000.0:.1f}s").replace(",", " ")
         grade_mode = str(body.get("grade_mode") or "bw_cinema_high_contrast")
         target_height = int(body.get("target_height", 720))
+        max_passes = max(1, min(4, int(body.get("max_passes", 3))))
 
         env_arg = (
             f"OCC_EDIT_MODE=timeline_segment,"
@@ -1038,7 +1056,8 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             f"OCC_TL_END_MS={end_ms},"
             f"OCC_TL_LABEL={label},"
             f"OCC_TL_GRADE_MODE={grade_mode},"
-            f"OCC_EDIT_HEIGHT={target_height}"
+            f"OCC_EDIT_HEIGHT={target_height},"
+            f"OCC_TL_MAX_PASSES={max_passes}"
         )
         cmd = [
             "gcloud",

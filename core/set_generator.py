@@ -139,6 +139,7 @@ class SetLibraryService:
         output_png: Path,
         reference_image_path: Path | None = None,
         aspect_ratio: str = "9:16",
+        strict_edit_mode: bool = False,
     ) -> tuple[Path, str]:
         """Generate a 9:16 photorealistic 2D set plate using Vertex AI `gemini-2.5-flash-image`."""
         output_png.parent.mkdir(parents=True, exist_ok=True)
@@ -155,14 +156,17 @@ class SetLibraryService:
             location=self.settings.gcp_vertex_location,
         )
         model_id = "gemini-2.5-flash-image"
-        full_prompt = (
-            f"{prompt}\n\n"
-            "CRITICAL COMPOSITION RULES:\n"
-            "- Empty background set plate ONLY — absolutely NO humans, NO faces, NO silhouettes, NO text, NO watermarks.\n"
-            "- Eye-level 50mm cinema lens perspective with realistic shallow depth of field (f/1.8-f/2.2 bokeh) "
-            "designed to sit naturally behind a waist-up foreground artist in a vertical 9:16 music reel.\n"
-            "- Keep the center-midground clean and uncluttered so a foreground performer stands out cleanly."
-        )
+        if strict_edit_mode:
+            full_prompt = prompt
+        else:
+            full_prompt = (
+                f"{prompt}\n\n"
+                "CRITICAL COMPOSITION RULES:\n"
+                "- Empty background set plate ONLY — absolutely NO humans, NO faces, NO silhouettes, NO text, NO watermarks.\n"
+                "- Eye-level 50mm cinema lens perspective with realistic shallow depth of field (f/1.8-f/2.2 bokeh) "
+                "designed to sit naturally behind a waist-up foreground artist in a vertical 9:16 music reel.\n"
+                "- Keep the center-midground clean and uncluttered so a foreground performer stands out cleanly."
+            )
 
         contents: list[Any] = []
         if reference_image_path is not None and reference_image_path.exists():
@@ -170,10 +174,11 @@ class SetLibraryService:
             contents.append(
                 types.Part.from_bytes(data=reference_image_path.read_bytes(), mime_type=mime)
             )
-            full_prompt = (
-                "Use the attached reference image as lighting/color/mood inspiration (do NOT copy any people from it). "
-                + full_prompt
-            )
+            if not strict_edit_mode:
+                full_prompt = (
+                    "Use the attached reference image as lighting/color/mood inspiration (do NOT copy any people from it). "
+                    + full_prompt
+                )
         contents.append(full_prompt)
 
         import time
@@ -414,3 +419,140 @@ class SetLibraryService:
         existing.insert(0, asset)
         self._save_index(existing)
         return asset
+
+    def repair_split_background_preserve_bottom(
+        self,
+        *,
+        project_id: str,
+        top_image_path: Path,
+        bottom_image_path: Path,
+        top_crop_bottom_pct: float = 39.7,
+        bottom_crop_top_pct: float = 66.4,
+        out_width: int = 720,
+        out_height: int = 1280,
+        extra_directive: str = "",
+    ) -> tuple[str, Path, dict[str, Any]]:
+        """2D Set Captain: Repair a split-cropped/seamed background by keeping the real bottom horizon
+        (e.g., London city lights) LOCKED pixel-for-pixel while seamlessly extending/inpainting the top sky
+        across the black seam band down to meet that exact horizon.
+
+        Returns `(gcs_uri, local_png_path, metadata_dict)`.
+        """
+        import cv2
+        import numpy as np
+
+        from nodes.creative_edit.tools import cover_crop_resize
+
+        top_bgr = cv2.imread(str(top_image_path), cv2.IMREAD_COLOR)
+        bot_bgr = cv2.imread(str(bottom_image_path), cv2.IMREAD_COLOR)
+        if top_bgr is None or bot_bgr is None:
+            raise FileNotFoundError(f"Missing background plate(s): {top_image_path}, {bottom_image_path}")
+
+        top_rgb = cover_crop_resize(cv2.cvtColor(top_bgr, cv2.COLOR_BGR2RGB), out_width, out_height)
+        bot_rgb = cover_crop_resize(cv2.cvtColor(bot_bgr, cv2.COLOR_BGR2RGB), out_width, out_height)
+
+        y_top_end = int(round(out_height * (1.0 - top_crop_bottom_pct / 100.0)))
+        y_bot_start = int(round(out_height * (bottom_crop_top_pct / 100.0)))
+
+        ref_canvas = np.zeros((out_height, out_width, 3), dtype=np.uint8)
+        if y_top_end > 0:
+            ref_canvas[:y_top_end] = top_rgb[:y_top_end]
+        if y_bot_start < out_height:
+            ref_canvas[y_bot_start:] = bot_rgb[y_bot_start:]
+
+        aspect_str = "16:9" if out_width >= out_height else "9:16"
+        prompt = (
+            f"Edit this {aspect_str} noir monochrome night photograph to completely eliminate the solid black "
+            "horizontal gap/strip across the middle of the frame. "
+            "CRITICAL CONTINUITY RULE: Keep the exact distant city skyline lights in the bottom third of the image "
+            "unchanged in position, scale, and perspective, and keep the glowing full moon in the upper right of the "
+            "sky in the exact same position. "
+            "Seamlessly extend the deep velvet-black nocturnal starry sky, subtle distant stars, and very faint natural "
+            "night atmospheric haze continuously all the way down from the upper sky directly into the top edge of the "
+            "distant city skyline horizon so it looks like ONE real, unbroken 35mm black-and-white night photograph. "
+            "NO horizontal black bar, NO crop line, NO visible seam, NO bright clouds, NO text, NO people."
+        )
+        if extra_directive.strip():
+            prompt += f" Additional director note: {extra_directive.strip()}"
+
+        digest = hashlib.sha256(
+            f"v2:{aspect_str}:{project_id}:{top_image_path.name}:{bottom_image_path.name}:{top_crop_bottom_pct:.2f}:{bottom_crop_top_pct:.2f}:{extra_directive}".encode()
+        ).hexdigest()[:10]
+        gcs_key = f"creative_edit/{project_id}/sets/seamless_horizon_{digest}.png"
+
+        with tempfile.TemporaryDirectory(prefix="occ_sky_inpaint_") as tmp_s:
+            tmp_dir = Path(tmp_s)
+            ref_png = tmp_dir / "split_ref.png"
+            gen_png = tmp_dir / "gemini_seamless.png"
+            final_png = tmp_dir / f"seamless_horizon_{digest}.png"
+
+            cv2.imwrite(str(ref_png), cv2.cvtColor(ref_canvas, cv2.COLOR_RGB2BGR))
+            _, model_used = self.generate_set_image(
+                prompt=prompt,
+                output_png=gen_png,
+                reference_image_path=ref_png,
+                aspect_ratio=aspect_str,
+                strict_edit_mode=True,
+            )
+            gen_bgr = cv2.imread(str(gen_png), cv2.IMREAD_COLOR)
+            if gen_bgr is None:
+                raise RuntimeError("Set Captain sky inpaint produced unreadable image.")
+            gen_rgb = cover_crop_resize(cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2RGB), out_width, out_height)
+
+            # Match upper sky luminance cleanly, PIXEL-LOCK BOTH the real top sky+moon (above seam)
+            # AND the real bottom London skyline (below seam), feathering Gemini's seamless starry sky
+            # smoothly across the exact middle seam zone!
+            gen_f = gen_rgb.astype(np.float32)
+            top_f = top_rgb.astype(np.float32)
+            bot_f = bot_rgb.astype(np.float32)
+
+            # Match generated middle sky brightness to real top sky darkness so the transition is invisible
+            ref_sky_mean = float(top_f[max(0, y_top_end - 40) : max(1, y_top_end)].mean())
+            gen_sky_mean = float(gen_f[max(0, y_top_end - 40) : max(1, y_bot_start)].mean())
+            if gen_sky_mean > 1.0 and ref_sky_mean > 1.0:
+                scale = float(np.clip(ref_sky_mean / gen_sky_mean, 0.45, 1.8))
+                gen_f = np.clip(gen_f * scale, 0.0, 255.0)
+
+            feather_h = max(24, int(round(out_height * 0.055)))
+            # Top lock: keep real top sky & full moon untouched down to y_top_end - feather_h, then cosine-blend into gen_f
+            y_top_blend_end = max(1, y_top_end - int(round(out_height * 0.008)))
+            y_top_blend_start = max(0, y_top_blend_end - feather_h)
+            alpha_top = np.zeros((out_height, 1, 1), dtype=np.float32)
+            alpha_top[:y_top_blend_start, :, :] = 1.0
+            if y_top_blend_end > y_top_blend_start:
+                t = np.linspace(0.0, 1.0, y_top_blend_end - y_top_blend_start, dtype=np.float32)
+                alpha_top[y_top_blend_start:y_top_blend_end, 0, 0] = 0.5 + 0.5 * np.cos(np.pi * t)
+
+            # Bottom lock: keep real London city lights pixel-locked from y_bot_start + 1% downward!
+            y_bot_blend_end = min(out_height - 1, y_bot_start + int(round(out_height * 0.012)))
+            y_bot_blend_start = max(y_top_blend_end, y_bot_blend_end - feather_h)
+            alpha_bot = np.zeros((out_height, 1, 1), dtype=np.float32)
+            alpha_bot[y_bot_blend_end:, :, :] = 1.0
+            if y_bot_blend_end > y_bot_blend_start:
+                t = np.linspace(0.0, 1.0, y_bot_blend_end - y_bot_blend_start, dtype=np.float32)
+                alpha_bot[y_bot_blend_start:y_bot_blend_end, 0, 0] = 0.5 - 0.5 * np.cos(np.pi * t)
+
+            mid_w = np.clip(1.0 - alpha_top - alpha_bot, 0.0, 1.0)
+            final_f = top_f * alpha_top + gen_f * mid_w + bot_f * alpha_bot
+            final_u8 = np.clip(final_f + 0.5, 0, 255).astype(np.uint8)
+            cv2.imwrite(str(final_png), cv2.cvtColor(final_u8, cv2.COLOR_RGB2BGR))
+
+            gcs_uri = self.storage.upload_file(final_png, self.settings.bucket_proxies, gcs_key)
+            local_mirror = self.settings.workspace_dir.resolve() / "cache" / self.settings.bucket_proxies / gcs_key
+            local_mirror.parent.mkdir(parents=True, exist_ok=True)
+            local_mirror.write_bytes(final_png.read_bytes())
+
+        gap_band = final_u8[max(0, y_top_end - 8) : min(out_height, y_bot_start + 8)]
+        row_means = gap_band.mean(axis=(1, 2))
+        max_row_jump = float(np.max(np.abs(np.diff(row_means)))) if len(row_means) > 1 else 0.0
+        zero_black_rows = int(np.sum(row_means < 1.5))
+
+        meta = {
+            "gcs_uri": gcs_uri,
+            "model_used": model_used,
+            "preserved_bottom_from_pct": bottom_crop_top_pct,
+            "old_black_gap_pct": round(max(0.0, bottom_crop_top_pct - (100.0 - top_crop_bottom_pct)), 2),
+            "max_horizon_row_jump": round(max_row_jump, 2),
+            "zero_black_rows_in_gap": zero_black_rows,
+        }
+        return gcs_uri, local_mirror, meta

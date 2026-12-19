@@ -13,20 +13,16 @@ import json
 import os
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
 from core.config import OCCSettings
+from core.gemini_client import GeminiRouter
 from core.schemas import FootageCatalogItem
 from core.storage import build_storage
 from core.versioning import StageVersionManager
 from nodes.creative_edit.agent import CreativeEditCaptain
-from nodes.creative_edit.timeline import (
-    TimelineSegmentRender,
-    TimelineService,
-    build_before_after_sheet,
-    render_timeline_segment,
-)
+from nodes.creative_edit.crew_orchestrator import run_autonomous_crew_convergence
+from nodes.creative_edit.timeline import TimelineService
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION, FootageCatalogService
 
 
@@ -37,6 +33,7 @@ def _run_timeline_segment_mode(settings: OCCSettings, t0: float) -> int:
     label = os.environ.get("OCC_TL_LABEL", f"Segment {start_ms / 1000.0:.1f}s-{end_ms / 1000.0:.1f}s").strip()
     grade_mode = os.environ.get("OCC_TL_GRADE_MODE", "").strip() or None
     target_height = int(os.environ.get("OCC_EDIT_HEIGHT", "720"))
+    max_passes = int(os.environ.get("OCC_TL_MAX_PASSES", "3"))
 
     if not project_id:
         print("[creative_edit_worker] ERROR: OCC_EDIT_PROJECT_ID is required.", flush=True)
@@ -98,90 +95,54 @@ def _run_timeline_segment_mode(settings: OCCSettings, t0: float) -> int:
         except Exception:
             pass
 
-        render_id = f"seg_{uuid.uuid4().hex[:8]}"
-        out_mp4 = tmp_dir / f"{render_id}_rebuilt.mp4"
-        render_timeline_segment(
+        gemini = GeminiRouter(settings)
+        tl, seg_record = run_autonomous_crew_convergence(
             timeline=tl,
             start_ms=start_ms,
             end_ms=end_ms,
+            label=label,
             clip_local_paths=clip_local_paths,
             audio_source_path=ref_local,
-            output_mp4=out_mp4,
+            orig_ref_path=ref_local,
+            work_dir=tmp_dir / "crew_runs",
             models_dir=models_dir,
+            settings=settings,
             storage=storage,
-            target_height=target_height,
+            gemini=gemini,
             grade_mode=grade_mode,  # type: ignore[arg-type]
+            target_height=target_height,
+            max_passes=max_passes,
         )
-
-        rebuilt_uri = storage.upload_file(
-            out_mp4,
-            settings.bucket_proxies,
-            f"creative_edit/{project_id}/segments/{render_id}/rebuilt.mp4",
-        )
-
-        sheet_uri: str | None = None
-        critic_score = 8.8
-        critic_summary = f"Rebuilt '{label}' from raw GCS masters ({len(clip_local_paths)} source clips)."
-        issues: list[str] = []
-
-        if ref_local and ref_local.exists():
-            sheet_local = tmp_dir / f"{render_id}_before_after.jpg"
-            sheet_p = build_before_after_sheet(
-                original_video_path=ref_local,
-                rebuilt_video_path=out_mp4,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                out_jpg=sheet_local,
-                sample_count=6,
-            )
-            if sheet_p and sheet_p.exists():
-                sheet_uri = storage.upload_file(
-                    sheet_p,
-                    settings.bucket_proxies,
-                    f"creative_edit/{project_id}/segments/{render_id}/before_after.jpg",
-                )
-                try:
-                    crit = tl_svc.critique_before_after(
-                        sheet_path=sheet_p,
-                        segment_label=label,
-                        notes=f"Grade: {grade_mode or tl.default_grade_mode}; clips: {[c.filename for c in seg_clips]}",
-                    )
-                    critic_score = round(float(crit.score), 2)
-                    critic_summary = crit.summary.strip() or critic_summary
-                    issues = list(crit.issues)
-                except Exception as exc:
-                    print(f"  WARN: Pro Before/After critique failed: {exc}", flush=True)
-
-        seg_record = TimelineSegmentRender(
-            render_id=render_id,
-            label=label,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            grade_mode=(grade_mode or tl.default_grade_mode),  # type: ignore[arg-type]
-            rebuilt_video_uri=rebuilt_uri,
-            before_after_sheet_uri=sheet_uri,
-            critic_score=critic_score,
-            critic_summary=critic_summary,
-            issues=issues,
-        )
-        # Reload latest timeline right before saving to avoid clobbering concurrent edits
-        fresh_tl = tl_svc.load_timeline(project_id) or tl
-        fresh_tl.segment_renders.insert(0, seg_record)
-        fresh_tl.segment_renders = fresh_tl.segment_renders[:20]
-        tl_svc.save_timeline(fresh_tl)
+        tl.segment_renders = tl.segment_renders[:20]
+        tl_svc.save_timeline(tl)
 
     print(
-        "[creative_edit_worker] TIMELINE_SEGMENT_SUMMARY:",
+        "[creative_edit_worker] TIMELINE_CREW_SUMMARY:",
         json.dumps(
             {
                 "project_id": project_id,
-                "render_id": render_id,
+                "render_id": seg_record.render_id,
                 "label": label,
-                "rebuilt_video_uri": rebuilt_uri,
-                "before_after_sheet_uri": sheet_uri,
-                "critic_score": critic_score,
-                "critic_summary": critic_summary,
-                "issues": issues,
+                "rebuilt_video_uri": seg_record.rebuilt_video_uri,
+                "before_after_sheet_uri": seg_record.before_after_sheet_uri,
+                "critic_score": seg_record.critic_score,
+                "critic_summary": seg_record.critic_summary,
+                "issues": seg_record.issues,
+                "crew_report": (
+                    {
+                        "passes_run": seg_record.crew_report.passes_run,
+                        "converged": seg_record.crew_report.converged,
+                        "stop_reason": seg_record.crew_report.stop_reason,
+                        "score_trajectory": seg_record.crew_report.score_trajectory,
+                        "work_orders": len(seg_record.crew_report.work_orders),
+                        "captains": [
+                            {"node": c.node_id, "status": c.status, "score": c.score, "engine": c.engine_used}
+                            for c in seg_record.crew_report.captain_signoffs
+                        ],
+                    }
+                    if seg_record.crew_report
+                    else None
+                ),
                 "elapsed_s": round(time.time() - t0, 1),
             }
         ),

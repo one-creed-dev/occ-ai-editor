@@ -19,11 +19,13 @@ import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
 import { NodeCaptainHub, NodeWorkspaceId } from "@/components/NodeCaptainHub";
+import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
 import { BrainTab } from "@/components/BrainTab";
 
 export default function StudioPage() {
   const [tab, setTab] = useState<"studio" | "nodes" | "evidence" | "brain">("studio");
+  const [studioView, setStudioView] = useState<"timeline" | "single_take">("timeline");
   const [activeNodeWorkspace, setActiveNodeWorkspace] = useState<NodeWorkspaceId>("creative_edit");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -557,43 +559,82 @@ export default function StudioPage() {
               </form>
             )}
 
-            {/* Main 4-Node Composable DAG Workspace */}
+            {/* Studio Workspace Mode Switcher: Multi-Track Studio Timeline (Primary) vs Single-Take Quick DAG */}
             {projectDetail ? (
-              <div className="space-y-6">
-                <DagRecipeBar
-                  project={projectDetail}
-                  nodePreviews={nodePreviews}
-                  focusedNode={focusedNode}
-                  onFocusNode={setFocusedNode}
-                  composingLabel={composingLabel}
-                  exporting1080p={exporting1080p}
-                  onExport1080p={handleExport1080p}
-                  onCompose={handleComposeDag}
-                  dagEvidence={dagEvidence}
-                  onOpenEvidence={() => setTab("evidence")}
-                  onOpenNodeWorkspace={openNodeWorkspace}
-                />
-                <ABVideoPlayer
-                  projectId={projectDetail.head.project_id}
-                  snapshot={finalSnap || null}
-                  onSubmitFeedback={handleFeedback}
-                  onOpenEvidence={() => setTab("evidence")}
-                />
-                <NodeGalleryPanel
-                  projectId={projectDetail.head.project_id}
-                  focusedNode={focusedNode}
-                  onFocusNode={setFocusedNode}
-                  baseTakeSnapshot={baseTakeSnap || null}
-                  nodePreviews={nodePreviews}
-                  footage={footage}
-                  composingLabel={composingLabel}
-                  onCompose={handleComposeDag}
-                  onGenerateSet={handleGenerateSet}
-                  onSaveCurrentLook={handleSaveCurrentLook}
-                  onLogClipNote={handleLogClipNote}
-                />
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/40 px-4 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStudioView("timeline")}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
+                        studioView === "timeline"
+                          ? "bg-amber-400 text-zinc-950"
+                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                      }`}
+                    >
+                      <Layers className="h-3.5 w-3.5" /> Multi-Track Studio Timeline (All Captains)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudioView("single_take")}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
+                        studioView === "single_take"
+                          ? "bg-amber-400 text-zinc-950"
+                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                      }`}
+                    >
+                      <GitBranch className="h-3.5 w-3.5" /> Single-Take Composable DAG
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    Every specialist Captain (<span className="text-zinc-200">Edit · Set · Matte · Color · Captions · Grand Critic</span>) collaborates directly on this shared Timeline.
+                  </div>
+                </div>
 
-                {/* Sleek jump card into the dedicated Node 5 Creative Edit Concept Catalog & DaVinci .fcpxml tab */}
+                {studioView === "timeline" ? (
+                  <InteractiveTimelinePanel
+                    projectId={projectDetail.head.project_id}
+                    onOpenNodeWorkspace={(nid) => openNodeWorkspace(nid as NodeWorkspaceId)}
+                  />
+                ) : (
+                  <div className="space-y-6">
+                    <DagRecipeBar
+                      project={projectDetail}
+                      nodePreviews={nodePreviews}
+                      focusedNode={focusedNode}
+                      onFocusNode={setFocusedNode}
+                      composingLabel={composingLabel}
+                      exporting1080p={exporting1080p}
+                      onExport1080p={handleExport1080p}
+                      onCompose={handleComposeDag}
+                      dagEvidence={dagEvidence}
+                      onOpenEvidence={() => setTab("evidence")}
+                      onOpenNodeWorkspace={openNodeWorkspace}
+                    />
+                    <ABVideoPlayer
+                      projectId={projectDetail.head.project_id}
+                      snapshot={finalSnap || null}
+                      onSubmitFeedback={handleFeedback}
+                      onOpenEvidence={() => setTab("evidence")}
+                    />
+                    <NodeGalleryPanel
+                      projectId={projectDetail.head.project_id}
+                      focusedNode={focusedNode}
+                      onFocusNode={setFocusedNode}
+                      baseTakeSnapshot={baseTakeSnap || null}
+                      nodePreviews={nodePreviews}
+                      footage={footage}
+                      composingLabel={composingLabel}
+                      onCompose={handleComposeDag}
+                      onGenerateSet={handleGenerateSet}
+                      onSaveCurrentLook={handleSaveCurrentLook}
+                      onLogClipNote={handleLogClipNote}
+                    />
+                  </div>
+                )}
+
+                {/* Sleek jump card into the dedicated Node 5 Creative Edit Concept Catalog */}
                 <div className="rounded-2xl border border-amber-500/25 bg-zinc-900/50 px-5 py-4 flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
                     <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-300">
@@ -601,10 +642,10 @@ export default function StudioPage() {
                     </span>
                     <div>
                       <div className="text-xs font-bold text-zinc-100">
-                        Node 5 · Creative Edit Concept Catalog &amp; DaVinci .fcpxml Workbench
+                        Node 5 · Creative Edit Concept Catalog &amp; Isolated Tool Demos
                       </div>
                       <div className="text-[11px] text-zinc-400">
-                        Browse all 8 editing techniques, run isolated real-clip demos in Cloud Run, or upload your DaVinci Resolve timeline.
+                        Browse all 8 editing techniques, preview 2-second loops, or test isolated Cloud Run tool demos.
                       </div>
                     </div>
                   </div>

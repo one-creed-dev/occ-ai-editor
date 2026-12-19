@@ -2,7 +2,10 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   FileUp,
   Film,
@@ -10,12 +13,15 @@ import {
   Loader2,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
+  Wrench,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import {
   api,
+  DagNodeId,
   mediaUrl,
   OCCTimelineData,
   TimelineClipItem,
@@ -25,6 +31,7 @@ import {
 
 interface InteractiveTimelinePanelProps {
   projectId: string;
+  onOpenNodeWorkspace?: (nodeId: DagNodeId) => void;
 }
 
 type SelectedItem =
@@ -33,11 +40,13 @@ type SelectedItem =
   | { kind: "title"; id: string }
   | null;
 
-export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanelProps) {
+export function InteractiveTimelinePanel({ projectId, onOpenNodeWorkspace }: InteractiveTimelinePanelProps) {
   const [tl, setTl] = useState<OCCTimelineData | null>(null);
   const [loading, setLoading] = useState(true);
   const [pxPerSec, setPxPerSec] = useState(28);
   const [selected, setSelected] = useState<SelectedItem>(null);
+  const [showCrewDetails, setShowCrewDetails] = useState(true);
+  const [maxPasses, setMaxPasses] = useState(3);
 
   const [segStart, setSegStart] = useState(0);
   const [segEnd, setSegEnd] = useState(11);
@@ -182,9 +191,10 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
         label: segLabel || `Segment ${segStart}s–${segEnd}s`,
         grade_mode: gradeMode,
         target_height: 720,
+        max_passes: maxPasses,
       });
       setBanner(
-        `Dispatched "${res.label}" (${segStart}s–${segEnd}s) to Cloud Run (${res.region}, 0% laptop CPU) — click Refresh in ~45s to compare Before vs After!`
+        `Dispatched "${res.label}" (${segStart}s–${segEnd}s, up to ${maxPasses} autonomous Crew passes) to Cloud Run (${res.region}, 0% laptop CPU) — click Refresh in ~90s to inspect full Crew Sign-Off & Before vs After!`
       );
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Cloud Run segment render failed.");
@@ -499,7 +509,18 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                 <div className="space-y-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div className="font-mono font-bold text-amber-300">{selectedClip.filename}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-bold text-amber-300">{selectedClip.filename}</span>
+                        {selectedClip.owner_node && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenNodeWorkspace?.(selectedClip.owner_node!)}
+                            className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[9px] font-mono text-indigo-200 hover:bg-indigo-500/25"
+                          >
+                            Owner: {selectedClip.owner_node}
+                          </button>
+                        )}
+                      </div>
                       <div className="text-[11px] text-zinc-400 font-mono">
                         Lane V{selectedClip.lane} · {(selectedClip.timeline_start_ms / 1000).toFixed(2)}s →{" "}
                         {(selectedClip.timeline_end_ms / 1000).toFixed(2)}s · Raw Seek{" "}
@@ -563,6 +584,21 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                       />
                     </div>
                   </div>
+                  {selectedClip.matte_mode === "rvm_person" && (
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-zinc-500 uppercase">Matte Captain Engine Tier</label>
+                      <select
+                        value={selectedClip.matte_tier || "auto"}
+                        disabled={busyAction !== null}
+                        onChange={(e) => void handlePatchClip(selectedClip.clip_uid, { matte_tier: e.target.value })}
+                        className="w-full rounded-lg border border-emerald-500/40 bg-zinc-900 px-2 py-1.5 text-xs text-emerald-200"
+                      >
+                        <option value="auto">Auto (Tier 1 RVM ResNet50 → Tier 2 ISNet Fusion on QC Fail)</option>
+                        <option value="tier1_rvm_resnet50">Tier 1 · RVM ResNet50 + CLAHE Dual Pass</option>
+                        <option value="tier2_isnet_fused">Tier 2 · ISNet (1024px) + RVM ResNet50 Fusion</option>
+                      </select>
+                    </div>
+                  )}
                   {selectedClip.notes && (
                     <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px] text-zinc-300">
                       {selectedClip.notes}
@@ -633,7 +669,7 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
               <div className="text-xs font-bold uppercase tracking-wider text-zinc-400">
                 Rebuild Selected Segment from Raw GCS Masters
               </div>
-              <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="space-y-1">
                   <label className="text-[10px] text-zinc-500 uppercase">Start (s)</label>
                   <input
@@ -669,6 +705,18 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                     <option value="raw">Raw Ungraded</option>
                   </select>
                 </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-zinc-500 uppercase">Crew Passes</label>
+                  <select
+                    value={maxPasses}
+                    onChange={(e) => setMaxPasses(Number(e.target.value))}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100"
+                  >
+                    <option value={1}>1 Pass (Fast)</option>
+                    <option value={2}>Up to 2 Passes</option>
+                    <option value={3}>Up to 3 Passes (Auto-Converge)</option>
+                  </select>
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
@@ -684,7 +732,7 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                   className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 shrink-0"
                 >
                   {busyAction ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  {busyAction || "Rebuild Segment (Cloud)"}
+                  {busyAction || "Run Autonomous Crew (Cloud)"}
                 </button>
               </div>
             </div>
@@ -742,7 +790,7 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                 {mediaUrl(latestSeg.before_after_sheet_url) && (
                   <div className="space-y-1">
                     <div className="text-[10px] font-mono uppercase text-zinc-400">
-                      Frame-by-Frame Sheet [ORIG | REBUILT]
+                      Dense Full-Frame Sheet [ORIG | REBUILT]
                     </div>
                     <img
                       src={mediaUrl(latestSeg.before_after_sheet_url) || undefined}
@@ -752,6 +800,207 @@ export function InteractiveTimelinePanel({ projectId }: InteractiveTimelinePanel
                   </div>
                 )}
               </div>
+
+              {/* CROSS-NODE CREW SIGN-OFF STRIP & GAP-TO-10 EVIDENCE DRAWER */}
+              {latestSeg.crew_report && (
+                <div className="mt-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                      <span className="text-xs font-bold text-zinc-100">
+                        Cross-Node Crew Sign-Off ({latestSeg.crew_report.passes_run} Pass
+                        {latestSeg.crew_report.passes_run > 1 ? "es" : ""})
+                      </span>
+                      {latestSeg.crew_report.watched_full_video && (
+                        <span className="rounded-full border border-cyan-500/35 bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] text-cyan-200">
+                          Watched Full MP4 Natively
+                        </span>
+                      )}
+                      {latestSeg.crew_report.score_trajectory.length > 0 && (
+                        <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+                          Trajectory: {latestSeg.crew_report.score_trajectory.map((s) => s.toFixed(1)).join(" → ")} / 10
+                        </span>
+                      )}
+                      <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                        Stop: {latestSeg.crew_report.stop_reason.replace(/_/g, " ")}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCrewDetails((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-amber-400"
+                    >
+                      {showCrewDetails ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      {showCrewDetails ? "Hide Crew Evidence" : "Show Crew Evidence"}
+                    </button>
+                  </div>
+
+                  {/* Per-Captain Sign-Off Strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                    {latestSeg.crew_report.captain_signoffs.map((cs, idx) => {
+                      const ok = cs.status === "converged" || cs.status === "passed" || cs.status === "taste_locked";
+                      return (
+                        <button
+                          key={`${cs.node_id}-${idx}`}
+                          type="button"
+                          onClick={() => onOpenNodeWorkspace?.(cs.node_id)}
+                          title={cs.summary}
+                          className={`text-left rounded-lg border p-2 transition hover:border-amber-400/60 ${
+                            ok
+                              ? "border-emerald-500/30 bg-emerald-500/10"
+                              : cs.status === "ceiling_hit"
+                                ? "border-amber-500/35 bg-amber-500/10"
+                                : "border-rose-500/35 bg-rose-500/10"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-mono text-[10px] font-bold text-zinc-200 truncate">
+                              {cs.node_id.replace(/_/g, " ")}
+                            </span>
+                            <span className="font-mono text-[10px] font-bold text-amber-300">
+                              {cs.score.toFixed(1)}
+                            </span>
+                          </div>
+                          <div className="text-[9px] font-mono text-zinc-400 truncate mt-0.5">
+                            {cs.engine_used || cs.status}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Zero-Tolerance Binary Defect Gates */}
+                  {latestSeg.crew_report.binary_gates.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {latestSeg.crew_report.binary_gates.map((g) => (
+                        <span
+                          key={g.gate_id}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-mono ${
+                            g.passed
+                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                              : "border-rose-500/45 bg-rose-500/15 text-rose-200"
+                          }`}
+                        >
+                          {g.passed ? (
+                            <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <AlertTriangle className="h-3 w-3 text-rose-400" />
+                          )}
+                          {g.label}: {g.measured}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {showCrewDetails && (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-zinc-800">
+                      {/* Cross-Node Work Orders & Captain Visual Proof */}
+                      <div className="space-y-2">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                          Cross-Node Work Orders ({latestSeg.crew_report.work_orders.length})
+                        </div>
+                        {latestSeg.crew_report.work_orders.length === 0 ? (
+                          <div className="text-[11px] text-zinc-500">No cross-node repairs required.</div>
+                        ) : (
+                          latestSeg.crew_report.work_orders.map((wo) => (
+                            <div
+                              key={wo.order_id}
+                              className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-[11px] space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                                <span className="text-amber-300">
+                                  Pass {wo.pass_index} · {wo.from_node} → {wo.to_node}
+                                  {wo.clip_uid ? ` (${wo.clip_uid})` : ""}
+                                </span>
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                                  {wo.status}
+                                </span>
+                              </div>
+                              <div className="text-zinc-300">{wo.directive}</div>
+                              {wo.result_note && <div className="text-zinc-500">{wo.result_note}</div>}
+                            </div>
+                          ))
+                        )}
+
+                        {/* Captain Proof Plates (Seamless Set Plate + Magenta Matte Checkplate) */}
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {latestSeg.crew_report.captain_signoffs.flatMap((cs) =>
+                            Object.entries(cs.evidence_urls || {}).map(([ek, eu]) =>
+                              ek === "rebuilt_video" || ek === "before_after_sheet" ? null : (
+                                <a
+                                  key={`${cs.node_id}-${ek}`}
+                                  href={mediaUrl(eu) || "#"}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="block rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 hover:border-amber-400"
+                                >
+                                  <div className="text-[9px] font-mono text-zinc-400 mb-1">
+                                    {cs.node_id} · {ek.replace(/_/g, " ")}
+                                  </div>
+                                  <img
+                                    src={mediaUrl(eu) || undefined}
+                                    alt={ek}
+                                    className="h-24 rounded object-contain bg-black"
+                                  />
+                                </a>
+                              )
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Gap-to-10 Diagnosis */}
+                      <div className="space-y-2">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                          Gap-to-10 Diagnosis ({latestSeg.crew_report.gaps_to_ten.length})
+                        </div>
+                        {latestSeg.crew_report.gaps_to_ten.length === 0 ? (
+                          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-200">
+                            All binary gates cleared with zero technical gaps remaining.
+                          </div>
+                        ) : (
+                          latestSeg.crew_report.gaps_to_ten.map((gap) => (
+                            <div
+                              key={gap.gap_id}
+                              className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-[11px] space-y-1"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-bold ${
+                                    gap.classification === "FIXABLE_NOW"
+                                      ? "bg-amber-500/20 text-amber-200"
+                                      : gap.classification === "TOOL_CEILING"
+                                        ? "bg-rose-500/20 text-rose-200"
+                                        : "bg-sky-500/20 text-sky-200"
+                                  }`}
+                                >
+                                  {gap.classification}
+                                </span>
+                                <span className="text-zinc-400">→ {gap.target_node}</span>
+                                {gap.timestamp_s != null && (
+                                  <span className="text-zinc-500">@ {gap.timestamp_s.toFixed(2)}s</span>
+                                )}
+                              </div>
+                              <div className="text-zinc-200">{gap.description}</div>
+                              {gap.fix_action && (
+                                <div className="text-zinc-400 flex items-start gap-1">
+                                  <Wrench className="h-3 w-3 shrink-0 mt-0.5 text-amber-400" />
+                                  <span>{gap.fix_action}</span>
+                                </div>
+                              )}
+                              {gap.missing_capability && (
+                                <div className="text-rose-300 font-mono text-[10px]">
+                                  Tool Upgrade Needed: {gap.missing_capability}
+                                </div>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -22,6 +22,7 @@ import {
   EffectRecipeItem,
   mediaUrl,
 } from "@/lib/api";
+import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
 
 interface CreativeEditTabProps {
   projectId: string;
@@ -231,6 +232,9 @@ export function CreativeEditTab({
           </button>
         </div>
       )}
+
+      {/* SECTION 0 (PRIMARY): FIRST-PRINCIPLES INTERACTIVE MULTI-TRACK TIMELINE */}
+      <InteractiveTimelinePanel projectId={projectId} />
 
       {/* SECTION 1: VISUAL CONCEPTS & TECHNIQUE CATALOG */}
       <section className="rounded-2xl border border-zinc-800 bg-zinc-900/55 p-5 space-y-4">

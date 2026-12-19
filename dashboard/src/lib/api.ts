@@ -417,6 +417,96 @@ export interface CreativeEditCatalogResponse {
   proposals: ProcessImprovementProposal[];
 }
 
+export interface TimelineClipItem {
+  clip_uid: string;
+  name: string;
+  filename: string;
+  lane: number;
+  timeline_start_ms: number;
+  timeline_end_ms: number;
+  source_in_ms: number;
+  is_still: boolean;
+  matched_clip_id?: string | null;
+  raw_uri?: string | null;
+  proxy_uri?: string | null;
+  role: string;
+  scale_x: number;
+  scale_y: number;
+  pos_x: number;
+  pos_y: number;
+  crop_top_pct: number;
+  crop_bottom_pct: number;
+  crop_left_pct: number;
+  crop_right_pct: number;
+  blend_mode: "normal" | "screen" | "lighten" | "add" | "multiply";
+  opacity: number;
+  speed_factor: number;
+  matte_mode: "none" | "rvm_person" | "luma_stars";
+  fade_in_ms: number;
+  fade_out_ms: number;
+  enabled: boolean;
+  notes: string;
+}
+
+export interface TimelineTransitionItem {
+  transition_uid: string;
+  original_name: string;
+  upgrade_style: "original_dissolve" | "luma_dissolve" | "film_flash_bw" | "whip_pan" | "hard_cut";
+  lane: number;
+  timeline_start_ms: number;
+  duration_ms: number;
+  notes: string;
+}
+
+export interface TimelineTitleItem {
+  title_uid: string;
+  lane: number;
+  timeline_start_ms: number;
+  timeline_end_ms: number;
+  text: string;
+  style: "hero_yellow" | "subtitle_yellow";
+  enabled: boolean;
+}
+
+export interface TimelineSegmentRenderItem {
+  render_id: string;
+  label: string;
+  start_ms: number;
+  end_ms: number;
+  grade_mode: "bw_cinema_high_contrast" | "french_nocturne_35mm" | "raw";
+  rebuilt_video_uri?: string | null;
+  rebuilt_video_url?: string | null;
+  before_after_sheet_uri?: string | null;
+  before_after_sheet_url?: string | null;
+  original_slice_url?: string | null;
+  critic_score: number;
+  critic_summary: string;
+  issues: string[];
+  created_at: string;
+}
+
+export interface OCCTimelineData {
+  timeline_id: string;
+  project_id: string;
+  name: string;
+  fps: number;
+  width: number;
+  height: number;
+  duration_ms: number;
+  total_clips: number;
+  resolved_clips: number;
+  unresolved_filenames: string[];
+  source_fcpxml_uri?: string | null;
+  reference_video_uri?: string | null;
+  reference_video_url?: string | null;
+  default_grade_mode: "bw_cinema_high_contrast" | "french_nocturne_35mm" | "raw";
+  clips: TimelineClipItem[];
+  transitions: TimelineTransitionItem[];
+  titles: TimelineTitleItem[];
+  segment_renders: TimelineSegmentRenderItem[];
+  updated_at: string;
+}
+
 export interface ProcessImprovementProposal {
   proposal_id: string;
   from_node: DagNodeId;
@@ -1108,6 +1198,66 @@ export const api = {
     apiFetch<{ dispatched: boolean; region: string; plan_id: string; output: string }>(
       `/api/projects/${encodeURIComponent(projectId)}/creative-edit/render-cloud`,
       { method: "POST", body: JSON.stringify({ plan_id: planId, target_height: targetHeight }) }
+    ),
+  getProjectTimeline: (projectId: string) =>
+    apiFetch<{ has_timeline: boolean; timeline: OCCTimelineData | null }>(
+      `/api/projects/${encodeURIComponent(projectId)}/timeline`
+    ),
+  importTimelineFcpxml: async (projectId: string, file: File, referenceVideoUri = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (referenceVideoUri) fd.append("reference_video_uri", referenceVideoUri);
+    const res = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(projectId)}/timeline/import-fcpxml`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      let msg = `Timeline import failed (${res.status})`;
+      try {
+        const err = await res.json();
+        msg = err.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ timeline: OCCTimelineData }>;
+  },
+  patchTimelineClip: (projectId: string, clipUid: string, payload: Record<string, unknown>) =>
+    apiFetch<{ timeline: OCCTimelineData }>(
+      `/api/projects/${encodeURIComponent(projectId)}/timeline/clips/${encodeURIComponent(clipUid)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+  patchTimelineTransition: (projectId: string, transitionUid: string, payload: Record<string, unknown>) =>
+    apiFetch<{ timeline: OCCTimelineData }>(
+      `/api/projects/${encodeURIComponent(projectId)}/timeline/transitions/${encodeURIComponent(transitionUid)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+  patchTimelineTitle: (projectId: string, titleUid: string, payload: Record<string, unknown>) =>
+    apiFetch<{ timeline: OCCTimelineData }>(
+      `/api/projects/${encodeURIComponent(projectId)}/timeline/titles/${encodeURIComponent(titleUid)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+  timelineBlockFeedback: (
+    projectId: string,
+    payload: { human_note: string; clip_uid?: string | null; transition_uid?: string | null; title_uid?: string | null }
+  ) =>
+    apiFetch<{
+      timeline: OCCTimelineData;
+      action_summary: string;
+      recommended_segment_start_s: number;
+      recommended_segment_end_s: number;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/timeline/block-feedback`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  renderTimelineSegmentCloud: (
+    projectId: string,
+    payload: { start_s: number; end_s: number; label: string; grade_mode?: string; target_height?: number }
+  ) =>
+    apiFetch<{ dispatched: boolean; region: string; label: string; output: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/timeline/render-segment`,
+      { method: "POST", body: JSON.stringify(payload) }
     ),
   transcribeVoice: async (audioBlob: Blob) => {
     const fd = new FormData();

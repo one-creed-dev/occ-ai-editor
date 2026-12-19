@@ -5,6 +5,7 @@ numpy>=1.26
 scipy>=1.11
 pillow>=10.0
 opencv-python-headless>=4.9
+onnxruntime>=1.18
 rapidfuzz>=3.6
 google-genai>=1.0.0
 google-cloud-storage>=2.16

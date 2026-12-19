@@ -32,6 +32,11 @@ from nodes.base_take.qc import build_broll_handoff_markers
 from nodes.captains_council import get_captains_roster, run_captains_review_session
 from nodes.catalog_manager import CatalogManagerAgent
 from nodes.creative_edit import CREATIVE_EDIT_STYLES, STARTER_TOOL_CATALOG, CreativeEditCaptain
+from nodes.creative_edit.timeline import (
+    OCCTimeline,
+    TimelineService,
+    import_fcpxml_to_occ_timeline,
+)
 from nodes.sync_audio.song_intel import build_song_drama_map
 from pipeline.orchestrator import PipelineOrchestrator
 from pipeline.stage2_footage_catalog import FOOTAGE_COLLECTION
@@ -772,7 +777,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         target_height = int(body.get("target_height", 720))
         if not plan_id:
             raise HTTPException(status_code=400, detail="plan_id is required.")
-        env_arg = f"OCC_EDIT_PROJECT_ID={project_id},OCC_EDIT_PLAN_ID={plan_id},OCC_EDIT_HEIGHT={target_height}"
+        env_arg = f"OCC_EDIT_MODE=plan,OCC_EDIT_PROJECT_ID={project_id},OCC_EDIT_PLAN_ID={plan_id},OCC_EDIT_HEIGHT={target_height}"
         cmd = [
             "gcloud",
             "run",
@@ -796,6 +801,270 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             "region": "europe-west2",
             "project_id": project_id,
             "plan_id": plan_id,
+            "output": (proc.stdout + "\n" + proc.stderr).strip(),
+        }
+
+    # --- v4.0 First-Principles Interactive Multi-Track OCC Timeline ---
+    def _decorate_timeline(tl: OCCTimeline) -> dict[str, Any]:
+        d = tl.model_dump(mode="json")
+        d["reference_video_url"] = uri_to_media_url(tl.reference_video_uri)
+        for sr in d.get("segment_renders", []):
+            sr["rebuilt_video_url"] = uri_to_media_url(sr.get("rebuilt_video_uri"))
+            sr["before_after_sheet_url"] = uri_to_media_url(sr.get("before_after_sheet_uri"))
+            sr["original_slice_url"] = (
+                f"/api/projects/{tl.project_id}/timeline/ref-slice"
+                f"?start_s={sr['start_ms'] / 1000.0:.2f}&end_s={sr['end_ms'] / 1000.0:.2f}"
+            )
+        return d
+
+    @app.get("/api/projects/{project_id}/timeline")
+    def get_project_timeline(project_id: str) -> dict[str, Any]:
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        return {"has_timeline": tl is not None, "timeline": _decorate_timeline(tl) if tl else None}
+
+    @app.post("/api/projects/{project_id}/timeline/import-fcpxml")
+    async def import_project_timeline_fcpxml(
+        project_id: str,
+        file: Annotated[UploadFile | None, File()] = None,
+        reference_video_uri: Annotated[str, Form()] = "",
+    ) -> dict[str, Any]:
+        """Import a DaVinci Resolve Info.fcpxml faithfully into an editable multi-track OCCTimeline (0 invented clips)."""
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        if file is None:
+            raise HTTPException(status_code=400, detail="Please upload Info.fcpxml from your DaVinci .fcpxmld folder.")
+        raw_xml = (await file.read()).decode("utf-8", errors="replace")
+        if not raw_xml.strip():
+            raise HTTPException(status_code=400, detail="Uploaded FCPXML file is empty.")
+        xml_uri = orch.storage.put_bytes(
+            raw_xml.encode("utf-8"),
+            cfg.bucket_proxies,
+            f"creative_edit/{project_id}/source_timeline.fcpxml",
+            content_type="application/xml",
+        )
+        clips = orch.stage2.list_clips()
+        extra_assets = tl_svc.discover_davinci_extra_assets()
+        tl = import_fcpxml_to_occ_timeline(
+            xml_text=raw_xml,
+            project_id=project_id,
+            catalog_clips=clips,
+            extra_gcs_uris_by_filename=extra_assets,
+            source_fcpxml_uri=xml_uri,
+            reference_video_uri=reference_video_uri.strip() or None,
+        )
+        tl_svc.save_timeline(tl)
+        return {"timeline": _decorate_timeline(tl)}
+
+    @app.patch("/api/projects/{project_id}/timeline/clips/{clip_uid}")
+    def patch_timeline_clip(project_id: str, clip_uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is None:
+            raise HTTPException(status_code=404, detail="No timeline found.")
+        idx = next((i for i, c in enumerate(tl.clips) if c.clip_uid == clip_uid), None)
+        if idx is None:
+            raise HTTPException(status_code=404, detail=f"Clip '{clip_uid}' not found.")
+        allowed = {
+            "matte_mode",
+            "blend_mode",
+            "opacity",
+            "fade_in_ms",
+            "fade_out_ms",
+            "pos_x",
+            "pos_y",
+            "enabled",
+            "notes",
+            "timeline_start_ms",
+            "timeline_end_ms",
+            "source_in_ms",
+        }
+        upd = {k: v for k, v in body.items() if k in allowed}
+        if body.get("swap_clip_id"):
+            doc = orch.stage2.catalog.get(FOOTAGE_COLLECTION, str(body["swap_clip_id"]))
+            if not doc:
+                raise HTTPException(status_code=404, detail=f"Catalog clip '{body['swap_clip_id']}' not found.")
+            item = FootageCatalogItem.model_validate(doc)
+            upd.update(
+                {
+                    "matched_clip_id": item.clip_id,
+                    "filename": item.filename,
+                    "name": item.filename,
+                    "raw_uri": item.raw_uri,
+                    "proxy_uri": item.proxy_uri,
+                    "is_still": False,
+                }
+            )
+        tl.clips[idx] = tl.clips[idx].model_copy(update=upd)
+        tl_svc.save_timeline(tl)
+        return {"timeline": _decorate_timeline(tl)}
+
+    @app.patch("/api/projects/{project_id}/timeline/transitions/{transition_uid}")
+    def patch_timeline_transition(project_id: str, transition_uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is None:
+            raise HTTPException(status_code=404, detail="No timeline found.")
+        idx = next((i for i, t in enumerate(tl.transitions) if t.transition_uid == transition_uid), None)
+        if idx is None:
+            raise HTTPException(status_code=404, detail=f"Transition '{transition_uid}' not found.")
+        allowed = {"upgrade_style", "duration_ms", "notes"}
+        upd = {k: v for k, v in body.items() if k in allowed}
+        tl.transitions[idx] = tl.transitions[idx].model_copy(update=upd)
+        tl_svc.save_timeline(tl)
+        return {"timeline": _decorate_timeline(tl)}
+
+    @app.patch("/api/projects/{project_id}/timeline/titles/{title_uid}")
+    def patch_timeline_title(project_id: str, title_uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is None:
+            raise HTTPException(status_code=404, detail="No timeline found.")
+        idx = next((i for i, t in enumerate(tl.titles) if t.title_uid == title_uid), None)
+        if idx is None:
+            raise HTTPException(status_code=404, detail=f"Title '{title_uid}' not found.")
+        allowed = {"text", "style", "enabled"}
+        upd = {k: v for k, v in body.items() if k in allowed}
+        tl.titles[idx] = tl.titles[idx].model_copy(update=upd)
+        tl_svc.save_timeline(tl)
+        return {"timeline": _decorate_timeline(tl)}
+
+    @app.post("/api/projects/{project_id}/timeline/block-feedback")
+    def apply_timeline_block_feedback(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Direct the Timeline Captain on ONE clicked clip/transition/title block without touching the rest."""
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is None:
+            raise HTTPException(status_code=404, detail="No timeline found.")
+        note = str(body.get("human_note") or "").strip()
+        if not note:
+            raise HTTPException(status_code=400, detail="human_note is required.")
+        updated_tl, meta = tl_svc.apply_block_feedback(
+            timeline=tl,
+            human_note=note,
+            clip_uid=str(body["clip_uid"]) if body.get("clip_uid") else None,
+            transition_uid=str(body["transition_uid"]) if body.get("transition_uid") else None,
+            title_uid=str(body["title_uid"]) if body.get("title_uid") else None,
+        )
+        return {"timeline": _decorate_timeline(updated_tl), **meta}
+
+    @app.get("/api/projects/{project_id}/timeline/ref-slice")
+    def stream_timeline_reference_slice(
+        project_id: str,
+        start_s: float = 0.0,
+        end_s: float = 11.0,
+    ) -> FileResponse:
+        """Serve a fast cached slice of the director's original DaVinci reference video for exact Before/After A/B."""
+        import subprocess
+
+        orch = get_orch()
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is None or not tl.reference_video_uri:
+            raise HTTPException(status_code=404, detail="No reference video attached to timeline.")
+        s = max(0.0, round(float(start_s), 2))
+        e = round(max(s + 1.0, min(float(end_s), s + 45.0)), 2)
+        dur = round(e - s, 2)
+
+        cache_dir = cfg.workspace_dir.resolve() / "cache"
+        slice_dir = cache_dir / "timeline_ref_slices"
+        slice_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = slice_dir / f"{project_id}_ref_{int(round(s * 1000))}_{int(round(e * 1000))}.mp4"
+        if out_mp4.exists() and out_mp4.stat().st_size > 1024:
+            return FileResponse(path=out_mp4, media_type="video/mp4")
+
+        src_local = orch.storage.materialize_uri(tl.reference_video_uri, cache_dir)
+        tmp_out = out_mp4.with_suffix(".tmp.mp4")
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{s:.3f}",
+                "-i",
+                str(src_local),
+                "-t",
+                f"{dur:.3f}",
+                "-vf",
+                "scale=-2:720",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Reference slice trim failed: {proc.stderr.strip()}")
+        tmp_out.replace(out_mp4)
+        return FileResponse(path=out_mp4, media_type="video/mp4")
+
+    @app.post("/api/projects/{project_id}/timeline/render-segment")
+    def render_timeline_segment_cloud(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch a First-Principles Raw Segment Rebuild to Cloud Run (`europe-west2`, 0% laptop CPU)."""
+        import subprocess
+
+        start_ms = max(0, int(round(float(body.get("start_s", 0.0)) * 1000.0)))
+        end_ms = max(start_ms + 1000, int(round(float(body.get("end_s", 11.0)) * 1000.0)))
+        label = str(body.get("label") or f"Segment {start_ms / 1000.0:.1f}s-{end_ms / 1000.0:.1f}s").replace(",", " ")
+        grade_mode = str(body.get("grade_mode") or "bw_cinema_high_contrast")
+        target_height = int(body.get("target_height", 720))
+
+        env_arg = (
+            f"OCC_EDIT_MODE=timeline_segment,"
+            f"OCC_EDIT_PROJECT_ID={project_id},"
+            f"OCC_TL_START_MS={start_ms},"
+            f"OCC_TL_END_MS={end_ms},"
+            f"OCC_TL_LABEL={label},"
+            f"OCC_TL_GRADE_MODE={grade_mode},"
+            f"OCC_EDIT_HEIGHT={target_height}"
+        )
+        cmd = [
+            "gcloud",
+            "run",
+            "jobs",
+            "execute",
+            "occ-creative-edit-worker",
+            "--account=96apowell@gmail.com",
+            f"--project={cfg.gcp_project_id}",
+            "--region=europe-west2",
+            "--async",
+            f"--update-env-vars={env_arg}",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Cloud Run segment render trigger failed: {proc.stderr.strip() or proc.stdout.strip()}",
+            )
+        return {
+            "dispatched": True,
+            "region": "europe-west2",
+            "project_id": project_id,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "label": label,
             "output": (proc.stdout + "\n" + proc.stderr).strip(),
         }
 

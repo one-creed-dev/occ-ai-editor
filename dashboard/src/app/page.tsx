@@ -351,7 +351,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-500">
-                v3.6 · 9 Captain Workspaces · Concept Catalog &amp; DaVinci Polish · OCC Brain v{brain?.profile.version ?? 1}
+                v4.0 · First-Principles Multi-Track Timeline · 9 Captain Workspaces · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -425,7 +425,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v3.6...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v4.0...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">

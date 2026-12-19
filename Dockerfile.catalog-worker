@@ -1,6 +1,6 @@
 # OCC AI Video Editor — Cloud Run Jobs CPU Catalog Manager Worker (`europe-west2`)
 # Runs next to `gs://occ-raw-footage` (London) for $0 egress & 0% laptop CPU load.
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -10,6 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    fonts-dejavu-core \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 

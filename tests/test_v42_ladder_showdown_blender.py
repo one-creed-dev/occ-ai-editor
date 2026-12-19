@@ -135,7 +135,8 @@ def test_l1_and_l3_timeline_builders_upgrade_transitions_and_titles() -> None:
     l3 = build_l3_kinetic_rhythm_timeline(tl)
     assert l3.title_style_tier == "kinetic_glow"
     pip = next(c for c in l3.clips if c.clip_uid == "tl_042")
-    assert pip.border_px == 2
+    # OCC Brain hard rule: borderless PiP only (zero artificial border lines!)
+    assert pip.border_px == 0
     assert pip.zoom_end_scale > 1.0
 
 

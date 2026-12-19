@@ -82,6 +82,11 @@ class TimelineClip(BaseModel):
     scale_y: float = 1.0
     pos_x: float = 0.0
     pos_y: float = 0.0
+    rotation_deg: float = 0.0
+    keyframes_scale: list[tuple[int, float, float]] = Field(default_factory=list)
+    keyframes_pos: list[tuple[int, float, float]] = Field(default_factory=list)
+    keyframes_rot: list[tuple[int, float]] = Field(default_factory=list)
+    invert_luma: bool = False
     crop_top_pct: float = 0.0
     crop_bottom_pct: float = 0.0
     crop_left_pct: float = 0.0
@@ -350,10 +355,51 @@ def import_fcpxml_to_occ_timeline(
                     )
                 )
 
-                # Parse transforms, crops, blend & speed
+                # Parse enabled state (respect DaVinci disabled tracks like muted C0689 sleeping couple!)
+                is_enabled = node.attrib.get("enabled", "1") != "0"
+
+                # Parse transforms, rotation, keyframeAnimation curves, crops, blend & speed
                 tx = node.find("adjust-transform")
                 sx, sy = _parse_pair(tx.attrib.get("scale") if tx is not None else None, (1.0, 1.0))
                 px, py = _parse_pair(tx.attrib.get("position") if tx is not None else None, (0.0, 0.0))
+                rot_deg = float(tx.attrib.get("rotation", "0") or 0.0) if tx is not None else 0.0
+
+                kf_scale: list[tuple[int, float, float]] = []
+                kf_pos: list[tuple[int, float, float]] = []
+                kf_rot: list[tuple[int, float]] = []
+                if tx is not None:
+                    kf_base = clip_start_tc if clip_start_tc > 0 else 0
+                    for prm in tx.findall("param"):
+                        pname = (prm.attrib.get("name") or "").lower()
+                        kfa = prm.find("keyframeAnimation")
+                        if kfa is None:
+                            continue
+                        raw_kfs: list[tuple[int, str]] = []
+                        for kf in kfa.findall("keyframe"):
+                            t_kf = parse_fcpxml_time_ms(kf.attrib.get("time"))
+                            raw_kfs.append((t_kf, kf.attrib.get("value", "")))
+                        if not raw_kfs:
+                            continue
+                        # Handle compound-clip 3600s timebase (e.g. Runway_Gemini outro sky at 3600.9s -> rel 917ms)
+                        base_ref = kf_base
+                        if base_ref == 0 and raw_kfs[0][0] >= 3590000:
+                            base_ref = 3600000
+                        for t_kf, val_s in raw_kfs:
+                            rel_k = max(0, t_kf - base_ref)
+                            if pname == "scale":
+                                vx, vy = _parse_pair(val_s, (sx, sy))
+                                kf_scale.append((rel_k, vx, vy))
+                            elif pname == "position":
+                                vx, vy = _parse_pair(val_s, (px, py))
+                                kf_pos.append((rel_k, vx, vy))
+                            elif pname == "rotation":
+                                try:
+                                    kf_rot.append((rel_k, float(val_s.strip())))
+                                except ValueError:
+                                    pass
+                    kf_scale.sort(key=lambda x: x[0])
+                    kf_pos.sort(key=lambda x: x[0])
+                    kf_rot.sort(key=lambda x: x[0])
 
                 ct = cb = cl = cr = 0.0
                 crop_el = node.find("adjust-crop")
@@ -408,6 +454,10 @@ def import_fcpxml_to_occ_timeline(
                         scale_y=sy,
                         pos_x=px,
                         pos_y=py,
+                        rotation_deg=rot_deg,
+                        keyframes_scale=kf_scale,
+                        keyframes_pos=kf_pos,
+                        keyframes_rot=kf_rot,
                         crop_top_pct=ct,
                         crop_bottom_pct=cb,
                         crop_left_pct=cl,
@@ -417,6 +467,7 @@ def import_fcpxml_to_occ_timeline(
                         matte_mode=matte_mode,
                         fade_in_ms=fade_in_ms,
                         fade_out_ms=fade_out_ms,
+                        enabled=is_enabled,
                     )
                 )
 
@@ -564,10 +615,11 @@ def apply_bw_cinema_grade(
     is_still: bool = False,
     black_floor_override: float | None = None,
     gamma_override: float | None = None,
+    invert_luma: bool = False,
 ) -> np.ndarray:
     """Adaptive high-contrast 35mm monochrome cinema grade with per-shot Colorist Captain overrides."""
     luma_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
-    if is_still and black_floor_override is None and gamma_override is None:
+    if is_still and black_floor_override is None and gamma_override is None and not invert_luma:
         return cv2.cvtColor(luma_u8, cv2.COLOR_GRAY2RGB)
 
     f = luma_u8.astype(np.float32) / 255.0
@@ -576,16 +628,18 @@ def apply_bw_cinema_grade(
         gm = float(gamma_override) if gamma_override is not None else 1.0
         f = np.clip((f - bf) / max(0.20, 1.0 - bf), 0.0, 1.0)
         f = np.power(f, gm)
+        if invert_luma:
+            f = 1.0 - f
         graded = np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
         return cv2.cvtColor(graded, cv2.COLOR_GRAY2RGB)
 
     if is_slog3:
-        bf = float(black_floor_override) if black_floor_override is not None else 0.125
+        bf = float(black_floor_override) if black_floor_override is not None else 0.128
         gm = float(gamma_override) if gamma_override is not None else 0.80
         f = np.clip((f - bf) / max(0.25, 0.745 - bf), 0.0, 1.0)
         f = np.power(f, gm)
     else:
-        bf = float(black_floor_override) if black_floor_override is not None else 0.058
+        bf = float(black_floor_override) if black_floor_override is not None else 0.062
         gm = float(gamma_override) if gamma_override is not None else 1.02
         p98 = float(np.percentile(f, 99.0))
         gain = float(np.clip(0.82 / max(p98, 0.28), 1.0, 1.42))
@@ -594,9 +648,23 @@ def apply_bw_cinema_grade(
 
     # Filmic high-contrast noir S-curve (keeps deep blacks clean while letting face/jacket highlights sing)
     f = np.clip(f + 0.045 * np.sin(2.0 * np.pi * f - np.pi), 0.0, 1.0)
+
+    # OCC Brain Rule (rule_color_grade_6c2bd52a): crush faint milky corner lens flares to true #000 black
+    # without darkening faces or midtones (targets ONLY outer-corner shadow floor < 0.16!)
+    h, w = f.shape
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    r_corner = np.clip((np.sqrt(xx * xx + yy * yy) - 0.85) / 0.55, 0.0, 1.0)
+    corner_shadow_mask = r_corner * np.clip((0.18 - f) / 0.18, 0.0, 1.0)
+    f = np.clip(f * (1.0 - 0.85 * corner_shadow_mask), 0.0, 1.0)
+
+    if invert_luma:
+        # Dark obsidian stone with crisp glowing silver-white carved lettering (e.g. 1:50 SACRED gravestone!)
+        f = np.clip((1.0 - f - 0.34) / 0.58, 0.0, 1.0)
+        f = np.power(f, 1.35)
+
     graded = np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
     if film_grain > 0.001:
-        h, w = graded.shape
         rng = np.random.default_rng(int(graded[h // 2, w // 2]) + h * 31)
         sigma = float(film_grain * 255.0)
         noise = rng.normal(0.0, sigma, size=(h, w)).astype(np.float32)
@@ -722,14 +790,49 @@ def _cubic_ease(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
+def _interp_kf_pair(
+    kfs: list[tuple[int, float, float]], rel_ms: int, default_x: float, default_y: float
+) -> tuple[float, float]:
+    if not kfs:
+        return default_x, default_y
+    if rel_ms <= kfs[0][0]:
+        return kfs[0][1], kfs[0][2]
+    if rel_ms >= kfs[-1][0]:
+        return kfs[-1][1], kfs[-1][2]
+    for i in range(len(kfs) - 1):
+        t0, x0, y0 = kfs[i]
+        t1, x1, y1 = kfs[i + 1]
+        if t0 <= rel_ms <= t1:
+            u = (rel_ms - t0) / float(max(1, t1 - t0))
+            return x0 + (x1 - x0) * u, y0 + (y1 - y0) * u
+    return kfs[-1][1], kfs[-1][2]
+
+
+def _interp_kf_scalar(kfs: list[tuple[int, float]], rel_ms: int, default_v: float) -> float:
+    if not kfs:
+        return default_v
+    if rel_ms <= kfs[0][0]:
+        return kfs[0][1]
+    if rel_ms >= kfs[-1][0]:
+        return kfs[-1][1]
+    for i in range(len(kfs) - 1):
+        t0, v0 = kfs[i]
+        t1, v1 = kfs[i + 1]
+        if t0 <= rel_ms <= t1:
+            u = (rel_ms - t0) / float(max(1, t1 - t0))
+            return v0 + (v1 - v0) * u
+    return kfs[-1][1]
+
+
 def _apply_crop_and_transform(
     frame_rgb: np.ndarray,
     clip: TimelineClip,
     target_w: int,
     target_h: int,
     clip_progress_01: float = 0.0,
+    rel_ms: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Full DaVinci-accurate geometry: FCPXML height-referenced trim-rect crop -> center scale -> position -> optional feather/border."""
+    """Full DaVinci-accurate geometry: FCPXML height-referenced trim-rect crop -> keyframed scale/rot/position."""
     rgb = cover_crop_resize(frame_rgb, target_w, target_h)
     mask = np.ones((target_h, target_w), dtype=np.float32)
 
@@ -746,13 +849,6 @@ def _apply_crop_and_transform(
         x0c, x1c = max(0, min(target_w, x0)), max(0, min(target_w, x1))
         if y1c > y0c and x1c > x0c:
             m2[y0c:y1c, x0c:x1c] = 1.0
-            if clip.border_px > 0:
-                bp = max(1, int(clip.border_px))
-                # Subtle editorial warm-silver hairline border around PiP/split-screen frame
-                rgb[y0c : min(y1c, y0c + bp), x0c:x1c] = (210, 210, 215)
-                rgb[max(y0c, y1c - bp) : y1c, x0c:x1c] = (210, 210, 215)
-                rgb[y0c:y1c, x0c : min(x1c, x0c + bp)] = (210, 210, 215)
-                rgb[y0c:y1c, max(x0c, x1c - bp) : x1c] = (210, 210, 215)
         mask = m2
 
     # 2. Optional soft cinema crop feather (blends nested smoke/PiP edges organically!)
@@ -760,19 +856,27 @@ def _apply_crop_and_transform(
         k = max(3, int(round(clip.crop_feather_px * 2)) | 1)
         mask = cv2.GaussianBlur(mask, (k, k), clip.crop_feather_px * 0.45)
 
-    # 3. Apply center scale (static DaVinci scale_x/scale_y + optional L3 kinetic zoom_end_scale drift!)
-    dyn_zoom = 1.0 + (float(clip.zoom_end_scale) - 1.0) * _cubic_ease(clip_progress_01)
-    sx = float(clip.scale_x or 1.0) * dyn_zoom
-    sy = float(clip.scale_y or 1.0) * dyn_zoom
-    dx = (float(clip.pos_x or 0.0) / 100.0) * target_h
-    dy = (-float(clip.pos_y or 0.0) / 100.0) * target_h
+    # 3. Evaluate DaVinci <keyframeAnimation> (scale, position, rotation) + optional L3 zoom drift!
+    base_sx, base_sy = _interp_kf_pair(clip.keyframes_scale, rel_ms, float(clip.scale_x or 1.0), float(clip.scale_y or 1.0))
+    base_px, base_py = _interp_kf_pair(clip.keyframes_pos, rel_ms, float(clip.pos_x or 0.0), float(clip.pos_y or 0.0))
+    rot_deg = _interp_kf_scalar(clip.keyframes_rot, rel_ms, float(clip.rotation_deg or 0.0))
 
-    if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005 or abs(dx) > 0.5 or abs(dy) > 0.5:
+    dyn_zoom = 1.0 + (float(clip.zoom_end_scale) - 1.0) * _cubic_ease(clip_progress_01)
+    sx = base_sx * dyn_zoom
+    sy = base_sy * dyn_zoom
+    dx = (base_px / 100.0) * target_h
+    dy = (-base_py / 100.0) * target_h
+
+    if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005 or abs(dx) > 0.5 or abs(dy) > 0.5 or abs(rot_deg) > 0.05:
         cx, cy = target_w * 0.5, target_h * 0.5
+        rad = float(np.deg2rad(-rot_deg))
+        ca, sa = float(np.cos(rad)), float(np.sin(rad))
+        a00, a01 = ca * sx, -sa * sy
+        a10, a11 = sa * sx, ca * sy
         M = np.float32(
             [
-                [sx, 0.0, cx * (1.0 - sx) + dx],
-                [0.0, sy, cy * (1.0 - sy) + dy],
+                [a00, a01, cx - (a00 * cx + a01 * cy) + dx],
+                [a10, a11, cy - (a10 * cx + a11 * cy) + dy],
             ]
         )
         rgb = cv2.warpAffine(
@@ -1274,8 +1378,11 @@ def render_timeline_segment(
                     continue
 
                 clip_dur = max(1, c.timeline_end_ms - c.timeline_start_ms)
-                clip_prog = max(0.0, min(1.0, (t_ms - c.timeline_start_ms) / float(clip_dur)))
-                layer_raw_u8, crop_mask = _apply_crop_and_transform(raw_fr, c, out_w, out_h, clip_progress_01=clip_prog)
+                rel_clip_ms = max(0, t_ms - c.timeline_start_ms)
+                clip_prog = max(0.0, min(1.0, rel_clip_ms / float(clip_dur)))
+                layer_raw_u8, crop_mask = _apply_crop_and_transform(
+                    raw_fr, c, out_w, out_h, clip_progress_01=clip_prog, rel_ms=rel_clip_ms
+                )
                 if push_dy_px != 0:
                     M_push = np.float32([[1, 0, 0], [0, 1, push_dy_px]])
                     layer_raw_u8 = cv2.warpAffine(
@@ -1321,6 +1428,7 @@ def render_timeline_segment(
                         is_still=c.is_still,
                         black_floor_override=c.grade_black_floor_override,
                         gamma_override=c.grade_gamma_override,
+                        invert_luma=c.invert_luma,
                     )
                 else:
                     layer_u8 = layer_raw_u8

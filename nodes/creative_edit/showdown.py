@@ -176,8 +176,9 @@ def generate_budgeted_veo_vfx_plate(
     ladder_svc: LadderService,
     estimated_gbp: float = 0.85,
     aspect_ratio: str = "16:9",
-    duration_seconds: int = 5,
+    duration_seconds: int = 4,
     reference_image_path: Path | None = None,
+    last_frame_image_path: Path | None = None,
 ) -> str | None:
     """Generate a short photoreal monochrome VFX plate via Vertex AI Veo (strictly guarded by £20 budget cap!)."""
     gcs_key = f"creative_edit/{project_id}/veo_vfx/{plate_id}.mp4"
@@ -213,12 +214,20 @@ def generate_budgeted_veo_vfx_plate(
                 mime = "image/png" if reference_image_path.suffix.lower() == ".png" else "image/jpeg"
                 img_arg = types.Image(image_bytes=reference_image_path.read_bytes(), mime_type=mime)
 
-            cfg = types.GenerateVideosConfig(
-                aspect_ratio=aspect_ratio,
-                duration_seconds=duration_seconds,
-                output_gcs_uri=output_gcs_prefix,
-                number_of_videos=1,
-            )
+            last_img_arg = None
+            if last_frame_image_path and last_frame_image_path.exists():
+                lmime = "image/png" if last_frame_image_path.suffix.lower() == ".png" else "image/jpeg"
+                last_img_arg = types.Image(image_bytes=last_frame_image_path.read_bytes(), mime_type=lmime)
+
+            cfg_kwargs: dict[str, Any] = {
+                "aspect_ratio": aspect_ratio,
+                "duration_seconds": duration_seconds,
+                "output_gcs_uri": output_gcs_prefix,
+                "number_of_videos": 1,
+            }
+            if last_img_arg is not None:
+                cfg_kwargs["last_frame"] = last_img_arg
+            cfg = types.GenerateVideosConfig(**cfg_kwargs)
             op = (
                 client.models.generate_videos(model=model_id, prompt=prompt, image=img_arg, config=cfg)
                 if img_arg is not None
@@ -338,11 +347,11 @@ def build_l3_kinetic_rhythm_timeline(tl: OCCTimeline) -> OCCTimeline:
         # Subtle 35mm push-in motion on performance & road establishing shots
         if c.clip_uid in ("tl_003", "tl_004", "tl_006", "tl_007", "tl_009", "tl_012"):
             upd["zoom_end_scale"] = 1.055
-        # Editorial 2px hairline borders + gentle micro-drift on the 4-way PiP collage & 4-panel split-screen
-        if c.clip_uid in ("tl_042", "tl_050", "tl_059", "tl_068", "tl_043", "tl_051", "tl_060", "tl_072"):
-            upd["border_px"] = 2
-            upd["zoom_end_scale"] = 1.06
-            upd["fade_in_ms"] = 90
+        # Borderless micro-drift ONLY (OCC Brain hard rule: ZERO artificial white/silver borders on PiP collages!)
+        if c.clip_uid in ("tl_042", "tl_050", "tl_059", "tl_068", "tl_043", "tl_060"):
+            upd["border_px"] = 0
+            upd["zoom_end_scale"] = 1.045
+            upd["fade_in_ms"] = 60
         if upd:
             kin.clips[i] = c.model_copy(update=upd)
     return kin
@@ -507,6 +516,34 @@ def apply_optical_post_vfx(
                 blur = cv2.GaussianBlur(f, (0, 0), sigmaX=11.0)
                 f = np.clip(f + blur * 0.24, 0.0, 1.0)
                 rgb = (f * 255.0).astype(np.uint8)
+
+            elif vfx_mode == "veo_hero_replace" and ov_cap is not None and len(impacts) >= 2:
+                # Full AI-native hero replacement of [impacts[0], impacts[1]] with Veo 3.1 frame-seeded monochrome shot!
+                t_start, t_end = float(impacts[0]), float(impacts[1])
+                if t_start <= abs_t <= t_end:
+                    ov_tot = max(1, int(ov_cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+                    prog = max(0.0, min(1.0, (abs_t - t_start) / max(0.25, t_end - t_start)))
+                    ov_idx = min(ov_tot - 1, int(round(prog * (ov_tot - 1))))
+                    ov_cap.set(cv2.CAP_PROP_POS_FRAMES, ov_idx)
+                    ok_o, bgr_o = ov_cap.read()
+                    if ok_o and bgr_o is not None:
+                        ov_g = cv2.cvtColor(cv2.resize(bgr_o, (w, h)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                        # Match high-contrast 35mm noir S-curve cleanly
+                        ov_g = np.clip((ov_g - 0.05) / 0.92, 0.0, 1.0)
+                        ov_g = np.clip(ov_g + 0.045 * np.sin(2.0 * np.pi * ov_g - np.pi), 0.0, 1.0)
+                        ov_rgb = np.stack([ov_g, ov_g, ov_g], axis=-1)
+                        # Preserve vibrant yellow subtitles/exit text from the base frame (y > 82% yellow pixels!)
+                        bf = rgb.astype(np.float32) / 255.0
+                        yellow_mask = np.clip(((bf[..., 0] + bf[..., 1]) * 0.5 - bf[..., 2] - 0.25) * 4.0, 0.0, 1.0)
+                        # Smooth 0.16s crossfade at entry & exit so the AI shot locks seamlessly onto Tex's live take
+                        fade_s = min(0.16, (t_end - t_start) * 0.18)
+                        env_in = min(1.0, (abs_t - t_start) / max(0.04, fade_s))
+                        env_out = min(1.0, (t_end - abs_t) / max(0.04, fade_s))
+                        env = min(env_in, env_out)
+                        comp = bf * (1.0 - env) + ov_rgb * env
+                        ym3 = yellow_mask[..., None]
+                        comp = comp * (1.0 - ym3) + bf * ym3
+                        rgb = np.clip(comp * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
             assert enc.stdin is not None
             enc.stdin.write(rgb.tobytes())

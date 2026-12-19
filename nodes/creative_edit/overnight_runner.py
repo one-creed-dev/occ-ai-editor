@@ -311,6 +311,7 @@ def run_full_master_l0_l1(
         )
 
         print(f"[full_master] Rendering FULL 3:01 L1 Cinema Polish ({len(clip_paths_l1)} clips)...", flush=True)
+        l1_mp4_raw = tmp_dir / "full_L1_cinema_polish_raw.mp4"
         l1_mp4 = tmp_dir / "full_L1_cinema_polish.mp4"
         render_timeline_segment(
             timeline=tl_l1,
@@ -318,7 +319,7 @@ def run_full_master_l0_l1(
             end_ms=end_ms,
             clip_local_paths=clip_paths_l1,
             audio_source_path=ref_local,
-            output_mp4=l1_mp4,
+            output_mp4=l1_mp4_raw,
             models_dir=models_dir,
             storage=storage,
             gemini=None,
@@ -326,6 +327,24 @@ def run_full_master_l0_l1(
             grade_mode="bw_cinema_high_contrast",
             title_style_tier="cinema_editorial",
         )
+        # Upgrade L1 Outro (162.10s -> 166.10s) with our visually verified Veo 3.1 continuous physical camera tilt-up!
+        outro_tilt_key = f"creative_edit/{project_id}/veo_vfx/v43_outro_continuous_tilt_up.mp4"
+        if storage.exists(settings.bucket_proxies, outro_tilt_key):
+            from nodes.creative_edit.showdown import apply_optical_post_vfx
+
+            outro_tilt_local = storage.materialize_uri(storage.uri_for(settings.bucket_proxies, outro_tilt_key), cache_dir)
+            print("[full_master] Splicing Veo 3.1 unbroken continuous Outro sky tilt-up (162.10s-166.10s) into L1 master...", flush=True)
+            apply_optical_post_vfx(
+                input_mp4=l1_mp4_raw,
+                output_mp4=l1_mp4,
+                vfx_mode="veo_hero_replace",
+                window_start_s=0.0,
+                overlay_video_path=outro_tilt_local,
+                impact_times_abs_s=[162.10, 166.10],
+            )
+            l1_mp4_raw.unlink(missing_ok=True)
+        else:
+            l1_mp4_raw.replace(l1_mp4)
         l1_sheet = tmp_dir / "full_L1_sheet.jpg"
         if ref_local and ref_local.exists():
             build_before_after_sheet(
@@ -404,6 +423,12 @@ def run_l2_vfx_showdowns_and_l3(
         veo_bullet = _maybe_veo("bullet_glass_shatter_noir")
         veo_skull = _maybe_veo("skull_morph_noir")
         veo_smoke = _maybe_veo("smoke_veil_noir")
+        v43_bullet_a = _maybe_veo("v43_bullet_lens_shatter_a")
+        v43_bullet_b = _maybe_veo("v43_bullet_lens_shatter_b")
+        v43_skull_a = _maybe_veo("v43_skull_living_rip_a")
+        v43_skull_b = None  # Visually rejected during v4.3 human QC (changed face on snap-back); keep v43_skull_living_rip_a!
+        v43_smoke = _maybe_veo("v43_smoke_gritty_drift")
+        v43_outro_tilt = _maybe_veo("v43_outro_continuous_tilt_up")
 
         # 1. SHOWDOWN 1: Intro Transitions & Title Card (0:00-0:11)
         def _clone_intro(tr0: str, tr1: str, title_tier: str, zoom: float = 1.0) -> OCCTimeline:
@@ -497,18 +522,51 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": base_l1,
             },
         ]
+        if v43_bullet_a is not None:
+            tl_vb_a = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+            for i, c in enumerate(tl_vb_a.clips):
+                if "kling" in c.filename.lower():
+                    tl_vb_a.clips[i] = c.model_copy(update={"enabled": False})
+            bullet_specs.insert(
+                0,
+                {
+                    "title": "Veo 3.1 Living Lens-Shot Impact (Seeded From Tex's Exact 1:10 Frame)",
+                    "technique": "Frame-seeded Veo 3.1 monochrome gunshot firing straight through the camera glass lens — real muzzle flash lighting Tex's hood + refractive lens shatter + flying glass splinters.",
+                    "engine_used": "veo-3.1-fast (frame-seeded) + occ_subtitle_lock",
+                    "timeline": tl_vb_a,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_bullet_a,
+                    "impact_times_abs_s": [70.42, 72.10],
+                },
+            )
+        if v43_bullet_b is not None:
+            tl_vb_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+            for i, c in enumerate(tl_vb_b.clips):
+                if "kling" in c.filename.lower():
+                    tl_vb_b.clips[i] = c.model_copy(update={"enabled": False})
+            bullet_specs.insert(
+                1 if v43_bullet_a is not None else 0,
+                {
+                    "title": "Veo 3.1 Rapid 3-Shot Glass Crater Burst (Seeded From Tex)",
+                    "technique": "Frame-seeded Veo 3.1 staccato 3-shot burst punching three distinct glass craters across the lens with real muzzle flash lighting & recoil.",
+                    "engine_used": "veo-3.1-fast (frame-seeded 3-shot)",
+                    "timeline": tl_vb_b,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_bullet_b,
+                    "impact_times_abs_s": [70.42, 72.10],
+                },
+            )
         if veo_bullet is not None:
-            # Also add a pure Veo 3.1 photoreal glass-shatter plate contender (disabling Kling layers for clean replacement!)
+            # Also keep our Veo 3.1 photoreal glass-shatter plate overlay contender!
             tl_veo_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
             for i, c in enumerate(tl_veo_b.clips):
                 if "kling" in c.filename.lower():
                     tl_veo_b.clips[i] = c.model_copy(update={"enabled": False})
-            bullet_specs.insert(
-                0,
+            bullet_specs.append(
                 {
-                    "title": "Veo 3.1 Photoreal 1000fps Shattering Glass Impact + Recoil",
+                    "title": "Veo 3.1 Photoreal 1000fps Shattering Glass Overlay + Recoil",
                     "technique": "Custom Vertex AI Veo 3.1 monochrome high-speed shattering glass plate screened organically over Tex + subtle recoil punch.",
-                    "engine_used": "veo-3.0-fast + occ_optical_recoil",
+                    "engine_used": "veo-3.1-fast + occ_optical_recoil",
                     "timeline": tl_veo_b,
                     "post_vfx_mode": "bullet_veo_plate_screen",
                     "overlay_video_path": veo_bullet,
@@ -565,17 +623,50 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": base_l1,
             },
         ]
+        if v43_skull_a is not None:
+            tl_vsk_a = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+            for i, c in enumerate(tl_vsk_a.clips):
+                if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
+                    tl_vsk_a.clips[i] = c.model_copy(update={"enabled": False})
+            skull_specs.insert(
+                0,
+                {
+                    "title": "Veo 3.1 Living Hand-Rip Skull Transformation (Seeded From Tex)",
+                    "technique": "True AI-native transformation seeded from Tex's 1:41 frame: his real hand tears/peels away his face in live motion into a photoreal monochrome bone skull inside his moving hood.",
+                    "engine_used": "veo-3.1-fast (frame-seeded living morph)",
+                    "timeline": tl_vsk_a,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_skull_a,
+                    "impact_times_abs_s": [101.38, 102.62],
+                },
+            )
+        if v43_skull_b is not None:
+            tl_vsk_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+            for i, c in enumerate(tl_vsk_b.clips):
+                if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
+                    tl_vsk_b.clips[i] = c.model_copy(update={"enabled": False})
+            skull_specs.insert(
+                1 if v43_skull_a is not None else 0,
+                {
+                    "title": "Veo 3.1 Living X-Ray Exposure Skull Flash (Seeded From Tex)",
+                    "technique": "Stark 35mm silver-halide flash pulsing Tex's live moving face into a hollow-eyed monochrome skull and snapping back into shadow (zero static PNG freeze).",
+                    "engine_used": "veo-3.1-fast (frame-seeded xray)",
+                    "timeline": tl_vsk_b,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_skull_b,
+                    "impact_times_abs_s": [101.38, 102.62],
+                },
+            )
         if veo_skull is not None:
             tl_veo_sk = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
             for i, c in enumerate(tl_veo_sk.clips):
                 if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
                     tl_veo_sk.clips[i] = c.model_copy(update={"enabled": False})
-            skull_specs.insert(
-                0,
+            skull_specs.append(
                 {
                     "title": "Veo 3.1 Nocturnal Skull Morph Pulse",
                     "technique": "Vertex AI Veo 3.1 image-to-video skull morph seeded from your exact skull art, luminance-blended onto Tex's face across the 0.8s beat.",
-                    "engine_used": "veo-3.0-fast + occ_luma_bone_bleed",
+                    "engine_used": "veo-3.1-fast + occ_luma_bone_bleed",
                     "timeline": tl_veo_sk,
                     "post_vfx_mode": "skull_veo_morph",
                     "overlay_video_path": veo_skull,
@@ -630,13 +721,26 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": tl,
             },
         ]
-        if veo_smoke is not None:
+        if v43_smoke is not None:
             smoke_specs.insert(
                 0,
                 {
+                    "title": "Veo 3.1 Gritty 35mm Cigarette Smoke Alley Reveal (Zero Corny Flames)",
+                    "technique": "Seeded directly from Tex's 2:10 exhale frame: real Kodak Tri-X cigarette smoke drifts across dark night air and parts naturally to reveal London alley silhouettes.",
+                    "engine_used": "veo-3.1-fast (frame-seeded gritty 35mm)",
+                    "timeline": base_l1,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_smoke,
+                    "impact_times_abs_s": [130.25, 133.40],
+                },
+            )
+        if veo_smoke is not None:
+            smoke_specs.insert(
+                1 if v43_smoke is not None else 0,
+                {
                     "title": "Veo 3.1 Billowing Noir Smoke Veil Unifier",
                     "technique": "Photoreal Vertex AI Veo 3.1 slow-motion monochrome smoke drifting smoothly across the foreground to fuse nested shots into one atmosphere.",
-                    "engine_used": "veo-3.0-fast + occ_feathered_nest",
+                    "engine_used": "veo-3.1-fast + occ_feathered_nest",
                     "timeline": base_l1,
                     "post_vfx_mode": "smoke_veo_veil",
                     "overlay_video_path": veo_smoke,
@@ -661,47 +765,45 @@ def run_l2_vfx_showdowns_and_l3(
         )
         state = ladder_svc.upsert_showdown(state, sd_smoke)
 
-        # 5. SHOWDOWN 5: Multi-Screen PiP & Split-Screen Collage (0:21.3-0:23.8)
+        # 5. SHOWDOWN 5: Borderless Multi-Screen PiP Collage (0:21.3-0:23.8 — OCC Brain hard rule: ZERO borders!)
         cp_pip = _materialize_clips_for_window(base_l1, 21300, 23800, storage, cache_dir, uri_cache)
-        tl_pip_editorial = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-        tl_pip_feathered = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-        tl_pip_kinetic = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+        tl_pip_3panel = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+        tl_pip_3drift = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
+        tl_pip_4raw = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
         for i, c in enumerate(base_l1.clips):
+            if c.clip_uid == "tl_068":
+                # Drop cluttered 4th panel for cleaner 3-panel rhythm per Alex's taste note!
+                tl_pip_3panel.clips[i] = c.model_copy(update={"enabled": False})
+                tl_pip_3drift.clips[i] = c.model_copy(update={"enabled": False})
             if c.clip_uid in ("tl_042", "tl_050", "tl_059", "tl_068"):
-                tl_pip_editorial.clips[i] = c.model_copy(update={"border_px": 2, "fade_in_ms": 80})
-                tl_pip_feathered.clips[i] = c.model_copy(update={"crop_feather_px": 18.0, "fade_in_ms": 110})
-                tl_pip_kinetic.clips[i] = c.model_copy(update={"border_px": 2, "zoom_end_scale": 1.09, "fade_in_ms": 60})
+                tl_pip_3panel.clips[i] = tl_pip_3panel.clips[i].model_copy(update={"border_px": 0})
+                tl_pip_3drift.clips[i] = tl_pip_3drift.clips[i].model_copy(update={"border_px": 0, "zoom_end_scale": 1.05})
+                tl_pip_4raw.clips[i] = tl_pip_4raw.clips[i].model_copy(update={"border_px": 0})
         sd_pip = run_vfx_showdown_for_set_piece(
             set_piece_id="pip_collages_split",
-            title="4-Way Multi-Screen PiP Collage (0:21.3–0:23.8)",
-            description="Turning raw overlapping DaVinci B-roll boxes into crisp editorial framed grids, soft feathered panels, or kinetic drifting collages.",
+            title="Borderless 3-Panel vs 4-Panel PiP Collage (0:21.3–0:23.8)",
+            description="Obeying OCC Brain hard rule: ZERO artificial border lines — comparing a cleaner 3-panel cut (dropping the 4th tile) against your raw borderless 4-panel dark cuts.",
             start_s=21.3,
             end_s=23.8,
             base_timeline=base_l1,
             candidate_specs=[
                 {
-                    "title": "Editorial Thin-Frame 35mm Collage",
-                    "technique": "Crisp 2px silver editorial hairline borders + smooth 80ms cubic panel entries.",
-                    "engine_used": "occ_editorial_pip_v4.2",
-                    "timeline": tl_pip_editorial,
+                    "title": "Clean 3-Panel Borderless Dark Cut (Drops 4th Panel)",
+                    "technique": "Removes cluttered 4th tile (`tl_068`) while preserving pure borderless dark cuts and punchy beat timing.",
+                    "engine_used": "occ_borderless_3panel_v4.3",
+                    "timeline": tl_pip_3panel,
                 },
                 {
-                    "title": "Feathered Noir Soft-Vignette Panels",
-                    "technique": "18px soft-feathered panel edges melting organically into velvet obsidian.",
-                    "engine_used": "occ_feathered_pip_v4.2",
-                    "timeline": tl_pip_feathered,
+                    "title": "Raw 4-Panel Borderless DaVinci Essence",
+                    "technique": "Exact borderless 4-panel dark cut rhythm faithful to your original DaVinci feel (zero lines, zero frames).",
+                    "engine_used": "occ_borderless_4panel_replica",
+                    "timeline": tl_pip_4raw,
                 },
                 {
-                    "title": "Kinetic Scale-Drift Framed Grid",
-                    "technique": "Editorial 2px borders + lively 1.09x kinetic scale push inside each tile.",
-                    "engine_used": "occ_kinetic_pip_v4.2",
-                    "timeline": tl_pip_kinetic,
-                },
-                {
-                    "title": "Raw DaVinci Box Replica (Control)",
-                    "technique": "Unframed abrupt tile cuts matching rough edit.",
-                    "engine_used": "occ_pip_replica",
-                    "timeline": tl,
+                    "title": "3-Panel Borderless Subtle Micro-Push",
+                    "technique": "Clean 3-panel borderless layout with gentle 1.05x living camera drift inside each shot (zero artificial frames).",
+                    "engine_used": "occ_borderless_3panel_drift_v4.3",
+                    "timeline": tl_pip_3drift,
                 },
             ],
             clip_local_paths=cp_pip,
@@ -714,6 +816,54 @@ def run_l2_vfx_showdowns_and_l3(
             target_height=target_height,
         )
         state = ladder_svc.upsert_showdown(state, sd_pip)
+
+        # 6. SHOWDOWN 6: Outro Continuous Camera Tilt Up Into Moonlit London Sky (2:41.5-2:56.0)
+        cp_outro = _materialize_clips_for_window(base_l1, 161500, 176000, storage, cache_dir, uri_cache)
+        outro_specs: list[dict[str, Any]] = [
+            {
+                "title": "Keyframed Seamless Sky Pan Up + Golden @ONLYONETEX Exit Card",
+                "technique": "Full DaVinci keyframed vertical pan (`tl_038` + seamless moonlit skyline `tl_071`) gliding up into the centered golden halation Exit Card.",
+                "engine_used": "occ_keyframed_sky_pan_v4.3",
+                "timeline": base_l1,
+            },
+            {
+                "title": "Replica Sky Pan Baseline",
+                "technique": "Direct keyframed L0 pan-up timing.",
+                "engine_used": "occ_outro_replica",
+                "timeline": tl,
+            },
+        ]
+        if v43_outro_tilt is not None:
+            outro_specs.insert(
+                0,
+                {
+                    "title": "Veo 3.1 Unbroken Physical Camera Tilt Up → Moonlit London Sky",
+                    "technique": "First-frame (Tex looking up at 2:42) to last-frame (seamless moonlit London skyline) continuous Veo 3.1 upward crane tilt flowing straight into the centered @ONLYONETEX exit card.",
+                    "engine_used": "veo-3.1-fast (first-to-last tilt-up)",
+                    "timeline": base_l1,
+                    "post_vfx_mode": "veo_hero_replace",
+                    "overlay_video_path": v43_outro_tilt,
+                    "impact_times_abs_s": [162.10, 166.10],
+                },
+            )
+        sd_outro = run_vfx_showdown_for_set_piece(
+            set_piece_id="outro_sky_tilt_242",
+            title="Outro Continuous Sky Tilt & Exit Card (2:41.5–2:56.0)",
+            description="Turning the broken flat sky cut into one continuous upward camera tilt from Tex pointing up straight into the moonlit London sky & @ONLYONETEX exit card.",
+            start_s=161.5,
+            end_s=176.0,
+            base_timeline=base_l1,
+            candidate_specs=outro_specs,
+            clip_local_paths=cp_outro,
+            audio_source_path=ref_local,
+            work_dir=tmp_dir / "sd_outro",
+            models_dir=models_dir,
+            settings=settings,
+            storage=storage,
+            gemini=gemini,
+            target_height=target_height,
+        )
+        state = ladder_svc.upsert_showdown(state, sd_outro)
 
         # Update L2 Ladder summary
         sd_avg = round(

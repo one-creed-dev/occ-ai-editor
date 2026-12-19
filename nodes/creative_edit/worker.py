@@ -47,7 +47,9 @@ def main() -> int:
         flush=True,
     )
 
-    # Resolve upstream base video URI from active Stage 4 -> Stage 3 snapshot if not explicitly passed
+    # Resolve upstream base video URI: explicit env var -> plan.source_video_uri (Mode B DaVinci!) -> Stage 4/3 head
+    if not base_uri and plan.source_video_uri:
+        base_uri = plan.source_video_uri
     if not base_uri:
         vstore = StageVersionManager(settings, storage=storage)
         detail = vstore.get_project_detail(project_id)

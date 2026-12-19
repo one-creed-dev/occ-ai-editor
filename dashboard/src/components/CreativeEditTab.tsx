@@ -658,16 +658,22 @@ export function CreativeEditTab({
                 Note: Creative Edit renders pre-grade and emits DownstreamColorHint → Node 6 Color Grade
               </span>
             </div>
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4">
               {nonDemoPlans.slice(0, 6).map((plan) => {
+                const srcUrl = mediaUrl(plan.source_video_url);
                 const vidUrl = mediaUrl(plan.rendered_video_url);
                 const sheetUrl = mediaUrl(plan.transition_contact_sheet_url);
                 return (
                   <div key={plan.plan_id} className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-xs font-bold text-amber-300">{plan.style_name}</span>
+                          {plan.source_fcpxml_name && (
+                            <span className="rounded bg-cyan-500/15 border border-cyan-500/30 px-1.5 py-0.5 text-[10px] font-mono text-cyan-200">
+                              {plan.source_fcpxml_name}
+                            </span>
+                          )}
                           <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-300">
                             {plan.events.length} moves · {plan.cut_timestamps_s.length} cuts
                           </span>
@@ -675,13 +681,13 @@ export function CreativeEditTab({
                             {plan.critic_score.toFixed(1)}/10
                           </span>
                         </div>
-                        <p className="text-[11px] text-zinc-400 mt-0.5">{plan.critic_summary}</p>
+                        <p className="text-xs text-zinc-300 mt-1 leading-relaxed">{plan.critic_summary}</p>
                       </div>
                       <button
                         type="button"
                         disabled={dispatchingPlanId === plan.plan_id}
                         onClick={() => void handleRenderCloud(plan)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/25 disabled:opacity-40"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/25 disabled:opacity-40 shrink-0"
                       >
                         {dispatchingPlanId === plan.plan_id ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
@@ -692,12 +698,12 @@ export function CreativeEditTab({
                       </button>
                     </div>
                     {plan.events.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {plan.events.slice(0, 10).map((ev) => (
+                      <div className="flex flex-wrap gap-1.5">
+                        {plan.events.slice(0, 18).map((ev) => (
                           <span
                             key={ev.event_id}
                             title={ev.rationale}
-                            className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
                           >
                             {(ev.timeline_start_ms / 1000).toFixed(1)}s {ev.tool.replace(/_/g, " ")}
                             {ev.clip_filenames[0] ? ` (${ev.clip_filenames[0]})` : ""}
@@ -705,23 +711,39 @@ export function CreativeEditTab({
                         ))}
                       </div>
                     )}
-                    {(vidUrl || sheetUrl) && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    {(srcUrl || vidUrl || sheetUrl) && (
+                      <div className={`grid grid-cols-1 ${srcUrl && vidUrl ? "lg:grid-cols-3" : "sm:grid-cols-2"} gap-3 pt-1`}>
+                        {srcUrl && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-mono text-zinc-400 uppercase">Original DaVinci Cut</div>
+                            <video
+                              src={srcUrl}
+                              controls
+                              playsInline
+                              preload="metadata"
+                              className="w-full max-h-64 rounded-lg border border-zinc-800 bg-black object-contain"
+                            />
+                          </div>
+                        )}
                         {vidUrl && (
-                          <video
-                            src={vidUrl}
-                            controls
-                            playsInline
-                            className="w-full max-h-60 rounded-lg border border-zinc-800 bg-black object-contain"
-                          />
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-mono text-amber-300 uppercase">AI-Polished Render</div>
+                            <video
+                              src={vidUrl}
+                              controls
+                              playsInline
+                              preload="metadata"
+                              className="w-full max-h-64 rounded-lg border border-amber-500/35 bg-black object-contain"
+                            />
+                          </div>
                         )}
                         {sheetUrl && (
                           <div className="space-y-1">
-                            <div className="text-[10px] font-mono text-zinc-400">Transition Contact Sheet [PRE | CUT | POST]</div>
+                            <div className="text-[10px] font-mono text-zinc-400 uppercase">Transition Contact Sheet [PRE | CUT | POST]</div>
                             <img
                               src={sheetUrl}
                               alt={`${plan.plan_id} transition sheet`}
-                              className="w-full max-h-56 rounded-lg border border-zinc-800 object-contain bg-black"
+                              className="w-full max-h-64 rounded-lg border border-zinc-800 object-contain bg-black"
                             />
                           </div>
                         )}

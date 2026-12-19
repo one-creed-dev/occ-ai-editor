@@ -406,6 +406,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
     # --- Node 5: Creative Edit Captain (Mode A Brief + Mode B DaVinci .fcpxml Polish + Cloud Run Render) ---
     def _decorate_edit_plan(plan: Any) -> dict[str, Any]:
         d = plan.model_dump(mode="json")
+        d["source_video_url"] = uri_to_media_url(plan.source_video_uri)
         d["rendered_video_url"] = uri_to_media_url(plan.rendered_video_uri)
         d["transition_contact_sheet_url"] = uri_to_media_url(plan.transition_contact_sheet_uri)
         return d

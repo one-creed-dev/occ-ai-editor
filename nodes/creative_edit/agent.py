@@ -643,11 +643,12 @@ class CreativeEditCaptain:
         fcpxml_filename: str,
         manifest: SongManifest | None,
         catalog_clips: list[FootageCatalogItem],
-        polish_brief: str = "Keep the core edit backbone, polish weak transitions with 35mm optical flashes/whip-pans, and finish the intro & outro cleanly.",
+        polish_brief: str = "You can see what I'm trying to do, make it better.",
         allow_genai: bool = False,
         catalog_agent: CatalogManagerAgent | None = None,
+        reference_video_gcs_uri: str | None = None,
     ) -> tuple[CreativeEditPlan, DaVinciImportResult]:
-        """Mode B: Parse DaVinci Resolve `.fcpxml`, link to raw GCS masters, and generate a polished EDL."""
+        """Mode B: Parse DaVinci Resolve `.fcpxml` (+ optional rendered video in GCS), link to raw masters, and author surgical upgrades."""
         imported = import_davinci_fcpxml(fcpxml_text, catalog_clips)
         by_id = {c.clip_id: c for c in catalog_clips}
         duration_ms = max(2000, imported.duration_ms)
@@ -663,30 +664,66 @@ class CreativeEditCaptain:
             and not c.catalog_profile.is_junk
             and c.catalog_profile.content_role not in ("post_production_asset", "junk_unusable", "bts_chatter")
         ] or catalog_clips
-        search_res = cat_agent.search_catalog(query=polish_brief, clips=broll_pool, top_k=12)
+        search_q = (
+            "nighttime gritty London urban street performance driving atmospheric moody B-roll"
+            if len(polish_brief) < 60
+            else polish_brief
+        )
+        search_res = cat_agent.search_catalog(query=search_q, clips=broll_pool, top_k=20)
         extra_clips = [by_id[h["clip_id"]] for h in search_res.hits if h.get("clip_id") in by_id]
 
-        events: list[CreativeEditEvent] = list(imported.events)
+        # When polishing directly over a rendered DaVinci base export (`reference_video_gcs_uri`), keep the
+        # base video's speed ramps, titles & strong cuts intact and emit ONLY surgical upgrade events!
+        events: list[CreativeEditEvent] = [] if reference_video_gcs_uri else list(imported.events)
         model_used = "davinci_fcpxml_direct"
         summary = f"Imported DaVinci timeline '{imported.timeline_name}' ({imported.resolved_count}/{imported.total_video_clips} raw clips matched)."
         color_hint = DownstreamColorHint(
             recommended_preset="french_nocturne_35mm",
-            broll_shot_match_note="Unify rebuilt raw DaVinci cuts & newly polished intro/outro B-roll into one 35mm film stock.",
+            broll_shot_match_note="Unify DaVinci cuts & newly polished B-roll/transitions into one cohesive 35mm film stock.",
         )
 
-        # Add subtle optical transitions across imported cut points or let Pro Editor Captain polish intro/outro/transitions
+        # Let Pro Editor Captain WATCH the rendered DaVinci edit (if provided) + read the FCPXML timeline!
         if not self.settings.offline_no_llm and imported.clips:
             try:
+                gcs_media: list[tuple[str, str]] | None = None
+                if reference_video_gcs_uri:
+                    mime = "video/quicktime" if reference_video_gcs_uri.lower().endswith(".mov") else "video/mp4"
+                    gcs_media = [(reference_video_gcs_uri, mime)]
+
+                drama_ctx = ""
+                if manifest and manifest.drama_map:
+                    dm = manifest.drama_map
+                    drama_ctx = (
+                        f"SONG INTEL ({manifest.title}): {dm.bpm:.1f} BPM | "
+                        f"Beat Dropouts (ms): {[(d.start_ms, d.end_ms) for d in dm.beat_dropouts[:12]]} | "
+                        f"Snare sample (ms): {dm.snare_timestamps_ms[:30]}\n\n"
+                    )
+
                 llm_out = self.gemini.generate_structured(
                     capability="orchestrator",
+                    gcs_media_uris=gcs_media,
                     prompt=(
-                        "You are OCC's Node 5 Editor Captain running **Mode B: DaVinci Resolve Polish & Finish**.\n"
-                        f"Human Polish Brief: \"{polish_brief}\"\n"
-                        f"IMPORTED DAVINCI TIMELINE:\n{json.dumps(summarize_davinci_for_llm(imported), indent=2)}\n\n"
-                        f"EXTRA ARCHIVE CLIPS FOR INTRO/OUTRO OR B-ROLL UPGRADES:\n"
-                        f"{json.dumps([{'clip_id': c.clip_id, 'file': c.filename, 'pitch': (c.catalog_profile.editor_pitch[:90] if c.catalog_profile else '')} for c in extra_clips[:12]])}\n\n"
-                        "Preserve the editor's core shots, and emit ONLY the *upgrade* events: polished transitions "
-                        "(`film_flash_cut`, `whip_pan_blur`) right across rough cut timestamps, plus intro/outro finishing shots from the archive."
+                        "You are OCC's Node 5 Editor Captain running **Mode B: DaVinci Resolve Visual Polish & Finish**.\n"
+                        f"Human Director Brief: \"{polish_brief}\"\n\n"
+                        + (
+                            "You are WATCHING the director's actual rendered DaVinci work-in-progress edit (video + full track audio attached!).\n"
+                            "Your job: understand what the director was trying to achieve creatively across the full edit, keep their strongest "
+                            "moments, titles, and speed ramps intact, and author 12–22 surgical, tasteful cinema upgrades where transitions feel "
+                            "bootleg/rough, stretches feel static, or a beat drop/hook begs for tighter punctuation.\n\n"
+                            if gcs_media
+                            else "Preserve the editor's core shots, and emit ONLY the *upgrade* events.\n\n"
+                        )
+                        + drama_ctx
+                        + f"AVAILABLE CINEMA TOOL BENCH:\n{json.dumps(STARTER_TOOL_CATALOG, indent=2)}\n\n"
+                        + f"IMPORTED DAVINCI FCPXML TIMELINE:\n{json.dumps(summarize_davinci_for_llm(imported), indent=2)}\n\n"
+                        + "AVAILABLE RAW ARCHIVE CLIPS FROM 520-CLIP GCS CATALOG (use ONLY these `clip_id`s when adding B-roll/flickers/insets):\n"
+                        + f"{json.dumps([{'clip_id': c.clip_id, 'file': c.filename, 'role': c.catalog_profile.content_role if c.catalog_profile else '', 'time': c.catalog_profile.time_of_day if c.catalog_profile else '', 'dur_ms': c.technical.duration_ms, 'pitch': (c.catalog_profile.editor_pitch[:95] if c.catalog_profile else '')} for c in extra_clips[:20]])}\n\n"
+                        + "RULES:\n"
+                        + "1. Upgrade clunky dissolves / hard cuts / push transitions using crisp 220ms `film_flash_cut` or `whip_pan_blur` straddling the exact cut millisecond.\n"
+                        + "2. Use `rapid_flicker_burst` (600–1000ms, 2–3 clip_ids), `broll_cutaway` (900–2200ms), `behind_tex_matte_broll` (double-exposure texture), or `archival_4x3_inset` ONLY where it genuinely elevates the director's idea — NEVER cover important title cards or punchline face holds.\n"
+                        + "3. Spread your upgrades thoughtfully across the full 190-second track (intro, verse 1, hook, verse 2, outro) — don't cluster everything in the first 10 seconds.\n"
+                        + "4. In `director_summary`, speak directly to Alex: state plainly what you saw him going for in the rough cut, what felt bootleg/rough, and the exact cinema upgrades you applied.\n"
+                        + "Return strict JSON matching _CreativeEditPlanLLMOutput."
                     ),
                     response_schema=_CreativeEditPlanLLMOutput,
                     temperature=0.25,
@@ -718,8 +755,8 @@ class CreativeEditCaptain:
                     shadow_floor_guidance=llm_out.shadow_floor_guidance,
                     halation_guidance=llm_out.halation_guidance,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[plan_davinci_polish] WARN: Pro visual polish call failed ({exc}); using deterministic fallback.", flush=True)
         else:
             # Deterministic offline polish: add crisp 160ms optical film flash accents on first 3 cut boundaries
             for idx, cut_s in enumerate(imported.cut_timestamps_s[:3]):
@@ -741,6 +778,16 @@ class CreativeEditCaptain:
             valid_clip_ids=by_id,
             allow_genai=allow_genai,
         )
+        # Include optical transition centers in cut_timestamps_s so the Transition Contact Sheet inspects them too!
+        upgrade_cuts = set(cuts_s)
+        for ev in clean_events:
+            if ev.tool in ("film_flash_cut", "whip_pan_blur"):
+                upgrade_cuts.add(round(((ev.timeline_start_ms + ev.timeline_end_ms) / 2.0) / 1000.0, 3))
+        final_cuts = (
+            sorted(upgrade_cuts)
+            if reference_video_gcs_uri and upgrade_cuts
+            else sorted(set([*imported.cut_timestamps_s, *upgrade_cuts]))
+        )
         plan = CreativeEditPlan(
             plan_id=plan_id,
             project_id=project_id,
@@ -748,10 +795,11 @@ class CreativeEditCaptain:
             style_name="davinci_polish",
             brief=polish_brief,
             source_fcpxml_name=fcpxml_filename,
+            source_video_uri=reference_video_gcs_uri,
             window_start_ms=0,
             window_end_ms=duration_ms,
             events=clean_events,
-            cut_timestamps_s=sorted(set([*imported.cut_timestamps_s, *cuts_s])),
+            cut_timestamps_s=final_cuts,
             color_hint=color_hint,
             critic_summary=summary,
             model_used=model_used,

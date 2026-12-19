@@ -781,6 +781,7 @@ class CreativeEditPlan(BaseModel):
     style_name: str = "archival_wire_flicker"
     brief: str = ""
     source_fcpxml_name: str | None = None
+    source_video_uri: str | None = None
     window_start_ms: int = Field(default=0, ge=0)
     window_end_ms: int = Field(default=0, ge=0)
     events: list[CreativeEditEvent] = Field(default_factory=list)

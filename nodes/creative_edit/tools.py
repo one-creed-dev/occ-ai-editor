@@ -166,7 +166,9 @@ def apply_archival_4x3_inset(
 ) -> np.ndarray:
     """Composite a crisp 4:3 archival B-roll inset with subtle film frame border & drop shadow."""
     h, w = base_rgb.shape[:2]
-    iw = max(80, int(round(w * width_frac)))
+    # Scale tastefully on 16:9 widescreen so the PiP box feels editorial rather than oversized
+    eff_w_frac = min(width_frac, 0.34) if w > h else width_frac
+    iw = max(80, int(round(w * eff_w_frac)))
     ih = max(60, int(round(iw * 0.75)))  # classic 4:3 archival ratio
     ih = min(ih, int(h * 0.55))
     cropped = cover_crop_resize(inset_rgb, iw, ih)
@@ -485,7 +487,9 @@ def build_transition_contact_sheet(
         picks = [dur_s * f for f in (0.20, 0.45, 0.70) if dur_s > 0.5]
 
     rows: list[np.ndarray] = []
-    tile_w, tile_h = 240, 360
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 720)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1280)
+    tile_w, tile_h = (360, 204) if src_w > src_h else (240, 360)
     for c_ts in picks:
         cols: list[np.ndarray] = []
         for label, dt in (("PRE", -0.10), ("CUT", 0.0), ("POST", 0.10)):

@@ -291,7 +291,7 @@ class GeminiRouter:
                 vertexai=True,
                 project=self.settings.gcp_project_id,
                 location=self.settings.gcp_vertex_location,
-                http_options=types.HttpOptions(timeout=75_000),
+                http_options=types.HttpOptions(timeout=240_000),
             )
         return self._client
 
@@ -303,13 +303,16 @@ class GeminiRouter:
         prompt: str,
         response_schema: type[TModel],
         media_paths: list[Path] | None = None,
+        gcs_media_uris: list[tuple[str, str]] | None = None,
         temperature: float = 0.2,
     ) -> TModel:
-        """Invoke Vertex AI Gemini with multimodal parts and enforce a Pydantic JSON response schema."""
+        """Invoke Vertex AI Gemini with multimodal parts (local files or gs:// URIs) and enforce JSON schema."""
         from google.genai import types
 
         client = self._get_client()
         parts: list[Any] = []
+        for gcs_uri, mime in gcs_media_uris or []:
+            parts.append(types.Part.from_uri(file_uri=gcs_uri, mime_type=mime))
         for path in media_paths or []:
             mime_type, _ = mimetypes.guess_type(str(path))
             mime_type = mime_type or "application/octet-stream"

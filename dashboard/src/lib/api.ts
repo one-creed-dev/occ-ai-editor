@@ -343,6 +343,8 @@ export interface CreativeEditPlan {
   style_name: string;
   brief: string;
   source_fcpxml_name?: string | null;
+  source_video_uri?: string | null;
+  source_video_url?: string | null;
   window_start_ms: number;
   window_end_ms: number;
   events: CreativeEditEvent[];

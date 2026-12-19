@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Protocol
 
 from core.config import OCCSettings
+
+_MATERIALIZE_GUARD = threading.Lock()
+_MATERIALIZE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for_path(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _MATERIALIZE_GUARD:
+        lock = _MATERIALIZE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _MATERIALIZE_LOCKS[key] = lock
+        return lock
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -147,7 +163,16 @@ class GCSStorageBackend:
     def download_file(self, bucket: str, key: str, dest_path: Path) -> Path:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         blob = self._client.bucket(bucket).blob(key.lstrip("/"))
-        blob.download_to_filename(str(dest_path))
+        tmp_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
+        try:
+            blob.download_to_filename(str(tmp_path))
+            os.replace(tmp_path, dest_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         return dest_path
 
     def put_bytes(
@@ -185,7 +210,9 @@ class GCSStorageBackend:
             if local_dest.is_symlink() and not local_dest.exists():
                 local_dest.unlink()
             if not local_dest.exists():
-                self.download_file(bucket, key, local_dest)
+                with _lock_for_path(local_dest):
+                    if not local_dest.exists():
+                        self.download_file(bucket, key, local_dest)
             return local_dest
         path = Path(uri)
         if path.exists():

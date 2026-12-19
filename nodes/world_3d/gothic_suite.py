@@ -877,7 +877,39 @@ def _composite_tex_into_l4_world(
             enc.stdin.close()
         enc.wait()
 
-    tmp_vid.replace(out_mp4)
+    # Mux audio track from foreground clip (if present) so L4 Tex composite previews always play with sound!
+    mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_vid),
+            "-i",
+            str(fg_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if mux.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 1000:
+        tmp_vid.unlink(missing_ok=True)
+    else:
+        tmp_vid.replace(out_mp4)
     return out_mp4
 
 

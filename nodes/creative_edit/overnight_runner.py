@@ -33,6 +33,7 @@ from nodes.creative_edit.showdown import (
 from nodes.creative_edit.timeline import (
     OCCTimeline,
     TimelineService,
+    bake_timeline_raw_smpte_timecodes,
     build_before_after_sheet,
     build_rebuilt_only_sheet,
     render_timeline_segment,
@@ -265,6 +266,11 @@ def run_full_master_l0_l1(
             storage.materialize_uri(tl.reference_video_uri, cache_dir) if tl.reference_video_uri else None
         )
 
+        # CRITICAL: Bake exact raw 4K Sony SMPTE timecodes onto every clip BEFORE proxy materialization
+        # so proxy renders NEVER lose 1-frame-accurate lip-sync (proxies strip embedded SMPTE timecode tags)!
+        if bake_timeline_raw_smpte_timecodes(tl, storage, tmp_dir) > 0:
+            tl_svc.save_timeline(tl)
+
         # Materialize clips ONCE using proxies for full-3:01 non-matte B-roll so tmpfs stays < 2.5 GiB!
         uri_cache: dict[str, Path] = {}
         tl_l1 = build_l1_cinema_polish_timeline(tl)
@@ -295,7 +301,7 @@ def run_full_master_l0_l1(
                 start_ms=0,
                 end_ms=end_ms,
                 out_jpg=l0_sheet,
-                explicit_timestamps_s=[2.75, 7.01, 8.82, 22.65, 39.00, 70.95, 101.75, 131.00, 163.50, 174.00],
+                explicit_timestamps_s=[2.75, 8.82, 11.50, 17.50, 20.50, 24.50, 70.95, 101.75, 131.00, 174.00],
             )
         l0_uri = storage.upload_file(l0_mp4, settings.bucket_proxies, f"creative_edit/{project_id}/masters/full_L0_replica.mp4")
         l0_sheet_uri = (
@@ -328,7 +334,7 @@ def run_full_master_l0_l1(
                 start_ms=0,
                 end_ms=end_ms,
                 out_jpg=l1_sheet,
-                explicit_timestamps_s=[2.75, 7.01, 8.82, 22.65, 39.00, 70.95, 101.75, 131.00, 163.50, 174.00],
+                explicit_timestamps_s=[2.75, 8.82, 11.50, 17.50, 20.50, 24.50, 70.95, 101.75, 131.00, 174.00],
             )
         l1_uri = storage.upload_file(
             l1_mp4, settings.bucket_proxies, f"creative_edit/{project_id}/masters/full_L1_cinema_polish.mp4"

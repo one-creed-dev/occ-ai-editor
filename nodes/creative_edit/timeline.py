@@ -17,6 +17,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
@@ -71,6 +72,7 @@ class TimelineClip(BaseModel):
     timeline_end_ms: int = Field(ge=0)
     source_in_ms: int = Field(default=0, ge=0)
     clip_start_tc_ms: int = Field(default=0, ge=0)
+    raw_file_smpte_tc_ms: int | None = None
     is_still: bool = False
     matched_clip_id: str | None = None
     raw_uri: str | None = None
@@ -925,6 +927,71 @@ def _probe_file_smpte_tc_ms(video_path: Path, fps: float) -> int | None:
     return None
 
 
+def bake_timeline_raw_smpte_timecodes(
+    timeline: OCCTimeline,
+    storage: StorageBackend,
+    tmp_dir: Path,
+) -> int:
+    """Probe each unique raw 4K master ONE AT A TIME (zero tmpfs bloat) to persist exact Sony SMPTE timecode
+    (`raw_file_smpte_tc_ms`) & 1-frame-accurate `source_in_ms` onto every clip — so proxy renders NEVER lose lip-sync!
+    """
+    unique_raw_uris: list[str] = []
+    seen: set[str] = set()
+    for c in timeline.clips:
+        if c.is_still or not c.raw_uri or c.clip_start_tc_ms <= 0:
+            continue
+        if c.raw_file_smpte_tc_ms is not None:
+            continue
+        if c.raw_uri not in seen:
+            seen.add(c.raw_uri)
+            unique_raw_uris.append(c.raw_uri)
+
+    if not unique_raw_uris:
+        return 0
+
+    probe_dir = tmp_dir / "_smpte_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probed: dict[str, tuple[int | None, float, int]] = {}
+    for uri in unique_raw_uris:
+        p: Path | None = None
+        try:
+            p = storage.materialize_uri(uri, probe_dir)
+            cap = cv2.VideoCapture(str(p))
+            cfps = float(cap.get(cv2.CAP_PROP_FPS) or timeline.fps or 25.0)
+            ctot = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+            cap.release()
+            dur_ms = int(round((ctot / max(cfps, 1.0)) * 1000.0))
+            tc_ms = _probe_file_smpte_tc_ms(p, cfps)
+            probed[uri] = (tc_ms, cfps, dur_ms)
+            print(
+                f"  [smpte_bake] {Path(uri).name}: tc_ms={tc_ms} cfps={cfps:.2f} dur={dur_ms / 1000.0:.2f}s",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"  [smpte_bake] WARN failed {uri}: {exc}", flush=True)
+        finally:
+            if p is not None and p.exists():
+                p.unlink(missing_ok=True)
+
+    updated = 0
+    for i, c in enumerate(timeline.clips):
+        if c.is_still or not c.raw_uri or c.raw_uri not in probed:
+            continue
+        tc_ms, _cfps, dur_ms = probed[c.raw_uri]
+        if tc_ms is None:
+            continue
+        upd: dict[str, Any] = {"raw_file_smpte_tc_ms": tc_ms}
+        if c.clip_start_tc_ms >= tc_ms:
+            delta = c.clip_start_tc_ms - tc_ms
+            if delta < dur_ms:
+                upd["source_in_ms"] = delta
+        timeline.clips[i] = c.model_copy(update=upd)
+        updated += 1
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    print(f"[smpte_bake] Baked exact raw SMPTE timecodes onto {updated} timeline clips.", flush=True)
+    return updated
+
+
 def render_timeline_segment(
     *,
     timeline: OCCTimeline,
@@ -993,15 +1060,22 @@ def render_timeline_segment(
                 ctot = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
                 caps[c.clip_uid] = (cap, cfps, ctot)
                 last_pos[c.clip_uid] = -999
-                # Compute 1-frame-accurate seek offset using raw file's embedded SMPTE timecode (handles DaVinci subclips!)
+                # Compute 1-frame-accurate seek offset using embedded raw SMPTE timecode (or persisted `raw_file_smpte_tc_ms` for proxies!)
                 eff_in = c.source_in_ms
                 if c.clip_start_tc_ms > 0:
                     file_tc_ms = _probe_file_smpte_tc_ms(p, cfps)
+                    if file_tc_ms is None and c.raw_file_smpte_tc_ms is not None:
+                        file_tc_ms = c.raw_file_smpte_tc_ms
                     if file_tc_ms is not None and c.clip_start_tc_ms >= file_tc_ms:
                         delta = c.clip_start_tc_ms - file_tc_ms
                         dur_ms_file = int(round((ctot / max(cfps, 1.0)) * 1000.0))
                         if delta < dur_ms_file:
                             eff_in = delta
+                    elif file_tc_ms is None:
+                        print(
+                            f"  [timeline_render] WARN {c.clip_uid} {c.filename}: NO SMPTE TC on proxy & raw_file_smpte_tc_ms is None!",
+                            flush=True,
+                        )
                 true_in_ms[c.clip_uid] = max(0, eff_in + int(c.source_tc_offset_ms))
                 print(
                     f"  [timeline_render] {c.clip_uid} {c.filename}: cfps={cfps:.2f} true_in={eff_in / 1000.0:.2f}s (fallback={c.source_in_ms / 1000.0:.2f}s)",

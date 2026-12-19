@@ -1087,6 +1087,126 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             "output": (proc.stdout + "\n" + proc.stderr).strip(),
         }
 
+    # --- v4.2 Differentiation Ladder (L0-L5), Top-3 VFX Showdown & L4 Blender Gothic Suite ---
+    def _decorate_ladder(state_dict: dict[str, Any]) -> dict[str, Any]:
+        for lv in state_dict.get("levels") or []:
+            lv["full_video_url"] = uri_to_media_url(lv.get("full_video_uri"))
+            lv["preview_sheet_url"] = uri_to_media_url(lv.get("preview_sheet_uri"))
+            for ch in lv.get("chapter_renders") or []:
+                ch["video_url"] = uri_to_media_url(ch.get("video_uri"))
+                ch["sheet_url"] = uri_to_media_url(ch.get("sheet_uri"))
+        for sd in state_dict.get("vfx_showdowns") or []:
+            for cand in sd.get("top3") or []:
+                cand["video_url"] = uri_to_media_url(cand.get("video_uri"))
+                cand["contact_sheet_url"] = uri_to_media_url(cand.get("contact_sheet_uri"))
+        for b in state_dict.get("blender_l4_suite") or []:
+            b["flythrough_video_url"] = uri_to_media_url(b.get("flythrough_video_uri"))
+            b["composited_tex_video_url"] = uri_to_media_url(b.get("composited_tex_video_uri"))
+            b["still_plate_url"] = uri_to_media_url(b.get("still_plate_uri"))
+            b["proof_sheet_url"] = uri_to_media_url(b.get("proof_sheet_uri"))
+        return state_dict
+
+    @app.get("/api/projects/{project_id}/ladder")
+    def get_project_ladder(project_id: str) -> dict[str, Any]:
+        from nodes.creative_edit.showdown import LadderService
+
+        orch = get_orch()
+        svc = LadderService(settings=cfg, storage=orch.storage)
+        st = svc.load(project_id)
+        return {"ladder": _decorate_ladder(st.model_dump(mode="json"))}
+
+    @app.post("/api/projects/{project_id}/ladder/pick-winner")
+    def pick_vfx_showdown_winner(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Record the director's winning L2 VFX Showdown candidate -> update Ladder + OCC Brain preference rule!"""
+        from core.schemas import BrainRule
+        from nodes.creative_edit.showdown import LadderService
+
+        set_piece_id = str(body.get("set_piece_id") or "").strip()
+        candidate_id = str(body.get("candidate_id") or "").strip()
+        human_note = str(body.get("human_note") or "").strip()
+        if not set_piece_id or not candidate_id:
+            raise HTTPException(status_code=400, detail="set_piece_id and candidate_id are required.")
+
+        orch = get_orch()
+        svc = LadderService(settings=cfg, storage=orch.storage)
+        st = svc.load(project_id)
+        target_sd = next((s for s in st.vfx_showdowns if s.set_piece_id == set_piece_id), None)
+        if target_sd is None:
+            raise HTTPException(status_code=404, detail=f"VFX Showdown '{set_piece_id}' not found.")
+        winner = next((c for c in target_sd.top3 if c.candidate_id == candidate_id), None)
+        if winner is None:
+            raise HTTPException(status_code=404, detail=f"Candidate '{candidate_id}' not found in Top 3.")
+
+        target_sd.winner_candidate_id = candidate_id
+        for c in target_sd.top3:
+            c.is_winner = c.candidate_id == candidate_id
+        svc.save(st)
+
+        # Persist winning taste preference directly into OCC Brain for Creative Edit Captain!
+        rule = BrainRule(
+            rule_id=f"rule_vfx_{set_piece_id}_{candidate_id[-5:]}",
+            node_id="creative_edit",
+            scope="brain_preference",
+            title=f"Preferred VFX · {target_sd.title}: {winner.title}",
+            directive=(
+                f"Director selected '{winner.title}' ({winner.engine_used}) for {target_sd.title}: {winner.technique}"
+                + (f" | Director note: {human_note}" if human_note else "")
+            ),
+            param_overrides=dict(winner.params or {}),
+            source="human_feedback",
+            project_id=project_id,
+        )
+        orch.brain.add_node_rule(rule)
+
+        # If winner carries direct timeline parameter overrides (e.g. intro transitions/title tier), apply to timeline!
+        tl_svc = TimelineService(settings=cfg, storage=orch.storage)
+        tl = tl_svc.load_timeline(project_id)
+        if tl is not None and winner.params:
+            if winner.params.get("title_style_tier"):
+                tl.title_style_tier = winner.params["title_style_tier"]
+            for i, tr in enumerate(tl.transitions):
+                if tr.transition_uid in winner.params:
+                    tl.transitions[i] = tr.model_copy(update={"upgrade_style": winner.params[tr.transition_uid]})
+            tl_svc.save_timeline(tl)
+
+        return {
+            "picked": True,
+            "winner_title": winner.title,
+            "rule_id": rule.rule_id,
+            "ladder": _decorate_ladder(st.model_dump(mode="json")),
+        }
+
+    @app.post("/api/projects/{project_id}/ladder/dispatch")
+    def dispatch_ladder_cloud_job(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch `overnight_chapters`, `full_master`, or `vfx_showdown` to Cloud Run (europe-west2)."""
+        import subprocess
+
+        mode = str(body.get("mode") or "vfx_showdown").strip().lower()
+        if mode not in ("overnight_chapters", "full_master", "vfx_showdown"):
+            raise HTTPException(status_code=400, detail=f"Unsupported ladder mode: {mode}")
+        target_height = int(body.get("target_height", 720))
+        env_arg = f"OCC_EDIT_MODE={mode},OCC_EDIT_PROJECT_ID={project_id},OCC_EDIT_HEIGHT={target_height}"
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "run",
+                "jobs",
+                "execute",
+                "occ-creative-edit-worker",
+                "--account=96apowell@gmail.com",
+                f"--project={cfg.gcp_project_id}",
+                "--region=europe-west2",
+                "--async",
+                f"--update-env-vars={env_arg}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500, detail=f"Cloud Run dispatch failed: {proc.stderr.strip()}")
+        return {"dispatched": True, "mode": mode, "region": "europe-west2", "output": (proc.stdout + proc.stderr).strip()}
+
     @app.get("/api/preprod/brief-stub")
     def get_preprod_brief_stub() -> dict[str, Any]:
         """Reserved Pre-Production / Shoot Director Captain slot (activates after 10 Hero Videos are loaded)."""

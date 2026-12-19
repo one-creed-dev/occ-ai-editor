@@ -977,6 +977,102 @@ class SegmentCrewConvergenceReport(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+DifferentiationLevel = Literal[
+    "L0_replica",
+    "L1_cinema_polish",
+    "L2_vfx_showdown",
+    "L3_kinetic_rhythm",
+    "L4_blender_3d_suite",
+    "L5_director_reimagine",
+]
+
+
+class SpendLedgerEntry(BaseModel):
+    """Tracks every paid Vertex AI generative call (Veo / Imagen) against hard budget caps."""
+
+    entry_id: str
+    model: str
+    purpose: str
+    estimated_gbp: float = Field(default=0.0, ge=0.0)
+    artifact_uri: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class VFXCandidateResult(BaseModel):
+    """One internal candidate generated for a signature VFX set-piece; only Top 3 surface to human."""
+
+    candidate_id: str
+    set_piece_id: str
+    title: str
+    technique: str
+    engine_used: str
+    video_uri: str | None = None
+    contact_sheet_uri: str | None = None
+    critic_score: float = Field(default=8.0, ge=0.0, le=10.0)
+    critic_summary: str = ""
+    selected_for_top3: bool = False
+    is_winner: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class VFXSetPieceShowdown(BaseModel):
+    """Curated Top-3 VFX Showdown for one signature moment (e.g., Bullet Shatter, Skull Strobe, Smoke)."""
+
+    set_piece_id: str
+    title: str
+    window_start_s: float = Field(ge=0.0)
+    window_end_s: float = Field(ge=0.0)
+    description: str = ""
+    total_internal_candidates: int = 0
+    top3: list[VFXCandidateResult] = Field(default_factory=list)
+    winner_candidate_id: str | None = None
+
+
+class BlenderSetShowcaseItem(BaseModel):
+    """Interim L4 Blender 5.3 Gothic 3D World showcase with BOTH unobstructed flythrough & Tex negative-space proof."""
+
+    set_id: str
+    label: str
+    description: str
+    negative_space_design: str = ""
+    flythrough_video_uri: str | None = None
+    composited_tex_video_uri: str | None = None
+    still_plate_uri: str | None = None
+    proof_sheet_uri: str | None = None
+    critic_score: float = Field(default=8.5, ge=0.0, le=10.0)
+    critic_summary: str = ""
+    engine_used: str = "blender_5.3_cycles_metal"
+
+
+class LadderLevelArtifact(BaseModel):
+    """Persisted output for one rung of the L0 -> L5 Differentiation Ladder."""
+
+    level: DifferentiationLevel
+    title: str
+    description: str
+    status: Literal["ready", "rendering", "planned"] = "planned"
+    full_video_uri: str | None = None
+    preview_sheet_uri: str | None = None
+    chapter_renders: list[dict[str, Any]] = Field(default_factory=list)
+    critic_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    summary: str = ""
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class DifferentiationLadderState(BaseModel):
+    """Full L0-L5 Differentiation Ladder, L2 Curated Top-3 VFX Showdowns, L4 Blender Suite & Spend Ledger."""
+
+    project_id: str
+    budget_cap_gbp: float = 20.0
+    total_spent_gbp: float = 0.0
+    spend_ledger: list[SpendLedgerEntry] = Field(default_factory=list)
+    levels: list[LadderLevelArtifact] = Field(default_factory=list)
+    vfx_showdowns: list[VFXSetPieceShowdown] = Field(default_factory=list)
+    blender_l4_suite: list[BlenderSetShowcaseItem] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
 class NodeQCReceipt(BaseModel):
     """Structured Node QC & Decision Receipt emitted alongside every DAG node artifact."""
 

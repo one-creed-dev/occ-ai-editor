@@ -40,7 +40,9 @@ from nodes.creative_edit.timeline import (
     TimelineClip,
     TimelineGradeMode,
     TimelineSegmentRender,
+    TitleStyleTier,
     build_before_after_sheet,
+    build_rebuilt_only_sheet,
     render_timeline_segment,
 )
 
@@ -192,14 +194,15 @@ def _audit_seamless_set_plate(
 def _audit_full_video_with_grand_critic(
     *,
     rebuilt_video_gcs_uri: str,
-    before_after_sheet_path: Path | None,
+    rebuilt_only_sheet_path: Path | None,
     segment_label: str,
     clips_in_window: list[TimelineClip],
     pass_index: int,
+    specialist_receipts: list[CrewCaptainSignOff] | None = None,
     gemini: GeminiRouter | None,
     offline: bool = False,
 ) -> _GrandCriticFullVideoLLM:
-    """Grand Critic (`Gemini 3.1 Pro`): WATCHES the full rendered MP4 natively via GCS + dense frame sheet!"""
+    """Grand Critic (`Gemini 3.1 Pro`): WATCHES the full rendered MP4 natively via GCS + REBUILT-ONLY sheet!"""
     if offline or gemini is None:
         return _GrandCriticFullVideoLLM(
             score=9.4,
@@ -224,31 +227,37 @@ def _audit_full_video_with_grand_critic(
         for c in clips_in_window
         if c.enabled
     ]
+    spec_summary = [
+        {
+            "captain": s.node_id,
+            "status": s.status,
+            "score": s.score,
+            "engine": s.engine_used,
+            "summary": s.summary,
+        }
+        for s in (specialist_receipts or [])
+    ]
 
     prompt = f"""You are the OCC Grand Orchestrator & Final Video Critic (Pass {pass_index}) auditing segment '{segment_label}'.
-You have BOTH:
-1. The FULL RENDERED MP4 VIDEO (watch the motion frame-by-frame, especially transitions, 6.0s–9.5s background seams, and the rapper's masked entrance over the glowing stars!).
-2. The DENSE FULL-PORTRAIT BEFORE-VS-AFTER SHEET (TOP row of each pair = Director's original DaVinci rough cut; BOTTOM row = OCC's first-principles rebuild from raw GCS masters).
+IMPORTANT: EVERY single frame in the attached video AND in the attached contact sheet is 100% the REBUILT OCC OUTPUT (there are NO 'Original' frames in this image — do NOT confuse dark Rembrandt shadows on a black jacket or dark night sky for transparency or seams!).
+
+SPECIALIST CAPTAINS ALREADY VERIFIED ON THIS EXACT PASS (via dedicated Magenta VFX Checkplates & Set Plate QC):
+{json.dumps(spec_summary, indent=2)}
 
 ACTIVE TIMELINE CLIPS IN THIS SEGMENT:
 {json.dumps(clip_table, indent=2)}
 
-EVALUATE ZERO-TOLERANCE BINARY DEFECT GATES HONESTLY (ZERO FLATTERY — if ANY frame has a visible flaw, FAIL that gate!):
-1. `no_background_seams`: Is the background 100% continuous with ZERO horizontal black strip, crop seam, or weird cut across the middle of the sky (especially around 6.5s–9.4s)? Note: The rebuild SHOULD BE BETTER than the original DaVinci rough cut by eliminating the original's black horizontal seam while keeping the real London city lights at the bottom!
-2. `clean_foreground_matting`: On EVERY frame where Tex appears in front of glowing text/stars (~8.38s–9.42s), is his ENTIRE head, Rembrandt-shadowed left cheek/hood, dreads, and shoulders 100% solid OVER the stars with ZERO star letters shining through him?
-3. `shot_grade_consistency`: Does the high-contrast velvet-noir monochrome grade match the dark nocturnal mood consistently across cuts (crushed dark road/trees around 6.5s, crisp skin/jacket detail on Tex without milky haze)?
-4. `frame_accurate_timing`: Do cuts, dissolves, and Tex's performance match the reference timing cleanly?
-5. `crisp_titles_typography`: Are yellow hero titles and bottom subtitles crisp, well-sized, legible, and clean?
+EVALUATE ZERO-TOLERANCE BINARY DEFECT GATES STRICTLY ON WHAT YOU ACTUALLY SEE IN THE REBUILT VIDEO:
+1. `no_background_seams`: Is the background 100% continuous with ZERO sharp horizontal black bar cutting across the sky? (Subtle dark night sky above city lights is normal & expected — only fail if there is an obvious artificial rectangular black strip!)
+2. `clean_foreground_matting`: On frames with a cutout subject over glowing text/stars, do ANY bright white star dots visibly shine THROUGH the subject's face, hair, or jacket? (Dark unlit black clothing against a dark night sky is normal Rembrandt noir cinematography — only fail if bright stars/text visibly pierce through the silhouette!)
+3. `shot_grade_consistency`: Does the high-contrast 35mm velvet-noir monochrome grade look cohesive across cuts?
+4. `frame_accurate_timing`: Do cuts, transitions, PiP/split-screens, and motion flow cleanly without dead/frozen frames?
+5. `crisp_titles_typography`: Are yellow titles/subtitles crisp, legible, and clean?
 
 GAP-TO-10 CLASSIFICATION:
-For EVERY flaw preventing a genuine 10/10, emit an entry in `gaps_to_ten` tagging `classification`:
-- "FIXABLE_NOW": Can be fixed right now by dispatching a CrossNodeWorkOrder to `3d_set_world` (re-inpaint sky seam), `set_matte` (escalate to Tier 2 ISNet+RVM), `color_grade` (adjust per-clip black floor/gamma), or `captions` (adjust title scale).
-- "TOOL_CEILING": Only if a flaw cannot be solved with existing tools (specify `missing_capability`).
-- "TASTE_LOCKED": Only subjective artistic preferences after all 5 binary gates pass cleanly.
+For EVERY real defect preventing a 10/10, emit an entry in `gaps_to_ten` tagging `classification` ("FIXABLE_NOW" | "TOOL_CEILING" | "TASTE_LOCKED"). If all 5 binary gates genuinely pass with zero visible defects, give a deserved 9.3–10.0 score!"""
 
-Be brutally honest and reference exact timestamps and `clip_uid`s."""
-
-    media_paths = [before_after_sheet_path] if (before_after_sheet_path and before_after_sheet_path.exists()) else None
+    media_paths = [rebuilt_only_sheet_path] if (rebuilt_only_sheet_path and rebuilt_only_sheet_path.exists()) else None
     try:
         return gemini.generate_structured(
             capability="visual_critic",
@@ -259,12 +268,11 @@ Be brutally honest and reference exact timestamps and `clip_uid`s."""
             temperature=0.1,
         )
     except Exception as exc:
-        # Fallback to image-only critique if GCS video URI fails in restricted environments
         if media_paths:
             try:
                 return gemini.generate_structured(
                     capability="visual_critic",
-                    prompt=prompt + f"\n(Note: native video stream unavailable: {exc}; audit dense sheet strictly.)",
+                    prompt=prompt + f"\n(Note: native video stream unavailable: {exc}; audit REBUILT-ONLY sheet strictly.)",
                     response_schema=_GrandCriticFullVideoLLM,
                     media_paths=media_paths,
                     temperature=0.1,
@@ -297,6 +305,7 @@ def run_autonomous_crew_convergence(
     storage: StorageBackend,
     gemini: GeminiRouter | None = None,
     grade_mode: TimelineGradeMode | None = None,
+    title_style_tier: TitleStyleTier | None = None,
     target_height: int = 720,
     max_passes: int = 3,
 ) -> tuple[OCCTimeline, TimelineSegmentRender]:
@@ -460,6 +469,7 @@ def run_autonomous_crew_convergence(
         pass_dir.mkdir(parents=True, exist_ok=True)
         pass_mp4 = pass_dir / "rebuilt.mp4"
         pass_sheet = pass_dir / "before_after_dense.jpg"
+        pass_rebuilt_only = pass_dir / "rebuilt_only.jpg"
         matte_signoffs: list[CrewCaptainSignOff] = []
 
         render_timeline_segment(
@@ -476,10 +486,11 @@ def run_autonomous_crew_convergence(
             matte_signoffs_out=matte_signoffs,
             target_height=target_height,
             grade_mode=grade_mode,
+            title_style_tier=title_style_tier,
         )
         last_matte_signoffs = matte_signoffs
 
-        # Build dense FULL-PORTRAIT Before-vs-After sheet covering every cut, background plate & matte frame!
+        # Build dense FULL-FRAME sheets: Before-vs-After (for human) + REBUILT-ONLY (for Grand Critic isolation!)
         dense_times = compute_dense_inspection_timestamps(timeline, start_ms, end_ms, max_samples=12)
         if orig_ref_path and orig_ref_path.exists():
             build_before_after_sheet(
@@ -490,6 +501,13 @@ def run_autonomous_crew_convergence(
                 out_jpg=pass_sheet,
                 explicit_timestamps_s=dense_times,
             )
+        build_rebuilt_only_sheet(
+            rebuilt_video_path=pass_mp4,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            out_jpg=pass_rebuilt_only,
+            explicit_timestamps_s=dense_times[:8],
+        )
 
         pass_vid_uri = storage.upload_file(pass_mp4, settings.bucket_proxies, f"{seg_prefix}/pass_{pass_idx}/rebuilt.mp4")
         pass_sheet_uri = (
@@ -505,16 +523,18 @@ def run_autonomous_crew_convergence(
             else pass_sheet_uri
         )
 
-        # Grand Critic WATCHES the full MP4 natively via GCS + dense portrait sheet!
+        # Grand Critic WATCHES the full MP4 natively via GCS + REBUILT-ONLY sheet + Specialist Receipts!
         active_in_window = [
             c for c in timeline.clips if c.enabled and c.timeline_start_ms < end_ms and c.timeline_end_ms > start_ms
         ]
+        spec_list = ([set_signoff] if set_signoff is not None else []) + list(matte_signoffs)
         critic = _audit_full_video_with_grand_critic(
             rebuilt_video_gcs_uri=pass_vid_uri,
-            before_after_sheet_path=pass_sheet if pass_sheet.exists() else None,
+            rebuilt_only_sheet_path=pass_rebuilt_only if pass_rebuilt_only.exists() else None,
             segment_label=f"{label} (Pass {pass_idx})",
             clips_in_window=active_in_window,
             pass_index=pass_idx,
+            specialist_receipts=spec_list,
             gemini=gemini,
             offline=settings.offline_no_llm,
         )

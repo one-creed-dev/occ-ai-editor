@@ -20,12 +20,13 @@ import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipe
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
 import { NodeCaptainHub, NodeWorkspaceId } from "@/components/NodeCaptainHub";
 import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
+import { ShowdownLadderPanel } from "@/components/ShowdownLadderPanel";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
 import { BrainTab } from "@/components/BrainTab";
 
 export default function StudioPage() {
   const [tab, setTab] = useState<"studio" | "nodes" | "evidence" | "brain">("studio");
-  const [studioView, setStudioView] = useState<"timeline" | "single_take">("timeline");
+  const [studioView, setStudioView] = useState<"ladder" | "timeline" | "single_take">("ladder");
   const [activeNodeWorkspace, setActiveNodeWorkspace] = useState<NodeWorkspaceId>("creative_edit");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -352,8 +353,8 @@ export default function StudioPage() {
               <h1 className="text-sm font-bold tracking-tight text-zinc-100">
                 One Creed Collective — AI Video Editor
               </h1>
-              <p className="text-xs text-zinc-500">
-                v4.0 · First-Principles Multi-Track Timeline · 9 Captain Workspaces · OCC Brain v{brain?.profile.version ?? 1}
+              <p className="text-xs text-zinc-400">
+                v4.2 · Differentiation Ladder (L0–L4) · Cross-Node Crew · Blender 5.3 Cycles · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -427,7 +428,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v4.0...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v4.2...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">
@@ -562,25 +563,36 @@ export default function StudioPage() {
             {/* Studio Workspace Mode Switcher: Multi-Track Studio Timeline (Primary) vs Single-Take Quick DAG */}
             {projectDetail ? (
               <div className="space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/40 px-4 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/55 backdrop-blur-sm px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setStudioView("timeline")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
-                        studioView === "timeline"
-                          ? "bg-amber-400 text-zinc-950"
+                      onClick={() => setStudioView("ladder")}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                        studioView === "ladder"
+                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
                           : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
                       }`}
                     >
-                      <Layers className="h-3.5 w-3.5" /> Multi-Track Studio Timeline (All Captains)
+                      <Sparkles className="h-3.5 w-3.5" /> Differentiation Ladder &amp; VFX Showdown (L0–L4)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudioView("timeline")}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                        studioView === "timeline"
+                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
+                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                      }`}
+                    >
+                      <Layers className="h-3.5 w-3.5" /> Multi-Track Studio Timeline (78 Raw Clips)
                     </button>
                     <button
                       type="button"
                       onClick={() => setStudioView("single_take")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
                         studioView === "single_take"
-                          ? "bg-amber-400 text-zinc-950"
+                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
                           : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
                       }`}
                     >
@@ -588,11 +600,13 @@ export default function StudioPage() {
                     </button>
                   </div>
                   <div className="text-[11px] text-zinc-400">
-                    Every specialist Captain (<span className="text-zinc-200">Edit · Set · Matte · Color · Captions · Grand Critic</span>) collaborates directly on this shared Timeline.
+                    All 9 Captains (<span className="text-zinc-200">Edit · Set · Matte · Color · Captions · Grand Critic</span>) share this unified Studio.
                   </div>
                 </div>
 
-                {studioView === "timeline" ? (
+                {studioView === "ladder" ? (
+                  <ShowdownLadderPanel projectId={projectDetail.head.project_id} />
+                ) : studioView === "timeline" ? (
                   <InteractiveTimelinePanel
                     projectId={projectDetail.head.project_id}
                     onOpenNodeWorkspace={(nid) => openNodeWorkspace(nid as NodeWorkspaceId)}

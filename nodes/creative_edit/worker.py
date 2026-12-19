@@ -157,6 +157,23 @@ def main() -> int:
     mode = os.environ.get("OCC_EDIT_MODE", "plan").strip().lower()
     if mode == "timeline_segment":
         return _run_timeline_segment_mode(settings, t0)
+    if mode in ("overnight_chapters", "full_master", "vfx_showdown"):
+        project_id = os.environ.get("OCC_EDIT_PROJECT_ID", "little_history_reel_3").strip()
+        target_height = int(os.environ.get("OCC_EDIT_HEIGHT", "720"))
+        from nodes.creative_edit.overnight_runner import (
+            run_all_chapters_l0_l1,
+            run_full_master_l0_l1,
+            run_l2_vfx_showdowns_and_l3,
+        )
+
+        if mode == "overnight_chapters":
+            res = run_all_chapters_l0_l1(project_id=project_id, settings=settings, target_height=target_height)
+        elif mode == "full_master":
+            res = run_full_master_l0_l1(project_id=project_id, settings=settings, target_height=target_height)
+        else:
+            res = run_l2_vfx_showdowns_and_l3(project_id=project_id, settings=settings, target_height=target_height)
+        print(f"[creative_edit_worker] {mode.upper()}_SUMMARY:", json.dumps(res), flush=True)
+        return 0
 
     project_id = os.environ.get("OCC_EDIT_PROJECT_ID", "").strip()
     plan_id = os.environ.get("OCC_EDIT_PLAN_ID", "").strip()

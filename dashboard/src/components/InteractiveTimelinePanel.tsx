@@ -622,6 +622,10 @@ export function InteractiveTimelinePanel({ projectId, onOpenNodeWorkspace }: Int
                       }
                       className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
                     >
+                      <option value="luma_bleed_dissolve">35mm Luma-Bleed Ink Dissolve</option>
+                      <option value="silver_halation_fade">35mm Silver-Halide Halation Fade</option>
+                      <option value="eased_cinema_push">Cubic-Eased Cinema Push</option>
+                      <option value="shutter_flash_cut">Mechanical Shutter Flash Cut</option>
                       <option value="luma_dissolve">Smooth Cinema Dissolve</option>
                       <option value="film_flash_bw">35mm B&amp;W Silver Exposure Flash</option>
                       <option value="whip_pan">Whip-Pan Optical Blur</option>
@@ -769,7 +773,7 @@ export function InteractiveTimelinePanel({ projectId, onOpenNodeWorkspace }: Int
                       controls
                       loop
                       playsInline
-                      className="w-full max-h-64 rounded-lg border border-zinc-800 bg-black object-contain"
+                      className="w-full max-h-[340px] rounded-xl border border-zinc-800 bg-black object-contain"
                     />
                   </div>
                 )}
@@ -783,7 +787,7 @@ export function InteractiveTimelinePanel({ projectId, onOpenNodeWorkspace }: Int
                       controls
                       loop
                       playsInline
-                      className="w-full max-h-64 rounded-lg border border-amber-500/40 bg-black object-contain"
+                      className="w-full max-h-[340px] rounded-xl border border-amber-500/40 bg-black object-contain"
                     />
                   </div>
                 )}
@@ -795,7 +799,7 @@ export function InteractiveTimelinePanel({ projectId, onOpenNodeWorkspace }: Int
                     <img
                       src={mediaUrl(latestSeg.before_after_sheet_url) || undefined}
                       alt="Before vs After sheet"
-                      className="w-full max-h-64 rounded-lg border border-zinc-800 bg-black object-contain"
+                      className="w-full max-h-[340px] rounded-xl border border-zinc-800 bg-black object-contain"
                     />
                   </div>
                 )}

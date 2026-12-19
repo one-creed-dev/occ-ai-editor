@@ -564,6 +564,109 @@ export interface TimelineSegmentRenderItem {
   created_at: string;
 }
 
+export type DifferentiationLevelId =
+  | "L0_replica"
+  | "L1_cinema_polish"
+  | "L2_vfx_showdown"
+  | "L3_kinetic_rhythm"
+  | "L4_blender_3d_suite"
+  | "L5_director_reimagine";
+
+export interface SpendLedgerItem {
+  entry_id: string;
+  model: string;
+  purpose: string;
+  estimated_gbp: number;
+  artifact_uri?: string | null;
+  created_at: string;
+}
+
+export interface VFXCandidateItem {
+  candidate_id: string;
+  set_piece_id: string;
+  title: string;
+  technique: string;
+  engine_used: string;
+  video_uri?: string | null;
+  video_url?: string | null;
+  contact_sheet_uri?: string | null;
+  contact_sheet_url?: string | null;
+  critic_score: number;
+  critic_summary: string;
+  selected_for_top3: boolean;
+  is_winner: boolean;
+  params: Record<string, unknown>;
+}
+
+export interface VFXSetPieceShowdownItem {
+  set_piece_id: string;
+  title: string;
+  window_start_s: number;
+  window_end_s: number;
+  description: string;
+  total_internal_candidates: number;
+  top3: VFXCandidateItem[];
+  winner_candidate_id?: string | null;
+}
+
+export interface BlenderSetShowcaseItem {
+  set_id: string;
+  label: string;
+  description: string;
+  negative_space_design: string;
+  flythrough_video_uri?: string | null;
+  flythrough_video_url?: string | null;
+  composited_tex_video_uri?: string | null;
+  composited_tex_video_url?: string | null;
+  still_plate_uri?: string | null;
+  still_plate_url?: string | null;
+  proof_sheet_uri?: string | null;
+  proof_sheet_url?: string | null;
+  critic_score: number;
+  critic_summary: string;
+  engine_used: string;
+}
+
+export interface LadderChapterRenderItem {
+  chapter_id: string;
+  label: string;
+  start_s: number;
+  end_s: number;
+  render_id: string;
+  video_uri?: string | null;
+  video_url?: string | null;
+  sheet_uri?: string | null;
+  sheet_url?: string | null;
+  score: number;
+  summary: string;
+}
+
+export interface LadderLevelArtifactItem {
+  level: DifferentiationLevelId;
+  title: string;
+  description: string;
+  status: "ready" | "rendering" | "planned";
+  full_video_uri?: string | null;
+  full_video_url?: string | null;
+  preview_sheet_uri?: string | null;
+  preview_sheet_url?: string | null;
+  chapter_renders: LadderChapterRenderItem[];
+  critic_score: number;
+  summary: string;
+  updated_at: string;
+}
+
+export interface DifferentiationLadderData {
+  project_id: string;
+  budget_cap_gbp: number;
+  total_spent_gbp: number;
+  spend_ledger: SpendLedgerItem[];
+  levels: LadderLevelArtifactItem[];
+  vfx_showdowns: VFXSetPieceShowdownItem[];
+  blender_l4_suite: BlenderSetShowcaseItem[];
+  updated_at: string;
+}
+
 export interface OCCTimelineData {
   timeline_id: string;
   project_id: string;
@@ -1343,6 +1446,24 @@ export const api = {
   ) =>
     apiFetch<{ dispatched: boolean; region: string; label: string; output: string }>(
       `/api/projects/${encodeURIComponent(projectId)}/timeline/render-segment`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  getProjectLadder: (projectId: string) =>
+    apiFetch<{ ladder: DifferentiationLadderData }>(`/api/projects/${encodeURIComponent(projectId)}/ladder`),
+  pickShowdownWinner: (
+    projectId: string,
+    payload: { set_piece_id: string; candidate_id: string; human_note?: string }
+  ) =>
+    apiFetch<{ picked: boolean; winner_title: string; rule_id: string; ladder: DifferentiationLadderData }>(
+      `/api/projects/${encodeURIComponent(projectId)}/ladder/pick-winner`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  dispatchLadderCloud: (
+    projectId: string,
+    payload: { mode: "overnight_chapters" | "full_master" | "vfx_showdown"; target_height?: number }
+  ) =>
+    apiFetch<{ dispatched: boolean; mode: string; region: string; output: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/ladder/dispatch`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
   transcribeVoice: async (audioBlob: Blob) => {

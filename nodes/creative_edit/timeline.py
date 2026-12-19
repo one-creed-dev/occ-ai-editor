@@ -45,10 +45,21 @@ from core.storage import StorageBackend, build_storage
 from nodes.creative_edit.fcpxml_importer import parse_fcpxml_time_ms
 from nodes.creative_edit.tools import apply_whip_pan_blur_frame, cover_crop_resize
 
-MatteMode = Literal["none", "rvm_person", "luma_stars"]
+MatteMode = Literal["none", "rvm_person", "luma_stars", "luma_key_screen"]
 BlendMode = Literal["normal", "screen", "lighten", "add", "multiply"]
-TransitionUpgrade = Literal["original_dissolve", "luma_dissolve", "film_flash_bw", "whip_pan", "hard_cut"]
+TransitionUpgrade = Literal[
+    "original_dissolve",
+    "luma_dissolve",
+    "luma_bleed_dissolve",
+    "silver_halation_fade",
+    "eased_cinema_push",
+    "shutter_flash_cut",
+    "film_flash_bw",
+    "whip_pan",
+    "hard_cut",
+]
 TimelineGradeMode = Literal["bw_cinema_high_contrast", "french_nocturne_35mm", "raw"]
+TitleStyleTier = Literal["replica", "cinema_editorial", "kinetic_glow"]
 
 
 class TimelineClip(BaseModel):
@@ -73,6 +84,9 @@ class TimelineClip(BaseModel):
     crop_bottom_pct: float = 0.0
     crop_left_pct: float = 0.0
     crop_right_pct: float = 0.0
+    crop_feather_px: float = 0.0
+    border_px: int = 0
+    zoom_end_scale: float = 1.0
     blend_mode: BlendMode = "normal"
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     speed_factor: float = Field(default=1.0, gt=0.05, le=16.0)
@@ -138,6 +152,7 @@ class OCCTimeline(BaseModel):
     source_fcpxml_uri: str | None = None
     reference_video_uri: str | None = None
     default_grade_mode: TimelineGradeMode = "bw_cinema_high_contrast"
+    title_style_tier: TitleStyleTier = "replica"
     clips: list[TimelineClip] = Field(default_factory=list)
     transitions: list[TimelineTransition] = Field(default_factory=list)
     titles: list[TimelineTitle] = Field(default_factory=list)
@@ -700,49 +715,116 @@ def _compute_rvm_alphas_for_frames(
     return alphas
 
 
+def _cubic_ease(t: float) -> float:
+    t = max(0.0, min(1.0, float(t)))
+    return t * t * (3.0 - 2.0 * t)
+
+
 def _apply_crop_and_transform(
     frame_rgb: np.ndarray,
     clip: TimelineClip,
     target_w: int,
     target_h: int,
+    clip_progress_01: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Resize/crop/transform a clip frame into target canvas, returning (rgb_u8, mask_01)."""
+    """Full DaVinci-accurate geometry: FCPXML height-referenced trim-rect crop -> center scale -> position -> optional feather/border."""
     rgb = cover_crop_resize(frame_rgb, target_w, target_h)
     mask = np.ones((target_h, target_w), dtype=np.float32)
 
-    # Apply FCPXML percentage trim-rect crops (skip for luma_stars since we key the whole PNG cleanly!)
-    if clip.matte_mode != "luma_stars" and (
+    # 1. FCPXML 1.10 trim-rect crops are expressed in % of CANVAS HEIGHT (e.g. 102% on 16:9 = 57.4% of width!)
+    if clip.matte_mode not in ("luma_stars", "luma_key_screen") and (
         clip.crop_top_pct > 0 or clip.crop_bottom_pct > 0 or clip.crop_left_pct > 0 or clip.crop_right_pct > 0
     ):
         y0 = int(round(target_h * (clip.crop_top_pct / 100.0)))
         y1 = target_h - int(round(target_h * (clip.crop_bottom_pct / 100.0)))
-        x0 = int(round(target_w * (clip.crop_left_pct / 100.0)))
-        x1 = target_w - int(round(target_w * (clip.crop_right_pct / 100.0)))
+        x0 = int(round(target_h * (clip.crop_left_pct / 100.0)))
+        x1 = target_w - int(round(target_h * (clip.crop_right_pct / 100.0)))
         m2 = np.zeros_like(mask)
-        if y1 > y0 and x1 > x0:
-            m2[max(0, y0) : min(target_h, y1), max(0, x0) : min(target_w, x1)] = 1.0
+        y0c, y1c = max(0, min(target_h, y0)), max(0, min(target_h, y1))
+        x0c, x1c = max(0, min(target_w, x0)), max(0, min(target_w, x1))
+        if y1c > y0c and x1c > x0c:
+            m2[y0c:y1c, x0c:x1c] = 1.0
+            if clip.border_px > 0:
+                bp = max(1, int(clip.border_px))
+                # Subtle editorial warm-silver hairline border around PiP/split-screen frame
+                rgb[y0c : min(y1c, y0c + bp), x0c:x1c] = (210, 210, 215)
+                rgb[max(y0c, y1c - bp) : y1c, x0c:x1c] = (210, 210, 215)
+                rgb[y0c:y1c, x0c : min(x1c, x0c + bp)] = (210, 210, 215)
+                rgb[y0c:y1c, max(x0c, x1c - bp) : x1c] = (210, 210, 215)
         mask = m2
 
-    # Apply subtle vertical/horizontal position shift (FCPXML position is in % of height!)
-    if abs(clip.pos_x) > 0.05 or abs(clip.pos_y) > 0.05:
-        dx = int(round((clip.pos_x / 100.0) * target_h))
-        dy = int(round((-clip.pos_y / 100.0) * target_h))
-        M = np.float32([[1, 0, dx], [0, 1, dy]])
-        rgb = cv2.warpAffine(rgb, M, (target_w, target_h), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-        mask = cv2.warpAffine(mask, M, (target_w, target_h), borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+    # 2. Optional soft cinema crop feather (blends nested smoke/PiP edges organically!)
+    if clip.crop_feather_px > 0.5:
+        k = max(3, int(round(clip.crop_feather_px * 2)) | 1)
+        mask = cv2.GaussianBlur(mask, (k, k), clip.crop_feather_px * 0.45)
 
-    return rgb, mask
+    # 3. Apply center scale (static DaVinci scale_x/scale_y + optional L3 kinetic zoom_end_scale drift!)
+    dyn_zoom = 1.0 + (float(clip.zoom_end_scale) - 1.0) * _cubic_ease(clip_progress_01)
+    sx = float(clip.scale_x or 1.0) * dyn_zoom
+    sy = float(clip.scale_y or 1.0) * dyn_zoom
+    dx = (float(clip.pos_x or 0.0) / 100.0) * target_h
+    dy = (-float(clip.pos_y or 0.0) / 100.0) * target_h
+
+    if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005 or abs(dx) > 0.5 or abs(dy) > 0.5:
+        cx, cy = target_w * 0.5, target_h * 0.5
+        M = np.float32(
+            [
+                [sx, 0.0, cx * (1.0 - sx) + dx],
+                [0.0, sy, cy * (1.0 - sy) + dy],
+            ]
+        )
+        rgb = cv2.warpAffine(
+            rgb, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+        )
+        mask = cv2.warpAffine(
+            mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+
+    return rgb, np.clip(mask, 0.0, 1.0)
 
 
-def _draw_title_overlay(frame_rgb: np.ndarray, title: TimelineTitle) -> np.ndarray:
-    """Render crisp OCC yellow title / subtitle onto RGB uint8 frame (after B&W grade!)."""
+def _draw_title_overlay(
+    frame_rgb: np.ndarray,
+    title: TimelineTitle,
+    *,
+    t_ms: int = 0,
+    style_tier: TitleStyleTier = "replica",
+) -> np.ndarray:
+    """Render crisp OCC yellow title / subtitle — supports 'replica', 'cinema_editorial', and 'kinetic_glow'."""
     h, w = frame_rgb.shape[:2]
-    pil = Image.fromarray(frame_rgb)
-    draw = ImageDraw.Draw(pil)
+    txt = title.text.strip().upper()
+    if not txt:
+        return frame_rgb
 
-    font_size = int(round(h * (0.165 if title.style == "hero_yellow" else 0.036)))
+    # Compute smooth cubic fade-in / fade-out envelope for cinema_editorial & kinetic_glow tiers
+    title_alpha = 1.0
+    if style_tier != "replica" and (title.timeline_end_ms - title.timeline_start_ms) >= 500:
+        fade_ms = 320 if title.style == "hero_yellow" else 140
+        if (t_ms - title.timeline_start_ms) < fade_ms:
+            title_alpha = _cubic_ease((t_ms - title.timeline_start_ms) / float(fade_ms))
+        elif (title.timeline_end_ms - t_ms) < fade_ms:
+            title_alpha = _cubic_ease((title.timeline_end_ms - t_ms) / float(fade_ms))
+    if title_alpha <= 0.01:
+        return frame_rgb
+
+    # Editorial letter-spacing on hero/exit cards (`T E X`, `@ O N L Y O N E T E X`)!
+    is_exit_card = "@ONLYONETEX" in txt or "ONE CREED" in txt
+    if is_exit_card and style_tier != "replica":
+        # Deduplicate repeating rolling-credit text (e.g. "@ONLYONETEX @ONLYONETEX @ONLYONETEX") -> crisp single card!
+        txt = "@ONLYONETEX"
+    display_txt = "  ".join(list(txt)) if (style_tier != "replica" and (title.style == "hero_yellow" or is_exit_card)) else txt
+
+    font_size = int(
+        round(
+            h
+            * (
+                0.150
+                if (title.style == "hero_yellow" and style_tier != "replica")
+                else (0.165 if title.style == "hero_yellow" else (0.044 if (is_exit_card and style_tier != "replica") else 0.036))
+            )
+        )
+    )
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.load_default()
-    # Clean bold sans-serif matching DaVinci's crisp yellow titles & readable subtitles
     hero_candidates = (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/System/Library/Fonts/Supplemental/Impact.ttf",
@@ -762,35 +844,54 @@ def _draw_title_overlay(frame_rgb: np.ndarray, title: TimelineTitle) -> np.ndarr
             except Exception:
                 continue
 
-    txt = title.text.upper()
-    bbox = draw.textbbox((0, 0), txt, font=font)
+    # Draw onto a clean RGBA overlay so we can add subtle 35mm golden halation glow + cubic opacity!
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    bbox = draw.textbbox((0, 0), display_txt, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     x = (w - tw) // 2
-    y = int(round(h * 0.43 - th / 2)) if title.style == "hero_yellow" else int(round(h * 0.91 - th / 2))
+    if is_exit_card and style_tier != "replica":
+        y = int(round(h * 0.45 - th / 2))
+    else:
+        y = int(round(h * 0.43 - th / 2)) if title.style == "hero_yellow" else int(round(h * 0.91 - th / 2))
 
-    if title.style == "hero_yellow":
-        # Thick black outer drop shadow + heavy bold yellow fill matching Alex's chunky 'TEX' title
-        draw.text((x + 3, y + 3), txt, font=font, fill=(6, 6, 8), stroke_width=4, stroke_fill=(6, 6, 8))
-        draw.text(
-            (x, y),
-            txt,
-            font=font,
-            fill=(248, 224, 34),
-            stroke_width=3,
-            stroke_fill=(248, 224, 34),
-        )
+    gold = (248, 224, 34, 255)
+    if title.style == "hero_yellow" or (is_exit_card and style_tier != "replica"):
+        draw.text((x + 3, y + 3), display_txt, font=font, fill=(6, 6, 8, 230), stroke_width=4, stroke_fill=(6, 6, 8, 230))
+        draw.text((x, y), display_txt, font=font, fill=gold, stroke_width=2, stroke_fill=gold)
+        if is_exit_card and style_tier != "replica":
+            # Subtle editorial subtitle line below @ONLYONETEX on the Exit Card!
+            sub_font = font
+            try:
+                for fp in sub_candidates:
+                    if Path(fp).exists():
+                        sub_font = ImageFont.truetype(fp, max(14, int(round(h * 0.022))))
+                        break
+            except Exception:
+                pass
+            sub_txt = "O N E   C R E E D   C O L L E C T I V E   ·   L I T T L E   H I S T O R Y"
+            sb = draw.textbbox((0, 0), sub_txt, font=sub_font)
+            sx = (w - (sb[2] - sb[0])) // 2
+            draw.text((sx, y + th + int(round(h * 0.035))), sub_txt, font=sub_font, fill=(215, 215, 220, 210))
     else:
         stroke_w = max(2, font_size // 14)
-        draw.text((x + 2, y + 2), txt, font=font, fill=(6, 6, 8))
-        draw.text(
-            (x, y),
-            txt,
-            font=font,
-            fill=(248, 224, 34),
-            stroke_width=stroke_w,
-            stroke_fill=(8, 8, 10),
-        )
-    return np.asarray(pil, dtype=np.uint8)
+        draw.text((x + 2, y + 2), display_txt, font=font, fill=(6, 6, 8, 220))
+        draw.text((x, y), display_txt, font=font, fill=gold, stroke_width=stroke_w, stroke_fill=(8, 8, 10, 240))
+
+    ov_np = np.asarray(overlay, dtype=np.float32)
+    ov_rgb = ov_np[..., :3] / 255.0
+    ov_a = (ov_np[..., 3] / 255.0) * float(title_alpha)
+
+    base_f = frame_rgb.astype(np.float32) / 255.0
+    if style_tier != "replica" and (title.style == "hero_yellow" or is_exit_card):
+        # Soft 35mm golden halation bloom behind hero/exit lettering
+        glow_a = cv2.GaussianBlur(ov_a, (0, 0), sigmaX=7.5, sigmaY=7.5)
+        glow_rgb = np.array([0.98, 0.84, 0.24], dtype=np.float32)
+        base_f = np.clip(base_f + glow_rgb * (glow_a[..., None] * 0.34), 0.0, 1.0)
+
+    a3 = np.clip(ov_a, 0.0, 1.0)[..., None]
+    out_f = base_f * (1.0 - a3) + ov_rgb * a3
+    return np.clip(out_f * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
 def _probe_file_smpte_tc_ms(video_path: Path, fps: float) -> int | None:
@@ -839,6 +940,7 @@ def render_timeline_segment(
     matte_signoffs_out: list[CrewCaptainSignOff] | None = None,
     target_height: int = 720,
     grade_mode: TimelineGradeMode | None = None,
+    title_style_tier: TitleStyleTier | None = None,
 ) -> Path:
     """Render an exact `[start_ms, end_ms]` slice of `OCCTimeline` from first-principles raw GCS media."""
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -847,6 +949,7 @@ def render_timeline_segment(
     out_w = int(round(out_h * (timeline.width / max(timeline.height, 1))))
     out_w += out_w % 2
     eff_grade = grade_mode or timeline.default_grade_mode
+    eff_title_tier = title_style_tier or timeline.title_style_tier
 
     seg_dur_ms = max(500, end_ms - start_ms)
     total_frames = max(1, int(round((seg_dur_ms / 1000.0) * fps)))
@@ -1047,36 +1150,48 @@ def render_timeline_segment(
             active_clips.sort(key=lambda c: c.lane)
 
             for c in active_clips:
-                # Compute per-clip fade envelope & transition dissolve opacity on this lane
+                # Compute cubic-eased per-clip fade envelope & cinema transitions targeting this lane
                 op = float(c.opacity)
+                luma_bleed_prog: float | None = None
+                push_dy_px = 0
                 if c.fade_in_ms > 0 and (t_ms - c.timeline_start_ms) < c.fade_in_ms:
-                    op *= max(0.0, (t_ms - c.timeline_start_ms) / float(c.fade_in_ms))
+                    op *= _cubic_ease((t_ms - c.timeline_start_ms) / float(c.fade_in_ms))
                 if c.fade_out_ms > 0 and (c.timeline_end_ms - t_ms) < c.fade_out_ms:
-                    op *= max(0.0, (c.timeline_end_ms - t_ms) / float(c.fade_out_ms))
+                    op *= _cubic_ease((c.timeline_end_ms - t_ms) / float(c.fade_out_ms))
 
-                # Apply dissolve transitions targeting this clip's lane
                 for tr in seg_transitions:
-                    if tr.lane == c.lane and tr.upgrade_style in ("original_dissolve", "luma_dissolve"):
-                        if tr.timeline_start_ms <= t_ms < tr.timeline_start_ms + tr.duration_ms:
-                            prog = (t_ms - tr.timeline_start_ms) / float(max(1, tr.duration_ms))
-                            # Dissolve IN near clip start, dissolve OUT near clip end
-                            if abs(tr.timeline_start_ms - c.timeline_start_ms) < 250:
-                                op *= prog
-                            elif abs((tr.timeline_start_ms + tr.duration_ms) - c.timeline_end_ms) < 250:
-                                op *= 1.0 - prog
+                    if tr.lane == c.lane and tr.timeline_start_ms <= t_ms < tr.timeline_start_ms + tr.duration_ms:
+                        prog = (t_ms - tr.timeline_start_ms) / float(max(1, tr.duration_ms))
+                        eased = _cubic_ease(prog)
+                        is_in = abs(tr.timeline_start_ms - c.timeline_start_ms) < 300
+                        is_out = abs((tr.timeline_start_ms + tr.duration_ms) - c.timeline_end_ms) < 300
+                        if tr.upgrade_style in ("original_dissolve", "luma_dissolve", "silver_halation_fade"):
+                            if is_in:
+                                op *= eased
+                            elif is_out:
+                                op *= 1.0 - eased
+                        elif tr.upgrade_style == "luma_bleed_dissolve":
+                            if is_in:
+                                luma_bleed_prog = eased
+                            elif is_out:
+                                luma_bleed_prog = 1.0 - eased
+                        elif tr.upgrade_style == "eased_cinema_push":
+                            if is_in:
+                                # Silky cubic slide-down from top of screen (matches DaVinci Push cleanly!)
+                                push_dy_px = int(round(-(1.0 - eased) * out_h))
+                            elif is_out:
+                                push_dy_px = int(round(eased * out_h))
 
-                if op <= 0.005:
+                if op <= 0.005 and luma_bleed_prog is None:
                     continue
 
                 if c.matte_mode == "luma_stars" and c.clip_uid in star_layers:
                     star_rgb, star_a = star_layers[c.clip_uid]
-                    # Apply vertical position shift if specified in FCPXML
                     if abs(c.pos_y) > 0.05:
                         dy = int(round((-c.pos_y / 100.0) * out_h))
                         M = np.float32([[1, 0, 0], [0, 1, dy]])
                         star_a = cv2.warpAffine(star_a, M, (out_w, out_h), borderValue=0.0)
                     a3 = np.clip(star_a * op, 0.0, 1.0)[..., None]
-                    # Screen/add pure starlight cleanly over the dark sky!
                     canvas = np.clip(1.0 - (1.0 - canvas) * (1.0 - star_rgb * a3), 0.0, 1.0)
                     continue
 
@@ -1084,16 +1199,51 @@ def render_timeline_segment(
                 if raw_fr is None:
                     continue
 
-                # Resize/crop/transform FIRST (9x fewer pixels than 4K!), then grade cleanly!
-                layer_raw_u8, crop_mask = _apply_crop_and_transform(raw_fr, c, out_w, out_h)
+                clip_dur = max(1, c.timeline_end_ms - c.timeline_start_ms)
+                clip_prog = max(0.0, min(1.0, (t_ms - c.timeline_start_ms) / float(clip_dur)))
+                layer_raw_u8, crop_mask = _apply_crop_and_transform(raw_fr, c, out_w, out_h, clip_progress_01=clip_prog)
+                if push_dy_px != 0:
+                    M_push = np.float32([[1, 0, 0], [0, 1, push_dy_px]])
+                    layer_raw_u8 = cv2.warpAffine(
+                        layer_raw_u8, M_push, (out_w, out_h), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+                    )
+                    crop_mask = cv2.warpAffine(
+                        crop_mask, M_push, (out_w, out_h), borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+                    )
+
+                # Detect green-screen VFX plates (e.g. Runway Kling bullet shatter) BEFORE B&W desaturation!
+                eff_blend = c.blend_mode
+                eff_matte = c.matte_mode
+                if (
+                    eff_blend == "normal"
+                    and eff_matte == "none"
+                    and c.lane >= 4
+                    and ("kling" in c.filename.lower() or "bullet" in c.filename.lower() or "shatter" in c.filename.lower())
+                ):
+                    eff_matte = "luma_key_screen"
+
+                chroma_key_a: np.ndarray | None = None
+                if eff_matte == "luma_key_screen" or (c.lane >= 2 and eff_matte == "none"):
+                    # Check border green dominance on the raw color frame before monochrome conversion
+                    raw_f0 = layer_raw_u8.astype(np.float32) / 255.0
+                    g_ex_all = raw_f0[..., 1] - np.maximum(raw_f0[..., 0], raw_f0[..., 2])
+                    valid_px = crop_mask > 0.5
+                    if bool(np.any(valid_px)) and float(np.mean(g_ex_all[valid_px] > 0.22)) > 0.25:
+                        # True chroma-green VFX overlay (e.g. glass shatter on #00B000): key green + despill BEFORE B&W!
+                        chroma_key_a = np.clip((0.16 - g_ex_all) / 0.12, 0.0, 1.0).astype(np.float32)
+                        # Despill green channel so glass-edge green spill never turns bright grey in monochrome!
+                        despilled = raw_f0.copy()
+                        despilled[..., 1] = np.minimum(despilled[..., 1], np.maximum(despilled[..., 0], despilled[..., 2]))
+                        layer_raw_u8 = np.clip(despilled * 255.0 + 0.5, 0, 255).astype(np.uint8)
+                        eff_matte = "chroma_green_vfx"
+
                 if eff_grade == "bw_cinema_high_contrast":
-                    # Auto-detect whether this raw frame is flat log vs low-key night Rec.709
                     frame_std = float(np.std(layer_raw_u8))
                     looks_slog = (not c.is_still) and (frame_std < 46.0 and float(np.percentile(layer_raw_u8, 5)) > 16.0)
                     layer_u8 = apply_bw_cinema_grade(
                         layer_raw_u8,
                         is_slog3=looks_slog,
-                        film_grain=0.0 if c.is_still else 0.012,
+                        film_grain=0.0 if (c.is_still or eff_matte == "chroma_green_vfx") else 0.012,
                         is_still=c.is_still,
                         black_floor_override=c.grade_black_floor_override,
                         gamma_override=c.grade_gamma_override,
@@ -1102,28 +1252,64 @@ def render_timeline_segment(
                     layer_u8 = layer_raw_u8
                 layer_f = layer_u8.astype(np.float32) / 255.0
 
-                if c.matte_mode == "rvm_person" and c.clip_uid in rvm_alpha_maps and f_i in rvm_alpha_maps[c.clip_uid]:
+                if eff_matte == "rvm_person" and c.clip_uid in rvm_alpha_maps and f_i in rvm_alpha_maps[c.clip_uid]:
                     a = rvm_alpha_maps[c.clip_uid][f_i] * crop_mask * op
-                    # Subtle nocturnal moonlight rim-wrap from the starry sky behind Tex
                     a3 = np.clip(a, 0.0, 1.0)[..., None]
                     canvas = canvas * (1.0 - a3) + layer_f * a3
+                elif eff_matte == "chroma_green_vfx" and chroma_key_a is not None:
+                    # Crisp despilled monochrome glass/bullet shards over underlying scene (zero green/white box!)
+                    a3 = np.clip(chroma_key_a * crop_mask * op, 0.0, 1.0)[..., None]
+                    # Screen highlights slightly so cracked glass gleams over dark jackets while dark bullet cores still bite
+                    screened = 1.0 - (1.0 - canvas) * (1.0 - np.clip(layer_f * 1.15, 0.0, 1.0))
+                    mixed_fg = 0.45 * layer_f + 0.55 * screened
+                    canvas = canvas * (1.0 - a3) + mixed_fg * a3
+                elif eff_matte == "luma_key_screen":
+                    # Clean luminance-keyed screen for black-bg glass shatters, smoke veils, and sparks (zero dark box!)
+                    luma = 0.299 * layer_f[..., 0] + 0.587 * layer_f[..., 1] + 0.114 * layer_f[..., 2]
+                    luma_a = np.clip((luma - 0.14) / 0.34, 0.0, 1.0)
+                    a3 = np.clip(luma_a * crop_mask * op, 0.0, 1.0)[..., None]
+                    blended = 1.0 - (1.0 - canvas) * (1.0 - layer_f)
+                    canvas = canvas * (1.0 - a3) + blended * a3
                 else:
-                    a3 = np.clip(crop_mask * op, 0.0, 1.0)[..., None]
-                    if c.blend_mode == "screen":
+                    eff_mask = crop_mask * op
+                    if luma_bleed_prog is not None:
+                        # Organic 35mm dark-to-light luma-bleed dissolve: highlights bleed in first, shadows follow!
+                        luma = 0.299 * layer_f[..., 0] + 0.587 * layer_f[..., 1] + 0.114 * layer_f[..., 2]
+                        thresh = 1.0 - luma_bleed_prog
+                        bleed = np.clip((luma - (thresh - 0.28)) / 0.56, 0.0, 1.0)
+                        bleed = bleed * bleed * (3.0 - 2.0 * bleed)
+                        eff_mask = crop_mask * (0.35 * luma_bleed_prog + 0.65 * bleed * min(1.0, luma_bleed_prog * 1.35))
+                    a3 = np.clip(eff_mask, 0.0, 1.0)[..., None]
+                    if eff_blend == "screen":
                         blended = 1.0 - (1.0 - canvas) * (1.0 - layer_f)
                         canvas = canvas * (1.0 - a3) + blended * a3
-                    elif c.blend_mode == "add":
+                    elif eff_blend == "add":
                         canvas = np.clip(canvas + layer_f * a3, 0.0, 1.0)
-                    elif c.blend_mode == "lighten":
+                    elif eff_blend == "lighten":
                         canvas = np.maximum(canvas, layer_f * a3)
                     else:
                         canvas = canvas * (1.0 - a3) + layer_f * a3
 
             frame_u8 = np.clip(canvas * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
-            # Apply upgraded optical transitions (B&W silver flash or whip-pan!)
+            # Apply upgraded optical transitions (silver halation breath, shutter cut, B&W flash, whip-pan!)
             for tr in seg_transitions:
-                if tr.upgrade_style == "film_flash_bw":
+                if tr.upgrade_style == "silver_halation_fade":
+                    if tr.timeline_start_ms <= t_ms <= tr.timeline_start_ms + tr.duration_ms:
+                        prog = (t_ms - tr.timeline_start_ms) / float(max(1, tr.duration_ms))
+                        breath = float(np.sin(np.pi * prog)) * 0.28
+                        if breath > 0.02:
+                            blur = cv2.GaussianBlur(frame_u8, (0, 0), sigmaX=12.0, sigmaY=12.0)
+                            frame_u8 = np.clip(
+                                frame_u8.astype(np.float32) + blur.astype(np.float32) * breath, 0, 255
+                            ).astype(np.uint8)
+                elif tr.upgrade_style == "shutter_flash_cut":
+                    mid = tr.timeline_start_ms + tr.duration_ms // 2
+                    half_w = 85
+                    if (mid - half_w) <= t_ms <= (mid + half_w):
+                        prog = (t_ms - (mid - half_w)) / float(2 * half_w)
+                        frame_u8 = apply_bw_film_flash(frame_u8, float(np.sin(np.pi * prog)) * 0.65)
+                elif tr.upgrade_style == "film_flash_bw":
                     mid = tr.timeline_start_ms + tr.duration_ms // 2
                     half_w = 110
                     if (mid - half_w) <= t_ms <= (mid + half_w):
@@ -1139,7 +1325,7 @@ def render_timeline_segment(
             # Render signature OCC yellow titles ON TOP (preserving crisp vibrant yellow over B&W!)
             for tt in seg_titles:
                 if tt.timeline_start_ms <= t_ms < tt.timeline_end_ms:
-                    frame_u8 = _draw_title_overlay(frame_u8, tt)
+                    frame_u8 = _draw_title_overlay(frame_u8, tt, t_ms=t_ms, style_tier=eff_title_tier)
 
             assert enc.stdin is not None
             enc.stdin.write(frame_u8.tobytes())
@@ -1274,6 +1460,57 @@ def build_before_after_sheet(
 
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_jpg), np.vstack(blocks[:-1]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    return out_jpg
+
+
+def build_rebuilt_only_sheet(
+    *,
+    rebuilt_video_path: Path,
+    start_ms: int,
+    end_ms: int,
+    out_jpg: Path,
+    explicit_timestamps_s: list[float] | None = None,
+    sample_count: int = 8,
+) -> Path | None:
+    """Build a crisp REBUILT-ONLY proof sheet so the Grand Critic NEVER confuses ORIG flaws for REBUILT."""
+    cap_r = cv2.VideoCapture(str(rebuilt_video_path))
+    if not cap_r.isOpened():
+        return None
+    fps_r = float(cap_r.get(cv2.CAP_PROP_FPS) or 24.0)
+    vw = int(cap_r.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    vh = int(cap_r.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    dur_s = max(0.5, (end_ms - start_ms) / 1000.0)
+    start_s = start_ms / 1000.0
+    end_s = end_ms / 1000.0
+    abs_times = (
+        sorted({max(start_s, min(end_s - 0.08, t)) for t in explicit_timestamps_s})
+        if explicit_timestamps_s
+        else [start_s + float(f * dur_s) for f in np.linspace(0.06, 0.94, max(4, sample_count))]
+    )
+    tw, th = (240, 426) if vh >= vw else (384, 216)
+    tiles: list[np.ndarray] = []
+    for abs_s in abs_times:
+        rel_s = max(0.0, abs_s - start_s)
+        cap_r.set(cv2.CAP_PROP_POS_FRAMES, int(round(rel_s * fps_r)))
+        ok, bgr = cap_r.read()
+        tile = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA) if (ok and bgr is not None) else np.zeros((th, tw, 3), dtype=np.uint8)
+        cv2.rectangle(tile, (0, 0), (tw, 26), (10, 14, 12), -1)
+        cv2.putText(tile, f"REBUILT ONLY {abs_s:.2f}s", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (70, 255, 175), 1, cv2.LINE_AA)
+        tiles.append(tile)
+    cap_r.release()
+    if not tiles:
+        return None
+    cols = 4
+    sep_v = np.full((th, 4, 3), 24, dtype=np.uint8)
+    rows: list[np.ndarray] = []
+    for i in range(0, len(tiles), cols):
+        chunk = tiles[i : i + cols]
+        while len(chunk) < min(cols, len(tiles)):
+            chunk.append(np.zeros((th, tw, 3), dtype=np.uint8))
+        rows.append(np.hstack([x for c in chunk for x in (c, sep_v)][:-1]))
+        rows.append(np.full((6, rows[-1].shape[1], 3), 24, dtype=np.uint8))
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_jpg), np.vstack(rows[:-1]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     return out_jpg
 
 

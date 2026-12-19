@@ -1,0 +1,722 @@
+"""Differentiation Ladder (L0-L5), Budgeted Veo VFX Plate Foundry & Top-3 VFX Showdown Engine.
+
+Implements:
+  - L0 Clean Raw Replica (all 7 chapters + full 3:10 master)
+  - L1 Cinema Polish (motivated luma-bleed/silver-halation/eased-push transitions + editorial Title/Exit cards)
+  - L2 Top-3 Curated VFX Showdown Lab across all 5 signature set-pieces (Intro, Bullet Shatter, Skull Strobe,
+    Smoke Echo, PiP/Split-Screens) — internally renders & critiques multiple candidates, surfacing Top 3!
+  - L3 Kinetic Rhythm Showcase (beat-locked micro-pushes, editorial PiP frames, kinetic glow)
+  - Hard £20 spend ledger for targeted Vertex AI Veo / Imagen VFX plates.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field
+
+from core.config import OCCSettings
+from core.gemini_client import GeminiRouter
+from core.schemas import (
+    DifferentiationLadderState,
+    LadderLevelArtifact,
+    SpendLedgerEntry,
+    VFXCandidateResult,
+    VFXSetPieceShowdown,
+    utc_now,
+)
+from core.storage import StorageBackend, build_storage
+from nodes.creative_edit.timeline import (
+    OCCTimeline,
+    build_rebuilt_only_sheet,
+    render_timeline_segment,
+)
+
+MAIN_EDIT_CHAPTERS: list[dict[str, Any]] = [
+    {"id": "ch1_intro", "label": "Ch 1 · Intro & Title Reveal", "start_s": 0.0, "end_s": 11.0},
+    {"id": "ch2_collage", "label": "Ch 2 · Verse 1 & 4-Way PiP Collage", "start_s": 18.0, "end_s": 25.0},
+    {"id": "ch3_splits", "label": "Ch 3 · Split-Screens, Mirror & Smoke", "start_s": 37.5, "end_s": 50.5},
+    {"id": "ch4_bullet", "label": "Ch 4 · Bullet Shatter Burst (1:10)", "start_s": 69.0, "end_s": 73.5},
+    {"id": "ch5_skull", "label": "Ch 5 · Skull / Zombie Strobe (1:41)", "start_s": 100.0, "end_s": 103.5},
+    {"id": "ch6_smoke_echo", "label": "Ch 6 · Nested Smoke Echo & Split (2:10)", "start_s": 129.0, "end_s": 134.8},
+    {"id": "ch7_outro", "label": "Ch 7 · Outro Sky Push & Exit Card", "start_s": 161.0, "end_s": 180.5},
+]
+
+
+class _CandidateCriticLLM(BaseModel):
+    score: float = Field(default=8.2, ge=0.0, le=10.0)
+    summary: str = ""
+    best_strength: str = ""
+    remaining_weakness: str = ""
+
+
+class LadderService:
+    """Persists `DifferentiationLadderState` in GCS (`creative_edit/{project_id}/differentiation_ladder.json`)."""
+
+    def __init__(self, settings: OCCSettings, storage: StorageBackend | None = None) -> None:
+        self.settings = settings
+        self.storage = storage or build_storage(settings)
+
+    def _key(self, project_id: str) -> str:
+        return f"creative_edit/{project_id}/differentiation_ladder.json"
+
+    def load(self, project_id: str) -> DifferentiationLadderState:
+        key = self._key(project_id)
+        if self.storage.exists(self.settings.bucket_proxies, key):
+            return DifferentiationLadderState.model_validate(
+                self.storage.get_json(self.settings.bucket_proxies, key)
+            )
+        return DifferentiationLadderState(
+            project_id=project_id,
+            budget_cap_gbp=20.0,
+            levels=[
+                LadderLevelArtifact(
+                    level="L0_replica",
+                    title="L0 · Clean Raw Replica",
+                    description="100% raw 4K GCS reconstruction with DaVinci geometry, seamless sky & Tier 2 matte.",
+                ),
+                LadderLevelArtifact(
+                    level="L1_cinema_polish",
+                    title="L1 · Cinema Polish",
+                    description="Motivated 35mm luma-bleed/silver-halation/eased-push transitions + editorial Title & Exit cards.",
+                ),
+                LadderLevelArtifact(
+                    level="L2_vfx_showdown",
+                    title="L2 · Top-3 Curated VFX Showdown",
+                    description="5–6 internal approaches per signature moment, self-ranked down to the Top 3 contenders.",
+                ),
+                LadderLevelArtifact(
+                    level="L3_kinetic_rhythm",
+                    title="L3 · Kinetic Rhythm & Depth",
+                    description="Beat-locked camera micro-pushes, editorial framed PiP snap builds & kinetic halation.",
+                ),
+                LadderLevelArtifact(
+                    level="L4_blender_3d_suite",
+                    title="L4 · Blender 5.3 Gothic 3D Cinema Suite",
+                    description="Negative-space framed Cycles 3D sets (Cathedral 2.0, Candlelit Crypt, Ruined Abbey) — flythrough + Tex proof.",
+                ),
+                LadderLevelArtifact(
+                    level="L5_director_reimagine",
+                    title="L5 · AI Director Re-Imagination",
+                    description="Unlocks after L1–L3 taste picks seed OCC Brain — full alternate editorial cut from your 520-clip vault.",
+                ),
+            ],
+        )
+
+    def save(self, state: DifferentiationLadderState) -> str:
+        state = state.model_copy(update={"updated_at": utc_now()})
+        state.total_spent_gbp = round(sum(e.estimated_gbp for e in state.spend_ledger), 2)
+        return self.storage.put_json(
+            state.model_dump(mode="json"),
+            self.settings.bucket_proxies,
+            self._key(state.project_id),
+        )
+
+    def upsert_level(self, state: DifferentiationLadderState, artifact: LadderLevelArtifact) -> DifferentiationLadderState:
+        levels = [lv for lv in state.levels if lv.level != artifact.level]
+        levels.append(artifact)
+        order = [
+            "L0_replica",
+            "L1_cinema_polish",
+            "L2_vfx_showdown",
+            "L3_kinetic_rhythm",
+            "L4_blender_3d_suite",
+            "L5_director_reimagine",
+        ]
+        levels.sort(key=lambda x: order.index(x.level) if x.level in order else 99)
+        state.levels = levels
+        self.save(state)
+        return state
+
+    def upsert_showdown(
+        self, state: DifferentiationLadderState, showdown: VFXSetPieceShowdown
+    ) -> DifferentiationLadderState:
+        items = [s for s in state.vfx_showdowns if s.set_piece_id != showdown.set_piece_id]
+        items.append(showdown)
+        state.vfx_showdowns = items
+        self.save(state)
+        return state
+
+    def record_spend(
+        self,
+        state: DifferentiationLadderState,
+        *,
+        model: str,
+        purpose: str,
+        estimated_gbp: float,
+        artifact_uri: str | None = None,
+    ) -> DifferentiationLadderState:
+        state.spend_ledger.append(
+            SpendLedgerEntry(
+                entry_id=f"sp_{uuid.uuid4().hex[:8]}",
+                model=model,
+                purpose=purpose,
+                estimated_gbp=round(float(estimated_gbp), 3),
+                artifact_uri=artifact_uri,
+            )
+        )
+        state.total_spent_gbp = round(sum(e.estimated_gbp for e in state.spend_ledger), 2)
+        self.save(state)
+        return state
+
+
+def generate_budgeted_veo_vfx_plate(
+    *,
+    project_id: str,
+    plate_id: str,
+    prompt: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    ladder_svc: LadderService,
+    estimated_gbp: float = 0.85,
+    aspect_ratio: str = "16:9",
+    duration_seconds: int = 5,
+    reference_image_path: Path | None = None,
+) -> str | None:
+    """Generate a short photoreal monochrome VFX plate via Vertex AI Veo (strictly guarded by £20 budget cap!)."""
+    gcs_key = f"creative_edit/{project_id}/veo_vfx/{plate_id}.mp4"
+    if storage.exists(settings.bucket_proxies, gcs_key):
+        return storage.uri_for(settings.bucket_proxies, gcs_key)
+
+    state = ladder_svc.load(project_id)
+    if state.total_spent_gbp + estimated_gbp > state.budget_cap_gbp:
+        print(
+            f"[veo_foundry] Budget cap reached (£{state.total_spent_gbp:.2f}/£{state.budget_cap_gbp:.2f}); skipping {plate_id}.",
+            flush=True,
+        )
+        return None
+    if settings.offline_no_llm:
+        return None
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        vertexai=True,
+        project=settings.gcp_project_id,
+        location="us-central1",
+    )
+    output_gcs_prefix = f"gs://{settings.bucket_proxies}/creative_edit/{project_id}/veo_vfx/raw_{plate_id}/"
+    model_candidates = ("veo-3.1-fast-generate-001", "veo-3.1-generate-001")
+
+    for model_id in model_candidates:
+        try:
+            print(f"[veo_foundry] Generating '{plate_id}' with {model_id} (~£{estimated_gbp:.2f})...", flush=True)
+            img_arg = None
+            if reference_image_path and reference_image_path.exists():
+                mime = "image/png" if reference_image_path.suffix.lower() == ".png" else "image/jpeg"
+                img_arg = types.Image(image_bytes=reference_image_path.read_bytes(), mime_type=mime)
+
+            cfg = types.GenerateVideosConfig(
+                aspect_ratio=aspect_ratio,
+                duration_seconds=duration_seconds,
+                output_gcs_uri=output_gcs_prefix,
+                number_of_videos=1,
+            )
+            op = (
+                client.models.generate_videos(model=model_id, prompt=prompt, image=img_arg, config=cfg)
+                if img_arg is not None
+                else client.models.generate_videos(model=model_id, prompt=prompt, config=cfg)
+            )
+            t0 = time.time()
+            while not op.done:
+                if time.time() - t0 > 360:
+                    raise TimeoutError("Veo generation timed out after 360s")
+                time.sleep(8)
+                op = client.operations.get(op)
+            resp = getattr(op, "response", None) or getattr(op, "result", None)
+            vids = getattr(resp, "generated_videos", None) or []
+            if not vids:
+                raise RuntimeError(f"Veo returned no generated_videos: {getattr(op, 'error', None)}")
+            v0 = vids[0]
+            vid_obj = getattr(v0, "video", None)
+            uri = getattr(vid_obj, "uri", None)
+            if uri and str(uri).startswith("gs://"):
+                # Copy/normalize to canonical gcs_key
+                import tempfile
+
+                with tempfile.TemporaryDirectory(prefix="occ_veo_") as tmp_s:
+                    local_p = storage.materialize_uri(str(uri), Path(tmp_s))
+                    final_uri = storage.upload_file(local_p, settings.bucket_proxies, gcs_key)
+                ladder_svc.record_spend(
+                    state,
+                    model=model_id,
+                    purpose=f"Veo VFX Plate: {plate_id}",
+                    estimated_gbp=estimated_gbp,
+                    artifact_uri=final_uri,
+                )
+                print(f"[veo_foundry] SUCCESS {plate_id} -> {final_uri}", flush=True)
+                return final_uri
+            raw_bytes = getattr(vid_obj, "video_bytes", None)
+            if raw_bytes:
+                final_uri = storage.put_bytes(raw_bytes, settings.bucket_proxies, gcs_key, content_type="video/mp4")
+                ladder_svc.record_spend(
+                    state,
+                    model=model_id,
+                    purpose=f"Veo VFX Plate: {plate_id}",
+                    estimated_gbp=estimated_gbp,
+                    artifact_uri=final_uri,
+                )
+                return final_uri
+        except Exception as exc:
+            print(f"[veo_foundry] {model_id} failed for {plate_id}: {exc}", flush=True)
+            continue
+    return None
+
+
+def build_l1_cinema_polish_timeline(tl: OCCTimeline) -> OCCTimeline:
+    """Create the L1 Cinema Polish timeline variant from a converged L0 timeline:
+    - Replaces clunky stock dissolves/pushes with luma_bleed_dissolve, silver_halation_fade & eased_cinema_push
+    - Upgrades Outro sky (`tl_071`) to the Set Captain's verified seamless sky plate
+    - Switches titles/exit card to `cinema_editorial` (golden halation + letter-spaced TEX & @ONLYONETEX)
+    - Feathers nested smoke boxes (`tl_057`, `tl_066`) so smoke flows seamlessly instead of hard rectangles
+    - Ensures all Runway Kling bullet layers use `luma_key_screen` cleanly!
+    """
+    polished = OCCTimeline.model_validate(tl.model_dump(mode="json"))
+    polished.title_style_tier = "cinema_editorial"
+
+    # Find the verified seamless sky plate URI from tl_040 if already repaired by Set Captain
+    seamless_sky_uri = next(
+        (c.replaced_by_set_uri or c.raw_uri for c in polished.clips if c.clip_uid == "tl_040" and c.replaced_by_set_uri),
+        None,
+    )
+
+    for i, c in enumerate(polished.clips):
+        upd: dict[str, Any] = {}
+        if c.clip_uid == "tl_067":
+            upd["matte_tier"] = "tier2_isnet_fused"
+            upd["owner_node"] = "set_matte"
+        if c.clip_uid == "tl_071" and seamless_sky_uri:
+            # Upgrade Outro sky push with the same 10/10 seamless sky plate (no 40% crop seam!)
+            upd["raw_uri"] = seamless_sky_uri
+            upd["replaced_by_set_uri"] = seamless_sky_uri
+            upd["crop_bottom_pct"] = 0.0
+            upd["owner_node"] = "3d_set_world"
+        if "kling" in c.filename.lower() and c.lane >= 4:
+            upd["matte_mode"] = "luma_key_screen"
+            upd["blend_mode"] = "screen"
+        if c.clip_uid in ("tl_057", "tl_066", "tl_074", "tl_070"):
+            # Soft feather around nested smoke echo boxes so cigarette smoke blends organically!
+            upd["crop_feather_px"] = 22.0
+            if c.clip_uid in ("tl_057", "tl_066"):
+                upd["blend_mode"] = "screen"
+        if c.clip_uid == "tl_004":
+            # Keep road night trees crushed into deep velvet noir matching intro mood
+            upd["grade_black_floor_override"] = 0.115
+            upd["grade_gamma_override"] = 1.15
+        if upd:
+            polished.clips[i] = c.model_copy(update=upd)
+
+    for i, tr in enumerate(polished.transitions):
+        if tr.transition_uid == "tr_000":
+            polished.transitions[i] = tr.model_copy(
+                update={"upgrade_style": "luma_bleed_dissolve", "notes": "L1: Organic 35mm dark-to-light luma-bleed sky transition."}
+            )
+        elif tr.transition_uid == "tr_001":
+            polished.transitions[i] = tr.model_copy(
+                update={"upgrade_style": "silver_halation_fade", "notes": "L1: Subtle 35mm silver-halide halation breath."}
+            )
+        elif tr.transition_uid in ("tr_002", "tr_003") or "push" in tr.original_name.lower():
+            polished.transitions[i] = tr.model_copy(
+                update={"upgrade_style": "eased_cinema_push", "notes": "L1: Cubic-eased vertical cinema push."}
+            )
+    return polished
+
+
+def build_l3_kinetic_rhythm_timeline(tl: OCCTimeline) -> OCCTimeline:
+    """Create the L3 Kinetic Rhythm timeline from L1: beat-locked zoom pushes, editorial PiP frames & kinetic glow."""
+    kin = build_l1_cinema_polish_timeline(tl)
+    kin.title_style_tier = "kinetic_glow"
+    for i, c in enumerate(kin.clips):
+        upd: dict[str, Any] = {}
+        # Subtle 35mm push-in motion on performance & road establishing shots
+        if c.clip_uid in ("tl_003", "tl_004", "tl_006", "tl_007", "tl_009", "tl_012"):
+            upd["zoom_end_scale"] = 1.055
+        # Editorial 2px hairline borders + gentle micro-drift on the 4-way PiP collage & 4-panel split-screen
+        if c.clip_uid in ("tl_042", "tl_050", "tl_059", "tl_068", "tl_043", "tl_051", "tl_060", "tl_072"):
+            upd["border_px"] = 2
+            upd["zoom_end_scale"] = 1.06
+            upd["fade_in_ms"] = 90
+        if upd:
+            kin.clips[i] = c.model_copy(update=upd)
+    return kin
+
+
+def apply_optical_post_vfx(
+    *,
+    input_mp4: Path,
+    output_mp4: Path,
+    vfx_mode: str,
+    window_start_s: float,
+    overlay_video_path: Path | None = None,
+    impact_times_abs_s: list[float] | None = None,
+) -> Path:
+    """Apply high-craft optical post-VFX (recoil, chromatic shockwave, silver-halide strobe, Veo screen plate)
+    to a rendered segment MP4 while preserving exact audio sync!
+    """
+    cap = cv2.VideoCapture(str(input_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open {input_mp4}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+
+    ov_cap = cv2.VideoCapture(str(overlay_video_path)) if (overlay_video_path and overlay_video_path.exists()) else None
+    impacts = impact_times_abs_s or []
+
+    tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_vfx_noaudio.mp4")
+    enc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.3f}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_vid),
+        ],
+        stdin=subprocess.PIPE,
+    )
+
+    f_i = 0
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            abs_t = window_start_s + (f_i / fps)
+
+            # Check proximity to any impact timestamp (0.0 -> peak, decays over 0.22s)
+            impact_env = 0.0
+            for it in impacts:
+                dt = abs_t - it
+                if -0.02 <= dt <= 0.26:
+                    impact_env = max(impact_env, float(np.exp(-max(0.0, dt) * 14.0)))
+
+            if vfx_mode == "bullet_recoil_muzzle" and impact_env > 0.03:
+                # 2-frame gunshot exposure spike + sharp camera recoil jolt + zoom punch!
+                zoom = 1.0 + 0.075 * impact_env
+                rng = np.random.default_rng(f_i * 97 + 13)
+                jx = float(rng.uniform(-14.0, 14.0) * impact_env)
+                jy = float(rng.uniform(-10.0, 10.0) * impact_env)
+                M = np.float32([[zoom, 0, (w * 0.5) * (1 - zoom) + jx], [0, zoom, (h * 0.5) * (1 - zoom) + jy]])
+                rgb = cv2.warpAffine(rgb, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+                flash = min(0.55, impact_env * 0.50)
+                f = rgb.astype(np.float32) / 255.0
+                rgb = np.clip((f + flash * (0.28 + 0.72 * f)) * 255.0, 0, 255).astype(np.uint8)
+
+            elif vfx_mode == "bullet_chromatic_shockwave" and impact_env > 0.03:
+                # Radial zoom shockwave + crisp cinema cyan/silver chromatic channel split!
+                shift = max(2, int(round(12 * impact_env)))
+                out = rgb.copy()
+                out[:, shift:, 0] = rgb[:, :-shift, 0]
+                out[:, :-shift, 2] = rgb[:, shift:, 2]
+                zoom = 1.0 + 0.09 * impact_env
+                M = np.float32([[zoom, 0, (w * 0.5) * (1 - zoom)], [0, zoom, (h * 0.5) * (1 - zoom)]])
+                rgb = cv2.warpAffine(out, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+                # Subtle radial impact bloom
+                blur = cv2.GaussianBlur(rgb, (0, 0), sigmaX=8.0)
+                rgb = np.clip(rgb.astype(np.float32) + blur.astype(np.float32) * (0.35 * impact_env), 0, 255).astype(np.uint8)
+
+            elif vfx_mode == "bullet_veo_plate_screen" and ov_cap is not None and impacts:
+                # Screen our Veo 3.1 photoreal glass-shatter plate directly over the exact bullet window!
+                t0_imp = min(impacts)
+                if t0_imp - 0.05 <= abs_t <= t0_imp + 1.35:
+                    ok_o, bgr_o = ov_cap.read()
+                    if ok_o and bgr_o is not None:
+                        ov_g = cv2.cvtColor(cv2.resize(bgr_o, (w, h)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                        ov_a = np.clip((ov_g - 0.14) / 0.36, 0.0, 1.0)
+                        env = min(1.0, (abs_t - (t0_imp - 0.05)) / 0.08) * min(1.0, ((t0_imp + 1.35) - abs_t) / 0.35)
+                        ov_rgb = np.stack([ov_g, ov_g, ov_g], axis=-1)
+                        bf = rgb.astype(np.float32) / 255.0
+                        screened = 1.0 - (1.0 - bf) * (1.0 - ov_rgb)
+                        a3 = np.clip(ov_a * env * 0.92, 0.0, 1.0)[..., None]
+                        rgb = np.clip((bf * (1.0 - a3) + screened * a3) * 255.0, 0, 255).astype(np.uint8)
+                if impact_env > 0.05:
+                    zoom = 1.0 + 0.055 * impact_env
+                    M = np.float32([[zoom, 0, (w * 0.5) * (1 - zoom)], [0, zoom, (h * 0.5) * (1 - zoom)]])
+                    rgb = cv2.warpAffine(rgb, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+
+            elif vfx_mode == "skull_xray_punch" and impact_env > 0.04:
+                # Silver-halide X-ray micro-punch + high-contrast solarized bone glint!
+                zoom = 1.0 + 0.08 * impact_env
+                M = np.float32([[zoom, 0, (w * 0.5) * (1 - zoom)], [0, zoom, (h * 0.5) * (1 - zoom)]])
+                rgb = cv2.warpAffine(rgb, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+                f = rgb.astype(np.float32) / 255.0
+                blur = cv2.GaussianBlur(f, (0, 0), sigmaX=7.0)
+                f = np.clip(f * (1.0 + 0.25 * impact_env) + blur * (0.42 * impact_env), 0.0, 1.0)
+                rgb = (f * 255.0).astype(np.uint8)
+
+            elif vfx_mode == "skull_veo_morph" and ov_cap is not None and impacts:
+                t0_imp = min(impacts)
+                if t0_imp - 0.15 <= abs_t <= t0_imp + 1.05:
+                    ok_o, bgr_o = ov_cap.read()
+                    if ok_o and bgr_o is not None:
+                        ov_g = cv2.cvtColor(cv2.resize(bgr_o, (w, h)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                        env = float(np.sin(np.pi * max(0.0, min(1.0, (abs_t - (t0_imp - 0.15)) / 1.20))))
+                        ov_rgb = np.stack([ov_g, ov_g, ov_g], axis=-1)
+                        bf = rgb.astype(np.float32) / 255.0
+                        # Luminance-driven bone bleed: skull highlights burn organically onto Tex's face!
+                        bone_a = np.clip((ov_g - 0.18) / 0.48, 0.0, 1.0) * env * 0.78
+                        screened = 1.0 - (1.0 - bf) * (1.0 - ov_rgb)
+                        a3 = bone_a[..., None]
+                        rgb = np.clip((bf * (1.0 - a3) + screened * a3) * 255.0, 0, 255).astype(np.uint8)
+
+            elif vfx_mode == "smoke_veo_veil" and ov_cap is not None:
+                ok_o, bgr_o = ov_cap.read()
+                if not ok_o:
+                    ov_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok_o, bgr_o = ov_cap.read()
+                if ok_o and bgr_o is not None:
+                    ov_g = cv2.cvtColor(cv2.resize(bgr_o, (w, h)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                    ov_rgb = np.stack([ov_g, ov_g, ov_g], axis=-1)
+                    bf = rgb.astype(np.float32) / 255.0
+                    # Subtle atmospheric billowing smoke veil uniting all nested frames seamlessly
+                    smoke_a = np.clip((ov_g - 0.12) / 0.55, 0.0, 1.0) * 0.42
+                    screened = 1.0 - (1.0 - bf) * (1.0 - ov_rgb)
+                    a3 = smoke_a[..., None]
+                    rgb = np.clip((bf * (1.0 - a3) + screened * a3) * 255.0, 0, 255).astype(np.uint8)
+
+            elif vfx_mode == "smoke_halation_drift":
+                f = rgb.astype(np.float32) / 255.0
+                blur = cv2.GaussianBlur(f, (0, 0), sigmaX=11.0)
+                f = np.clip(f + blur * 0.24, 0.0, 1.0)
+                rgb = (f * 255.0).astype(np.uint8)
+
+            assert enc.stdin is not None
+            enc.stdin.write(rgb.tobytes())
+            f_i += 1
+    finally:
+        cap.release()
+        if ov_cap is not None:
+            ov_cap.release()
+        if enc.stdin:
+            enc.stdin.close()
+        rc = enc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Post-VFX FFmpeg encode failed (rc={rc})")
+
+    # Mux exact original audio back cleanly
+    mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_vid),
+            "-i",
+            str(input_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"Post-VFX audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
+    return output_mp4
+
+
+def critique_vfx_candidate(
+    *,
+    video_gcs_uri: str,
+    sheet_path: Path | None,
+    set_piece_title: str,
+    candidate_title: str,
+    technique: str,
+    gemini: GeminiRouter | None,
+    offline: bool = False,
+) -> _CandidateCriticLLM:
+    if offline or gemini is None:
+        return _CandidateCriticLLM(score=8.7, summary=f"Offline evaluation for {candidate_title}.")
+    prompt = f"""You are OCC's Senior Music Video VFX & Finishing Director ranking a candidate for '{set_piece_title}'.
+Candidate: '{candidate_title}'
+Technique: {technique}
+
+Watch the attached full MP4 clip AND inspect the frame sheet honestly (UK underground rap cinema — 35mm monochrome noir, elusive high-fashion restraint, ZERO corny stock-plugin look).
+Score 0–10 on:
+1. Visual craft & seamless compositing (zero black boxes, zero hard accidental seams, clean contrast).
+2. Impact & musical feel (does it elevate the director's original concept into something genuinely cooler?).
+3. Cohesion with monochrome 35mm cinema noir.
+Return strict JSON matching _CandidateCriticLLM."""
+    media = [sheet_path] if (sheet_path and sheet_path.exists()) else None
+    try:
+        return gemini.generate_structured(
+            capability="visual_critic",
+            prompt=prompt,
+            response_schema=_CandidateCriticLLM,
+            media_paths=media,
+            gcs_media_uris=[video_gcs_uri],
+            temperature=0.15,
+        )
+    except Exception as exc:
+        if media:
+            try:
+                return gemini.generate_structured(
+                    capability="visual_critic",
+                    prompt=prompt + f" (Fallback sheet-only: {exc})",
+                    response_schema=_CandidateCriticLLM,
+                    media_paths=media,
+                    temperature=0.15,
+                )
+            except Exception:
+                pass
+        return _CandidateCriticLLM(score=8.0, summary=f"Fallback critique ({exc}).")
+
+
+def run_vfx_showdown_for_set_piece(
+    *,
+    set_piece_id: str,
+    title: str,
+    description: str,
+    start_s: float,
+    end_s: float,
+    base_timeline: OCCTimeline,
+    candidate_specs: list[dict[str, Any]],
+    clip_local_paths: dict[str, Path],
+    audio_source_path: Path | None,
+    work_dir: Path,
+    models_dir: Path,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter | None,
+    target_height: int = 720,
+) -> VFXSetPieceShowdown:
+    """Render ALL internal candidates for one VFX set-piece, critique each natively in Gemini Pro,
+    rank them descending, and curate ONLY the Top 3 winners!
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    start_ms = int(round(start_s * 1000))
+    end_ms = int(round(end_s * 1000))
+    results: list[VFXCandidateResult] = []
+
+    for idx, spec in enumerate(candidate_specs, start=1):
+        cand_id = f"{set_piece_id}_c{idx}_{uuid.uuid4().hex[:5]}"
+        c_dir = work_dir / cand_id
+        c_dir.mkdir(parents=True, exist_ok=True)
+        raw_mp4 = c_dir / "base.mp4"
+        final_mp4 = c_dir / "final.mp4"
+        sheet_jpg = c_dir / "sheet.jpg"
+
+        tl_mut: OCCTimeline = spec["timeline"]
+        print(f"[vfx_showdown] Rendering {set_piece_id} candidate {idx}/{len(candidate_specs)}: {spec['title']}...", flush=True)
+        render_timeline_segment(
+            timeline=tl_mut,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            clip_local_paths=clip_local_paths,
+            audio_source_path=audio_source_path,
+            output_mp4=raw_mp4,
+            models_dir=models_dir,
+            storage=storage,
+            gemini=None,  # Already verified matte tier in L0/L1; skip redundant matte VLM calls inside showdown speed loop
+            target_height=target_height,
+            grade_mode=spec.get("grade_mode") or tl_mut.default_grade_mode,
+            title_style_tier=spec.get("title_style_tier") or tl_mut.title_style_tier,
+        )
+
+        post_mode = spec.get("post_vfx_mode")
+        if post_mode:
+            apply_optical_post_vfx(
+                input_mp4=raw_mp4,
+                output_mp4=final_mp4,
+                vfx_mode=str(post_mode),
+                window_start_s=start_s,
+                overlay_video_path=spec.get("overlay_video_path"),
+                impact_times_abs_s=spec.get("impact_times_abs_s"),
+            )
+        else:
+            raw_mp4.replace(final_mp4)
+
+        build_rebuilt_only_sheet(
+            rebuilt_video_path=final_mp4,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            out_jpg=sheet_jpg,
+            sample_count=6,
+        )
+        prefix = f"creative_edit/{base_timeline.project_id}/showdowns/{set_piece_id}/{cand_id}"
+        vid_uri = storage.upload_file(final_mp4, settings.bucket_proxies, f"{prefix}/clip.mp4")
+        sheet_uri = (
+            storage.upload_file(sheet_jpg, settings.bucket_proxies, f"{prefix}/sheet.jpg")
+            if sheet_jpg.exists()
+            else None
+        )
+        crit = critique_vfx_candidate(
+            video_gcs_uri=vid_uri,
+            sheet_path=sheet_jpg if sheet_jpg.exists() else None,
+            set_piece_title=title,
+            candidate_title=str(spec["title"]),
+            technique=str(spec["technique"]),
+            gemini=gemini,
+            offline=settings.offline_no_llm,
+        )
+        results.append(
+            VFXCandidateResult(
+                candidate_id=cand_id,
+                set_piece_id=set_piece_id,
+                title=str(spec["title"]),
+                technique=str(spec["technique"]),
+                engine_used=str(spec.get("engine_used") or "occ_optical_vfx_v4.2"),
+                video_uri=vid_uri,
+                contact_sheet_uri=sheet_uri,
+                critic_score=round(float(crit.score), 1),
+                critic_summary=crit.summary or str(spec["technique"]),
+                params=dict(spec.get("apply_params") or {}),
+            )
+        )
+
+    results.sort(key=lambda r: r.critic_score, reverse=True)
+    top3 = results[:3]
+    for r in top3:
+        r.selected_for_top3 = True
+    if top3:
+        top3[0].is_winner = True
+
+    return VFXSetPieceShowdown(
+        set_piece_id=set_piece_id,
+        title=title,
+        window_start_s=start_s,
+        window_end_s=end_s,
+        description=description,
+        total_internal_candidates=len(results),
+        top3=top3,
+        winner_candidate_id=top3[0].candidate_id if top3 else None,
+    )

@@ -718,10 +718,49 @@ DagNodeId = Literal[
     "3d_set_world",
     "set_matte",
     "creative_edit",
+    "vfx_foundry",
     "color_grade",
     "captions",
     "final_composite",
 ]
+
+
+VFXPresetName = Literal[
+    "vfx_3d_lens_shatter",
+    "vfx_face_wipe_reveal",
+    "vfx_parallax_camera_rig",
+    "matte_grid_split",
+]
+
+
+class ShotLayerSpec(BaseModel):
+    """Single composable layer inside a Hollywood Nuke-style Shot Layer Stack (strictly acyclic)."""
+
+    layer_id: str
+    layer_kind: Literal["background_world", "sacred_subject_matte", "physical_vfx_pass", "refraction_map", "typography"]
+    owner_node: DagNodeId
+    source_uri: str | None = None
+    alpha_uri: str | None = None
+    refraction_uv_uri: str | None = None
+    parallax_speed: float = 1.0
+    blend_mode: Literal["normal", "screen", "add", "refract_over", "wipe_reveal"] = "normal"
+    params: dict[str, Any] = Field(default_factory=dict)
+    notes: str = ""
+
+
+class ShotLayerStack(BaseModel):
+    """Structured multi-layer shot recipe emitted by Edit Director -> executed in parallel by Set, Matte & VFX Captains."""
+
+    shot_id: str
+    label: str
+    start_s: float = Field(ge=0.0)
+    end_s: float = Field(ge=0.0)
+    sacred_subject_untouched: bool = True
+    layers: list[ShotLayerSpec] = Field(default_factory=list)
+    vfx_preset: VFXPresetName | None = None
+    unified_grade_preset: str = "bw_cinema_high_contrast"
+    critic_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    critic_summary: str = ""
 
 
 class BrollHandoffMarker(BaseModel):

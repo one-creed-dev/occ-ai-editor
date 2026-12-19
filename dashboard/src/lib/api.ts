@@ -289,9 +289,43 @@ export type DagNodeId =
   | "3d_set_world"
   | "set_matte"
   | "creative_edit"
+  | "vfx_foundry"
   | "color_grade"
   | "captions"
   | "final_composite";
+
+export interface VfxFoundryLayer {
+  z_index: number;
+  role: string;
+  label: string;
+  blend: string;
+}
+
+export interface VfxFoundryStack {
+  stack_id: string;
+  title: string;
+  engine: string;
+  ai_tex_replacement_pct: number;
+  video_url?: string | null;
+  standalone_demo_url?: string | null;
+  layers: VfxFoundryLayer[];
+}
+
+export interface VfxFoundryResponse {
+  node_id: "vfx_foundry";
+  title: string;
+  sacred_policy: string;
+  layer_stacks: VfxFoundryStack[];
+  polyhaven_worlds: {
+    set_id: string;
+    label: string;
+    hdri_id: string;
+    pbr_id: string;
+    crown_model_id?: string | null;
+    flank_model_id?: string | null;
+  }[];
+  rules: BrainRule[];
+}
 
 export interface SongDramaMap {
   song_id: string;
@@ -1458,6 +1492,8 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/ladder/pick-winner`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
+  getVfxFoundry: (projectId: string) =>
+    apiFetch<VfxFoundryResponse>(`/api/projects/${encodeURIComponent(projectId)}/vfx-foundry`),
   dispatchLadderCloud: (
     projectId: string,
     payload: { mode: "overnight_chapters" | "full_master" | "vfx_showdown"; target_height?: number }

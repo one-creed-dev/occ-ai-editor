@@ -57,6 +57,7 @@ ALL_DAG_NODES: tuple[DagNodeId, ...] = (
     "3d_set_world",
     "set_matte",
     "creative_edit",
+    "vfx_foundry",
     "color_grade",
     "captions",
     "final_composite",
@@ -89,6 +90,15 @@ SEEDED_NODE_RULES: list[dict[str, Any]] = [
         "title": "GenAI B-Roll & Transitions Strictly Brief (<=1.5s, Opt-In Only)",
         "directive": "Never spam generative AI or linger on AI faces/hands. Use real archive footage by default; only slot in brief (<=1.5s) blurred/moody GenAI B-roll flashes or <=1.0s hero transitions when explicitly opted in, graded into the same 35mm stock.",
         "param_overrides": {"max_genai_broll_ms": 1500, "max_genai_bridge_ms": 1000, "genai_opt_in_only": True},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_vfx_layer_first_sacred_subject",
+        "node_id": "vfx_foundry",
+        "scope": "hard_rule",
+        "title": "Sacred Real Artist + Layered Physical VFX Only",
+        "directive": "NEVER AI-replace or regenerate real camera footage of Tex. Build every VFX shot as transparent physical RGBA + optical refraction/wipe layers (Blender 3D physics, MediaPipe face-tracked 3D passes, 2.5D parallax rigs, pixel-locked matte-grids) composited cleanly around real matted Tex.",
+        "param_overrides": {"forbid_ai_subject_replacement": True, "layer_first_vfx": True},
         "source": "human_feedback",
     },
     {

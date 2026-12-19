@@ -301,7 +301,7 @@ def run_full_master_l0_l1(
                 start_ms=0,
                 end_ms=end_ms,
                 out_jpg=l0_sheet,
-                explicit_timestamps_s=[2.75, 8.82, 11.50, 17.50, 20.50, 24.50, 70.95, 101.75, 131.00, 174.00],
+                explicit_timestamps_s=[8.82, 19.60, 22.30, 44.60, 70.95, 101.65, 110.50, 132.50, 163.00, 167.20],
             )
         l0_uri = storage.upload_file(l0_mp4, settings.bucket_proxies, f"creative_edit/{project_id}/masters/full_L0_replica.mp4")
         l0_sheet_uri = (
@@ -327,21 +327,32 @@ def run_full_master_l0_l1(
             grade_mode="bw_cinema_high_contrast",
             title_style_tier="cinema_editorial",
         )
-        # Upgrade L1 Outro (162.10s -> 166.10s) with our visually verified Veo 3.1 continuous physical camera tilt-up!
-        outro_tilt_key = f"creative_edit/{project_id}/veo_vfx/v43_outro_continuous_tilt_up.mp4"
-        if storage.exists(settings.bucket_proxies, outro_tilt_key):
-            from nodes.creative_edit.showdown import apply_optical_post_vfx
+        # Upgrade L1 Cinema Polish Master with ALL pre-verified Hollywood Layer-First VFX Captain passes (0% AI Tex!)
+        from nodes.creative_edit.showdown import splice_vfx_passes_into_master
 
-            outro_tilt_local = storage.materialize_uri(storage.uri_for(settings.bucket_proxies, outro_tilt_key), cache_dir)
-            print("[full_master] Splicing Veo 3.1 unbroken continuous Outro sky tilt-up (162.10s-166.10s) into L1 master...", flush=True)
-            apply_optical_post_vfx(
-                input_mp4=l1_mp4_raw,
-                output_mp4=l1_mp4,
-                vfx_mode="veo_hero_replace",
-                window_start_s=0.0,
-                overlay_video_path=outro_tilt_local,
-                impact_times_abs_s=[162.10, 166.10],
-            )
+        def _maybe_vfx_pass(fname: str) -> Path | None:
+            key = f"creative_edit/{project_id}/vfx_passes/{fname}"
+            if storage.exists(settings.bucket_proxies, key):
+                return storage.materialize_uri(storage.uri_for(settings.bucket_proxies, key), cache_dir)
+            return None
+
+        l1_splices: list[tuple[float, float, Path]] = []
+        p_grid = _maybe_vfx_pass("v5_matte_grid_021.mp4")
+        if p_grid:
+            l1_splices.append((21.30, 23.80, p_grid))
+        p_shatter = _maybe_vfx_pass("v5_3d_refractive_shatter_110.mp4")
+        if p_shatter:
+            l1_splices.append((69.50, 72.50, p_shatter))
+        p_skull = _maybe_vfx_pass("v5_face_wipe_skull_141.mp4")
+        if p_skull:
+            l1_splices.append((100.50, 103.20, p_skull))
+        p_outro = _maybe_vfx_pass("v5_parallax_outro_242.mp4")
+        if p_outro:
+            l1_splices.append((161.20, 171.70, p_outro))
+
+        if l1_splices:
+            print(f"[full_master] Splicing {len(l1_splices)} Hollywood Layer-First v5.0 VFX passes (0% AI Tex!) into L1 master...", flush=True)
+            splice_vfx_passes_into_master(base_mp4=l1_mp4_raw, splices=l1_splices, output_mp4=l1_mp4)
             l1_mp4_raw.unlink(missing_ok=True)
         else:
             l1_mp4_raw.replace(l1_mp4)
@@ -353,7 +364,7 @@ def run_full_master_l0_l1(
                 start_ms=0,
                 end_ms=end_ms,
                 out_jpg=l1_sheet,
-                explicit_timestamps_s=[2.75, 8.82, 11.50, 17.50, 20.50, 24.50, 70.95, 101.75, 131.00, 174.00],
+                explicit_timestamps_s=[8.82, 19.60, 22.30, 44.60, 70.95, 101.65, 110.50, 132.50, 163.00, 167.20],
             )
         l1_uri = storage.upload_file(
             l1_mp4, settings.bucket_proxies, f"creative_edit/{project_id}/masters/full_L1_cinema_polish.mp4"
@@ -375,7 +386,11 @@ def run_full_master_l0_l1(
             lv.full_video_uri = l1_uri
             lv.preview_sheet_uri = l1_sheet_uri
             lv.status = "ready"
-            lv.summary = "Complete 3:01 full-length L1 Cinema Polish master with 35mm luma-bleed/halation/push transitions & editorial Title/Exit cards."
+            lv.summary = (
+                "Complete 3:01 v5.0 Hollywood Layer-First L1 Cinema Polish master (0% AI Tex): upgraded intro, "
+                "pixel-locked Matte-Grid 3-panel split, Blender 5.3 3D refractive glass shatter, MediaPipe 3D face-wipe skull, "
+                "& 2.5D parallax starry-sky Outro + @ONLYONETEX."
+            )
     ladder_svc.save(state)
     return {
         "l0_uri": l0_uri,
@@ -412,23 +427,18 @@ def run_l2_vfx_showdowns_and_l3(
             storage.materialize_uri(tl.reference_video_uri, cache_dir) if tl.reference_video_uri else None
         )
 
-        # Materialize budgeted Veo 3.1 VFX plates if already generated in GCS!
+        # Materialize pre-verified v5.0 Hollywood Layer-First VFX Captain passes from GCS (0% AI Tex replacement!)
         uri_cache: dict[str, Path] = {}
-        def _maybe_veo(plate_id: str) -> Path | None:
-            key = f"creative_edit/{project_id}/veo_vfx/{plate_id}.mp4"
+        def _maybe_vfx(fname: str) -> Path | None:
+            key = f"creative_edit/{project_id}/vfx_passes/{fname}"
             if storage.exists(settings.bucket_proxies, key):
                 return storage.materialize_uri(storage.uri_for(settings.bucket_proxies, key), cache_dir)
             return None
 
-        veo_bullet = _maybe_veo("bullet_glass_shatter_noir")
-        veo_skull = _maybe_veo("skull_morph_noir")
-        veo_smoke = _maybe_veo("smoke_veil_noir")
-        v43_bullet_a = _maybe_veo("v43_bullet_lens_shatter_a")
-        v43_bullet_b = _maybe_veo("v43_bullet_lens_shatter_b")
-        v43_skull_a = _maybe_veo("v43_skull_living_rip_a")
-        v43_skull_b = None  # Visually rejected during v4.3 human QC (changed face on snap-back); keep v43_skull_living_rip_a!
-        v43_smoke = _maybe_veo("v43_smoke_gritty_drift")
-        v43_outro_tilt = _maybe_veo("v43_outro_continuous_tilt_up")
+        v5_shatter = _maybe_vfx("v5_3d_refractive_shatter_110.mp4")
+        v5_face_wipe = _maybe_vfx("v5_face_wipe_skull_141.mp4")
+        v5_matte_grid = _maybe_vfx("v5_matte_grid_021.mp4")
+        v5_parallax_outro = _maybe_vfx("v5_parallax_outro_242.mp4")
 
         # 1. SHOWDOWN 1: Intro Transitions & Title Card (0:00-0:11)
         def _clone_intro(tr0: str, tr1: str, title_tier: str, zoom: float = 1.0) -> OCCTimeline:
@@ -522,61 +532,21 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": base_l1,
             },
         ]
-        if v43_bullet_a is not None:
-            tl_vb_a = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_vb_a.clips):
-                if "kling" in c.filename.lower():
-                    tl_vb_a.clips[i] = c.model_copy(update={"enabled": False})
+        if v5_shatter is not None:
             bullet_specs.insert(
                 0,
                 {
-                    "title": "Veo 3.1 Living Lens-Shot Impact (Seeded From Tex's Exact 1:10 Frame)",
-                    "technique": "Frame-seeded Veo 3.1 monochrome gunshot firing straight through the camera glass lens — real muzzle flash lighting Tex's hood + refractive lens shatter + flying glass splinters.",
-                    "engine_used": "veo-3.1-fast (frame-seeded) + occ_subtitle_lock",
-                    "timeline": tl_vb_a,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_bullet_a,
-                    "impact_times_abs_s": [70.42, 72.10],
-                },
-            )
-        if v43_bullet_b is not None:
-            tl_vb_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_vb_b.clips):
-                if "kling" in c.filename.lower():
-                    tl_vb_b.clips[i] = c.model_copy(update={"enabled": False})
-            bullet_specs.insert(
-                1 if v43_bullet_a is not None else 0,
-                {
-                    "title": "Veo 3.1 Rapid 3-Shot Glass Crater Burst (Seeded From Tex)",
-                    "technique": "Frame-seeded Veo 3.1 staccato 3-shot burst punching three distinct glass craters across the lens with real muzzle flash lighting & recoil.",
-                    "engine_used": "veo-3.1-fast (frame-seeded 3-shot)",
-                    "timeline": tl_vb_b,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_bullet_b,
-                    "impact_times_abs_s": [70.42, 72.10],
-                },
-            )
-        if veo_bullet is not None:
-            # Also keep our Veo 3.1 photoreal glass-shatter plate overlay contender!
-            tl_veo_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_veo_b.clips):
-                if "kling" in c.filename.lower():
-                    tl_veo_b.clips[i] = c.model_copy(update={"enabled": False})
-            bullet_specs.append(
-                {
-                    "title": "Veo 3.1 Photoreal 1000fps Shattering Glass Overlay + Recoil",
-                    "technique": "Custom Vertex AI Veo 3.1 monochrome high-speed shattering glass plate screened organically over Tex + subtle recoil punch.",
-                    "engine_used": "veo-3.1-fast + occ_optical_recoil",
-                    "timeline": tl_veo_b,
-                    "post_vfx_mode": "bullet_veo_plate_screen",
-                    "overlay_video_path": veo_bullet,
-                    "impact_times_abs_s": [70.54],
+                    "title": "Blender 5.3 3D Refractive Glass Shatter + Optical Refraction (0% AI Tex)",
+                    "technique": "Hollywood layered VFX: 100% untouched real camera Tex optically refracted (`cv2.remap`) through pulverized bullet craters & branching spiderweb fractures + Blender 5.3 Cycles 3D flying glass splinters with shallow lens DOF.",
+                    "engine_used": "vfx_foundry:vfx_3d_lens_shatter (Blender 5.3 Cycles + cv2.remap)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v5_shatter,
                 },
             )
         sd_bullet = run_vfx_showdown_for_set_piece(
             set_piece_id="bullet_shatter_110",
             title="Bullet Shatter Burst · 'GRIP THE .38' (1:09.5–1:12.5)",
-            description="Replacing the 8 stacked bootleg Kling clips with clean luma-keyed fractures, optical recoil, chromatic shockwaves, and Veo 3.1 shattering glass.",
+            description="Hollywood Layer-First 3D glass refraction & Cycles flying splinters around 100% untouched real camera Tex (ZERO AI subject replacement!).",
             start_s=69.5,
             end_s=72.5,
             base_timeline=base_l1,
@@ -623,60 +593,21 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": base_l1,
             },
         ]
-        if v43_skull_a is not None:
-            tl_vsk_a = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_vsk_a.clips):
-                if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
-                    tl_vsk_a.clips[i] = c.model_copy(update={"enabled": False})
+        if v5_face_wipe is not None:
             skull_specs.insert(
                 0,
                 {
-                    "title": "Veo 3.1 Living Hand-Rip Skull Transformation (Seeded From Tex)",
-                    "technique": "True AI-native transformation seeded from Tex's 1:41 frame: his real hand tears/peels away his face in live motion into a photoreal monochrome bone skull inside his moving hood.",
-                    "engine_used": "veo-3.1-fast (frame-seeded living morph)",
-                    "timeline": tl_vsk_a,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_skull_a,
-                    "impact_times_abs_s": [101.38, 102.62],
-                },
-            )
-        if v43_skull_b is not None:
-            tl_vsk_b = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_vsk_b.clips):
-                if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
-                    tl_vsk_b.clips[i] = c.model_copy(update={"enabled": False})
-            skull_specs.insert(
-                1 if v43_skull_a is not None else 0,
-                {
-                    "title": "Veo 3.1 Living X-Ray Exposure Skull Flash (Seeded From Tex)",
-                    "technique": "Stark 35mm silver-halide flash pulsing Tex's live moving face into a hollow-eyed monochrome skull and snapping back into shadow (zero static PNG freeze).",
-                    "engine_used": "veo-3.1-fast (frame-seeded xray)",
-                    "timeline": tl_vsk_b,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_skull_b,
-                    "impact_times_abs_s": [101.38, 102.62],
-                },
-            )
-        if veo_skull is not None:
-            tl_veo_sk = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-            for i, c in enumerate(tl_veo_sk.clips):
-                if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
-                    tl_veo_sk.clips[i] = c.model_copy(update={"enabled": False})
-            skull_specs.append(
-                {
-                    "title": "Veo 3.1 Nocturnal Skull Morph Pulse",
-                    "technique": "Vertex AI Veo 3.1 image-to-video skull morph seeded from your exact skull art, luminance-blended onto Tex's face across the 0.8s beat.",
-                    "engine_used": "veo-3.1-fast + occ_luma_bone_bleed",
-                    "timeline": tl_veo_sk,
-                    "post_vfx_mode": "skull_veo_morph",
-                    "overlay_video_path": veo_skull,
-                    "impact_times_abs_s": [101.58],
+                    "title": "MediaPipe 3D Face-Tracked Hand-Wipe Skull Reveal (0% AI Tex)",
+                    "technique": "478-point 3D FaceMesh + 21-point HandLandmarker: as Tex drags his real hand down his face, everything ABOVE his hand reveals a 1:1 scale-locked photoreal monochrome skull matching his exact Rembrandt shadow, everything BELOW stays real flesh, and his real hand stays cleanly ON TOP.",
+                    "engine_used": "vfx_foundry:vfx_face_wipe_reveal (MediaPipe 478pt + Studio Bone Plate)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v5_face_wipe,
                 },
             )
         sd_skull = run_vfx_showdown_for_set_piece(
             set_piece_id="skull_strobe_141",
-            title="Skull / Zombie Flash · 'RIP HIS WHOLE FACE OUT' (1:40.5–1:43.2)",
-            description="Upgrading the 4-frame skull flash into X-ray silver-halide punches, bone double-exposure bleeds, and Veo 3.1 morphs.",
+            title="Skull / Zombie Hand-Wipe · 'RIP HIS WHOLE FACE OUT' (1:40.5–1:43.2)",
+            description="Hollywood 3D face-tracked hand-wipe skull reveal keeping Tex's real hand on top & 100% real hood/dreads untouched (0% AI Tex replacement!).",
             start_s=100.5,
             end_s=103.2,
             base_timeline=base_l1,
@@ -721,35 +652,10 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": tl,
             },
         ]
-        if v43_smoke is not None:
-            smoke_specs.insert(
-                0,
-                {
-                    "title": "Veo 3.1 Gritty 35mm Cigarette Smoke Alley Reveal (Zero Corny Flames)",
-                    "technique": "Seeded directly from Tex's 2:10 exhale frame: real Kodak Tri-X cigarette smoke drifts across dark night air and parts naturally to reveal London alley silhouettes.",
-                    "engine_used": "veo-3.1-fast (frame-seeded gritty 35mm)",
-                    "timeline": base_l1,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_smoke,
-                    "impact_times_abs_s": [130.25, 133.40],
-                },
-            )
-        if veo_smoke is not None:
-            smoke_specs.insert(
-                1 if v43_smoke is not None else 0,
-                {
-                    "title": "Veo 3.1 Billowing Noir Smoke Veil Unifier",
-                    "technique": "Photoreal Vertex AI Veo 3.1 slow-motion monochrome smoke drifting smoothly across the foreground to fuse nested shots into one atmosphere.",
-                    "engine_used": "veo-3.1-fast + occ_feathered_nest",
-                    "timeline": base_l1,
-                    "post_vfx_mode": "smoke_veo_veil",
-                    "overlay_video_path": veo_smoke,
-                },
-            )
         sd_smoke = run_vfx_showdown_for_set_piece(
             set_piece_id="smoke_echo_210",
             title="Smoky Nested Echo & Silhouettes (2:09.5–2:14.2)",
-            description="Eliminating harsh boxy crop seams around the nested smoke shots with soft volumetric feathering, tunnel drift, and Veo 3.1 smoke veils.",
+            description="Pure real-footage layered technical edits uniting nested cigarette smoke & silhouettes (0% AI Tex replacement, fixed 2:12 off-screen crop!).",
             start_s=129.5,
             end_s=134.2,
             base_timeline=base_l1,
@@ -779,33 +685,39 @@ def run_l2_vfx_showdowns_and_l3(
                 tl_pip_3panel.clips[i] = tl_pip_3panel.clips[i].model_copy(update={"border_px": 0})
                 tl_pip_3drift.clips[i] = tl_pip_3drift.clips[i].model_copy(update={"border_px": 0, "zoom_end_scale": 1.05})
                 tl_pip_4raw.clips[i] = tl_pip_4raw.clips[i].model_copy(update={"border_px": 0})
+        pip_specs: list[dict[str, Any]] = [
+            {
+                "title": "Clean 3-Panel Borderless Dark Cut (Drops 4th Panel)",
+                "technique": "Removes cluttered 4th tile (`tl_068`) while preserving pure borderless dark cuts and punchy beat timing.",
+                "engine_used": "occ_borderless_3panel_v4.3",
+                "timeline": tl_pip_3panel,
+            },
+            {
+                "title": "Raw 4-Panel Borderless DaVinci Essence",
+                "technique": "Exact borderless 4-panel dark cut rhythm faithful to your original DaVinci feel (zero lines, zero frames).",
+                "engine_used": "occ_borderless_4panel_replica",
+                "timeline": tl_pip_4raw,
+            },
+        ]
+        if v5_matte_grid is not None:
+            pip_specs.insert(
+                0,
+                {
+                    "title": "Pixel-Locked Matte-Grid 3-Panel (6px Straight Black Gutters, Right Panel Held)",
+                    "technique": "Dedicated `matte_grid_split` engine: razor-straight 6px solid black matte gutters, right-tall FAST FOOD panel held continuously, zero white borders, zero micro-push jitter.",
+                    "engine_used": "vfx_foundry:matte_grid_split (6px black gutter)",
+                    "timeline": tl_pip_3panel,
+                    "prebuilt_video_path": v5_matte_grid,
+                },
+            )
         sd_pip = run_vfx_showdown_for_set_piece(
             set_piece_id="pip_collages_split",
-            title="Borderless 3-Panel vs 4-Panel PiP Collage (0:21.3–0:23.8)",
-            description="Obeying OCC Brain hard rule: ZERO artificial border lines — comparing a cleaner 3-panel cut (dropping the 4th tile) against your raw borderless 4-panel dark cuts.",
+            title="Pixel-Locked Matte-Grid 3-Panel Split Screen (0:21.3–0:23.8)",
+            description="Dedicated Matte-Grid split-screen engine obeying OCC Brain rules: razor-straight 6px black gutters, zero white borders, continuous right panel.",
             start_s=21.3,
             end_s=23.8,
             base_timeline=base_l1,
-            candidate_specs=[
-                {
-                    "title": "Clean 3-Panel Borderless Dark Cut (Drops 4th Panel)",
-                    "technique": "Removes cluttered 4th tile (`tl_068`) while preserving pure borderless dark cuts and punchy beat timing.",
-                    "engine_used": "occ_borderless_3panel_v4.3",
-                    "timeline": tl_pip_3panel,
-                },
-                {
-                    "title": "Raw 4-Panel Borderless DaVinci Essence",
-                    "technique": "Exact borderless 4-panel dark cut rhythm faithful to your original DaVinci feel (zero lines, zero frames).",
-                    "engine_used": "occ_borderless_4panel_replica",
-                    "timeline": tl_pip_4raw,
-                },
-                {
-                    "title": "3-Panel Borderless Subtle Micro-Push",
-                    "technique": "Clean 3-panel borderless layout with gentle 1.05x living camera drift inside each shot (zero artificial frames).",
-                    "engine_used": "occ_borderless_3panel_drift_v4.3",
-                    "timeline": tl_pip_3drift,
-                },
-            ],
+            candidate_specs=pip_specs,
             clip_local_paths=cp_pip,
             audio_source_path=ref_local,
             work_dir=tmp_dir / "sd_pip",
@@ -833,25 +745,23 @@ def run_l2_vfx_showdowns_and_l3(
                 "timeline": tl,
             },
         ]
-        if v43_outro_tilt is not None:
+        if v5_parallax_outro is not None:
             outro_specs.insert(
                 0,
                 {
-                    "title": "Veo 3.1 Unbroken Physical Camera Tilt Up → Moonlit London Sky",
-                    "technique": "First-frame (Tex looking up at 2:42) to last-frame (seamless moonlit London skyline) continuous Veo 3.1 upward crane tilt flowing straight into the centered @ONLYONETEX exit card.",
-                    "engine_used": "veo-3.1-fast (first-to-last tilt-up)",
+                    "title": "2.5D Parallax Starry Sky Camera Tilt-Up + Matted Real Tex (0% AI Tex)",
+                    "technique": "Hollywood 2.5D layered camera rig: 100% real untouched Tex matted cleanly (`RVM ResNet50 + ISNet`) drops out at 1.0x speed while pure starry night sky & glowing full moon (ZERO duplicate city skyline!) glide down at 0.55x parallax with vertical shutter blur into centered `@ONLYONETEX`.",
+                    "engine_used": "vfx_foundry:vfx_parallax_camera_rig (2.5D Real Tex + Starry Sky)",
                     "timeline": base_l1,
-                    "post_vfx_mode": "veo_hero_replace",
-                    "overlay_video_path": v43_outro_tilt,
-                    "impact_times_abs_s": [162.10, 166.10],
+                    "prebuilt_video_path": v5_parallax_outro,
                 },
             )
         sd_outro = run_vfx_showdown_for_set_piece(
             set_piece_id="outro_sky_tilt_242",
-            title="Outro Continuous Sky Tilt & Exit Card (2:41.5–2:56.0)",
-            description="Turning the broken flat sky cut into one continuous upward camera tilt from Tex pointing up straight into the moonlit London sky & @ONLYONETEX exit card.",
-            start_s=161.5,
-            end_s=176.0,
+            title="Outro 2.5D Parallax Sky Tilt & Exit Card (2:41.2–2:52.0)",
+            description="True 2.5D parallax upward camera tilt off 100% real matted Tex into pure starry moonlit sky & `@ONLYONETEX` exit card (0% AI Tex replacement!).",
+            start_s=161.2,
+            end_s=171.7,
             base_timeline=base_l1,
             candidate_specs=outro_specs,
             clip_local_paths=cp_outro,
@@ -873,13 +783,13 @@ def run_l2_vfx_showdowns_and_l3(
             state,
             LadderLevelArtifact(
                 level="L2_vfx_showdown",
-                title="L2 · Top-3 Curated VFX Showdown (5 Set-Pieces)",
-                description="Internally rendered & self-ranked 4–5 candidates per set-piece; pick your Top-3 winner on each to teach OCC Brain.",
+                title="L2 · Hollywood Layer-First VFX Showdown (6 Set-Pieces · 0% AI Tex)",
+                description="VFX Captain transparent-layer passes (3D Refractive Glass, MediaPipe Face-Wipe Skull, 2.5D Parallax Sky, Pixel-Locked Matte-Grid) ranked against optical baselines — zero AI Tex replacement.",
                 status="ready",
                 full_video_uri=sd_bullet.top3[0].video_uri if sd_bullet.top3 else None,
                 preview_sheet_uri=sd_bullet.top3[0].contact_sheet_uri if sd_bullet.top3 else None,
                 critic_score=sd_avg,
-                summary=f"5 signature VFX Showdowns complete (avg #1 contender score {sd_avg}/10).",
+                summary=f"6 Hollywood Layer-First VFX Showdowns complete (0% AI Tex; avg #1 score {sd_avg}/10).",
             ),
         )
 

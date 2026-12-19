@@ -1106,6 +1106,96 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             b["proof_sheet_url"] = uri_to_media_url(b.get("proof_sheet_uri"))
         return state_dict
 
+    @app.get("/api/projects/{project_id}/vfx-foundry")
+    def get_project_vfx_foundry(project_id: str) -> dict[str, Any]:
+        """v5.0 10th DAG Node (`vfx_foundry` · VFX Captain): Hollywood Layer-First VFX Passes, Shot Layer Stacks & Poly Haven PBR Catalog."""
+        from nodes.world_3d.polyhaven_sets import POLYHAVEN_L4_WORLDS
+
+        orch = get_orch()
+        prefix = f"creative_edit/{project_id}/vfx_passes"
+
+        def _pass_url(fname: str) -> str | None:
+            k = f"{prefix}/{fname}"
+            if orch.storage.exists(cfg.bucket_proxies, k):
+                return uri_to_media_url(orch.storage.uri_for(cfg.bucket_proxies, k))
+            return None
+
+        layer_stacks = [
+            {
+                "stack_id": "vfx_3d_lens_shatter",
+                "title": "3D Refractive Glass Shatter (1:10 · 'GRIP THE .38')",
+                "engine": "Blender 5.3 Cycles Fresnel Splinters + cv2.remap Optical Refraction",
+                "ai_tex_replacement_pct": 0,
+                "video_url": _pass_url("v5_3d_refractive_shatter_110.mp4"),
+                "layers": [
+                    {"z_index": 0, "role": "sacred_subject", "label": "100% Untouched Real Camera Tex (4K Sony)", "blend": "normal"},
+                    {"z_index": 1, "role": "optical_refraction", "label": "Per-Facet Voronoi `cv2.remap` Optical Glass Displacement", "blend": "refract"},
+                    {"z_index": 2, "role": "crack_craters", "label": "3 Pulverized Bullet Craters + Organic Branching Micro-Fractures", "blend": "screen"},
+                    {"z_index": 3, "role": "3d_cycles_rgba", "label": "Blender 5.3 Cycles Flying 3D Glass Splinters (Shallow DOF RGBA)", "blend": "over"},
+                ],
+            },
+            {
+                "stack_id": "vfx_face_wipe_reveal",
+                "title": "MediaPipe 3D Face-Tracked Hand-Wipe Skull (1:41 · 'RIP HIS WHOLE FACE OUT')",
+                "engine": "MediaPipe 478-pt FaceMesh + 21-pt HandLandmarker + Studio Bone Plate",
+                "ai_tex_replacement_pct": 0,
+                "video_url": _pass_url("v5_face_wipe_skull_141.mp4"),
+                "layers": [
+                    {"z_index": 0, "role": "sacred_subject", "label": "100% Real Tex Hood, Dreads, Flesh Below Hand & Street Background", "blend": "normal"},
+                    {"z_index": 1, "role": "hollow_shadow", "label": "Nuke Hollow-Jaw Shadow Rim Under Mandible (Zero Flesh Peeking)", "blend": "multiply"},
+                    {"z_index": 2, "role": "tracked_skull", "label": "1:1 Eye/Chin-Locked Monochrome Bone Skull ABOVE Descending Hand", "blend": "relight_over"},
+                    {"z_index": 3, "role": "foreground_hand", "label": "Real Tracked Hand Occlusion Mask Matted Cleanly ON TOP", "blend": "over"},
+                ],
+            },
+            {
+                "stack_id": "vfx_parallax_camera_rig",
+                "title": "2.5D Parallax Starry Sky Outro Camera Tilt-Up (2:42 · '@ONLYONETEX')",
+                "engine": "RVM ResNet50 + ISNet Matte Captain + 2.5D Depth Parallax Rig (1.0x vs 0.55x)",
+                "ai_tex_replacement_pct": 0,
+                "video_url": _pass_url("v5_parallax_outro_242.mp4"),
+                "layers": [
+                    {"z_index": 0, "role": "parallax_sky", "label": "Pure Starry Night Sky + Full Moon + Soft Bokeh Horizon (0.55x Parallax)", "blend": "normal"},
+                    {"z_index": 1, "role": "sacred_subject", "label": "100% Real Matted Tex Dropping Out of Frame (1.0x Speed + Shutter Blur)", "blend": "over"},
+                    {"z_index": 2, "role": "editorial_card", "label": "Centered Golden `@ONLYONETEX` 35mm Halation Exit Card", "blend": "screen"},
+                ],
+            },
+            {
+                "stack_id": "matte_grid_split",
+                "title": "Pixel-Locked Matte-Grid 3-Panel Split Screen (0:21 & Standalone Archive Demo)",
+                "engine": "Dedicated Integer-Pixel Matte-Grid Engine (`6px` Solid Black Gutters)",
+                "ai_tex_replacement_pct": 0,
+                "video_url": _pass_url("v5_matte_grid_021.mp4"),
+                "standalone_demo_url": _pass_url("v5_matte_grid_standalone_demo.mp4"),
+                "layers": [
+                    {"z_index": 0, "role": "matte_canvas", "label": "Pure `#000000` Integer-Pixel Grid Canvas (`6px` Straight Black Gutters)", "blend": "normal"},
+                    {"z_index": 1, "role": "right_tall", "label": "Right-Tall Continuous Panel (Held Cleanly Throughout Beat)", "blend": "normal"},
+                    {"z_index": 2, "role": "left_stack", "label": "Left Top + Left Bottom Borderless Panels (Zero White Borders, Zero Jitter)", "blend": "normal"},
+                ],
+            },
+        ]
+
+        return {
+            "node_id": "vfx_foundry",
+            "title": "VFX Captain · Hollywood Layer-First Foundry",
+            "sacred_policy": "0% AI Subject Replacement — Every VFX effect is engineered in transparent optical/3D layers around untouched real camera Tex.",
+            "layer_stacks": layer_stacks,
+            "polyhaven_worlds": [
+                {
+                    "set_id": w["set_id"],
+                    "label": w["label"],
+                    "hdri_id": w["hdri_id"],
+                    "pbr_id": w["pbr_id"],
+                    "crown_model_id": w.get("crown_model_id"),
+                    "flank_model_id": w.get("flank_model_id"),
+                }
+                for w in POLYHAVEN_L4_WORLDS
+            ],
+            "rules": [
+                r.model_dump(mode="json")
+                for r in orch.brain.list_node_rules(node_id="vfx_foundry", project_id=project_id)
+            ],
+        }
+
     @app.get("/api/projects/{project_id}/ladder")
     def get_project_ladder(project_id: str) -> dict[str, Any]:
         from nodes.creative_edit.showdown import LadderService

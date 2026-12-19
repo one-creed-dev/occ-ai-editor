@@ -591,6 +591,138 @@ def apply_optical_post_vfx(
     return output_mp4
 
 
+def splice_vfx_passes_into_master(
+    *,
+    base_mp4: Path,
+    splices: list[tuple[float, float, Path]],
+    output_mp4: Path,
+) -> Path:
+    """Frame-accurately splice one or more pre-verified VFX Captain passes `(start_s, end_s, vfx_mp4)`
+    into a full master video stream while keeping the continuous original master audio track untouched!
+    """
+    valid = [(float(s), float(e), p) for s, e, p in splices if p is not None and p.exists()]
+    if not valid:
+        import shutil
+
+        shutil.copy2(base_mp4, output_mp4)
+        return output_mp4
+
+    cap = cv2.VideoCapture(str(base_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open {base_mp4}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+
+    # Pre-open splice VideoCaptures
+    splice_caps: list[tuple[float, float, cv2.VideoCapture, float]] = []
+    for s_s, e_s, vp in valid:
+        vc = cv2.VideoCapture(str(vp))
+        vfps = float(vc.get(cv2.CAP_PROP_FPS) or fps)
+        splice_caps.append((s_s, e_s, vc, vfps))
+
+    tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_spliced_noaudio.mp4")
+    enc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.3f}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_vid),
+        ],
+        stdin=subprocess.PIPE,
+    )
+
+    fi = 0
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            t_s = fi / fps
+            out_bgr = bgr
+            for s_s, e_s, vc, vfps in splice_caps:
+                if s_s <= t_s < e_s:
+                    rel_f = max(0, int(round((t_s - s_s) * vfps)))
+                    vc.set(cv2.CAP_PROP_POS_FRAMES, rel_f)
+                    vok, vbgr = vc.read()
+                    if vok and vbgr is not None:
+                        if vbgr.shape[1] != w or vbgr.shape[0] != h:
+                            vbgr = cv2.resize(vbgr, (w, h), interpolation=cv2.INTER_AREA)
+                        # 3-frame soft blend at splice entry/exit for zero jump cuts
+                        fade_in = min(1.0, (t_s - s_s) / 0.12)
+                        fade_out = min(1.0, (e_s - t_s) / 0.12)
+                        a = max(0.0, min(1.0, min(fade_in, fade_out)))
+                        if a >= 0.99:
+                            out_bgr = vbgr
+                        else:
+                            out_bgr = cv2.addWeighted(bgr, 1.0 - a, vbgr, a, 0.0)
+                    break
+            assert enc.stdin is not None
+            enc.stdin.write(out_bgr.tobytes())
+            fi += 1
+    finally:
+        cap.release()
+        for _, _, vc, _ in splice_caps:
+            vc.release()
+        if enc.stdin:
+            enc.stdin.close()
+        rc = enc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Master VFX splice encode failed (rc={rc})")
+
+    mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_vid),
+            "-i",
+            str(base_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"Master VFX splice audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
+    return output_mp4
+
+
 def critique_vfx_candidate(
     *,
     video_gcs_uri: str,
@@ -607,10 +739,11 @@ def critique_vfx_candidate(
 Candidate: '{candidate_title}'
 Technique: {technique}
 
+SACRED OCC BRAIN LAW: Real camera footage of Tex is sacred — 0% AI face/subject replacement. Hollywood transparent-layer VFX (3D refractive glass, face-tracked skull wipes with real hand on top, 2.5D parallax rigs, pixel-locked matte-grids with razor-straight gutters) that preserve 100% real Tex MUST be rewarded over flat overlays or synthetic mutations.
 Watch the attached full MP4 clip AND inspect the frame sheet honestly (UK underground rap cinema — 35mm monochrome noir, elusive high-fashion restraint, ZERO corny stock-plugin look).
 Score 0–10 on:
-1. Visual craft & seamless compositing (zero black boxes, zero hard accidental seams, clean contrast).
-2. Impact & musical feel (does it elevate the director's original concept into something genuinely cooler?).
+1. Visual craft & seamless layered compositing (zero black boxes, zero accidental seams, zero AI subject distortion).
+2. Impact & musical feel (does it elevate the director's original concept into something genuinely Hollywood-grade?).
 3. Cohesion with monochrome 35mm cinema noir.
 Return strict JSON matching _CandidateCriticLLM."""
     media = [sheet_path] if (sheet_path and sheet_path.exists()) else None
@@ -672,35 +805,42 @@ def run_vfx_showdown_for_set_piece(
         final_mp4 = c_dir / "final.mp4"
         sheet_jpg = c_dir / "sheet.jpg"
 
-        tl_mut: OCCTimeline = spec["timeline"]
-        print(f"[vfx_showdown] Rendering {set_piece_id} candidate {idx}/{len(candidate_specs)}: {spec['title']}...", flush=True)
-        render_timeline_segment(
-            timeline=tl_mut,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            clip_local_paths=clip_local_paths,
-            audio_source_path=audio_source_path,
-            output_mp4=raw_mp4,
-            models_dir=models_dir,
-            storage=storage,
-            gemini=None,  # Already verified matte tier in L0/L1; skip redundant matte VLM calls inside showdown speed loop
-            target_height=target_height,
-            grade_mode=spec.get("grade_mode") or tl_mut.default_grade_mode,
-            title_style_tier=spec.get("title_style_tier") or tl_mut.title_style_tier,
-        )
+        prebuilt = spec.get("prebuilt_video_path")
+        if prebuilt and Path(prebuilt).exists():
+            print(f"[vfx_showdown] Using pre-verified Hollywood VFX Captain pass for {set_piece_id} candidate {idx}/{len(candidate_specs)}: {spec['title']}...", flush=True)
+            import shutil
 
-        post_mode = spec.get("post_vfx_mode")
-        if post_mode:
-            apply_optical_post_vfx(
-                input_mp4=raw_mp4,
-                output_mp4=final_mp4,
-                vfx_mode=str(post_mode),
-                window_start_s=start_s,
-                overlay_video_path=spec.get("overlay_video_path"),
-                impact_times_abs_s=spec.get("impact_times_abs_s"),
-            )
+            shutil.copy2(Path(prebuilt), final_mp4)
         else:
-            raw_mp4.replace(final_mp4)
+            tl_mut: OCCTimeline = spec["timeline"]
+            print(f"[vfx_showdown] Rendering {set_piece_id} candidate {idx}/{len(candidate_specs)}: {spec['title']}...", flush=True)
+            render_timeline_segment(
+                timeline=tl_mut,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                clip_local_paths=clip_local_paths,
+                audio_source_path=audio_source_path,
+                output_mp4=raw_mp4,
+                models_dir=models_dir,
+                storage=storage,
+                gemini=None,  # Already verified matte tier in L0/L1; skip redundant matte VLM calls inside showdown speed loop
+                target_height=target_height,
+                grade_mode=spec.get("grade_mode") or tl_mut.default_grade_mode,
+                title_style_tier=spec.get("title_style_tier") or tl_mut.title_style_tier,
+            )
+
+            post_mode = spec.get("post_vfx_mode")
+            if post_mode:
+                apply_optical_post_vfx(
+                    input_mp4=raw_mp4,
+                    output_mp4=final_mp4,
+                    vfx_mode=str(post_mode),
+                    window_start_s=start_s,
+                    overlay_video_path=spec.get("overlay_video_path"),
+                    impact_times_abs_s=spec.get("impact_times_abs_s"),
+                )
+            else:
+                raw_mp4.replace(final_mp4)
 
         build_rebuilt_only_sheet(
             rebuilt_video_path=final_mp4,

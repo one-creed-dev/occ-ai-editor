@@ -354,7 +354,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-400">
-                v4.2 · Differentiation Ladder (L0–L4) · Cross-Node Crew · Blender 5.3 Cycles · OCC Brain v{brain?.profile.version ?? 1}
+                v5.0 · 10-Node Hollywood Layer Stack · VFX Captain · Poly Haven 4K PBR/HDRI · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -362,7 +362,7 @@ export default function StudioPage() {
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
             {[
               { id: "studio", label: "Review Studio", icon: Clapperboard },
-              { id: "nodes", label: "Node Workspaces (9)", icon: Layers },
+              { id: "nodes", label: "Node Workspaces (10)", icon: Layers },
               { id: "evidence", label: "DAG & Evidence", icon: GitBranch },
               { id: "brain", label: "OCC Brain", icon: Brain },
             ].map((item) => {
@@ -428,7 +428,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v4.2...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v5.0...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">

@@ -96,7 +96,8 @@ class TimelineClip(BaseModel):
     zoom_end_scale: float = 1.0
     blend_mode: BlendMode = "normal"
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
-    speed_factor: float = Field(default=1.0, gt=0.05, le=16.0)
+    speed_factor: float = Field(default=1.0, ge=-16.0, le=16.0)
+    is_reversed: bool = False
     matte_mode: MatteMode = "none"
     matte_tier: Literal["auto", "tier1_rvm_resnet50", "tier2_isnet_fused"] = "auto"
     owner_node: DagNodeId = "creative_edit"
@@ -426,6 +427,26 @@ def import_fcpxml_to_occ_timeline(
                     elif "mult" in bm_raw:
                         blend_mode = "multiply"
 
+                # Parse generic FCPXML <timeMap> for reverse playback (e.g. ping-pong police clip) & speed ramps!
+                speed_factor = 1.0
+                is_reversed = False
+                tmap = node.find("timeMap")
+                if tmap is not None:
+                    tpts = [
+                        (parse_fcpxml_time_ms(tp.attrib.get("time")), parse_fcpxml_time_ms(tp.attrib.get("value")))
+                        for tp in tmap.findall("timept")
+                    ]
+                    if len(tpts) >= 2:
+                        dt_m = tpts[-1][0] - tpts[0][0]
+                        dv_m = tpts[-1][1] - tpts[0][1]
+                        if dt_m > 0:
+                            spd_v = dv_m / float(dt_m)
+                            if spd_v < -0.05:
+                                is_reversed = True
+                                speed_factor = max(-16.0, min(-0.05, spd_v))
+                            elif 0.05 <= spd_v <= 16.0:
+                                speed_factor = spd_v
+
                 # Smart first-principles matte detection for known visual motifs (zero invented clips!)
                 matte_mode: MatteMode = "none"
                 fade_in_ms = 0
@@ -464,6 +485,8 @@ def import_fcpxml_to_occ_timeline(
                         crop_right_pct=cr,
                         blend_mode=blend_mode,
                         opacity=max(0.0, min(1.0, opacity)),
+                        speed_factor=speed_factor,
+                        is_reversed=is_reversed,
                         matte_mode=matte_mode,
                         fade_in_ms=fade_in_ms,
                         fade_out_ms=fade_out_ms,
@@ -791,7 +814,7 @@ def _cubic_ease(t: float) -> float:
 
 
 def _interp_kf_pair(
-    kfs: list[tuple[int, float, float]], rel_ms: int, default_x: float, default_y: float
+    kfs: list[tuple[int, float, float]], rel_ms: int, default_x: float, default_y: float, smooth_bezier: bool = False
 ) -> tuple[float, float]:
     if not kfs:
         return default_x, default_y
@@ -804,6 +827,8 @@ def _interp_kf_pair(
         t1, x1, y1 = kfs[i + 1]
         if t0 <= rel_ms <= t1:
             u = (rel_ms - t0) / float(max(1, t1 - t0))
+            if smooth_bezier:
+                u = u * u * (3.0 - 2.0 * u)
             return x0 + (x1 - x0) * u, y0 + (y1 - y0) * u
     return kfs[-1][1], kfs[-1][2]
 
@@ -856,9 +881,16 @@ def _apply_crop_and_transform(
         k = max(3, int(round(clip.crop_feather_px * 2)) | 1)
         mask = cv2.GaussianBlur(mask, (k, k), clip.crop_feather_px * 0.45)
 
-    # 3. Evaluate DaVinci <keyframeAnimation> (scale, position, rotation) + optional L3 zoom drift!
-    base_sx, base_sy = _interp_kf_pair(clip.keyframes_scale, rel_ms, float(clip.scale_x or 1.0), float(clip.scale_y or 1.0))
-    base_px, base_py = _interp_kf_pair(clip.keyframes_pos, rel_ms, float(clip.pos_x or 0.0), float(clip.pos_y or 0.0))
+    # 3. Evaluate DaVinci <keyframeAnimation> (Bezier-smoothed on fast zooms!) + optional L3 zoom drift
+    fast_zoom = bool(
+        len(clip.keyframes_scale) >= 2 and abs(clip.keyframes_scale[-1][1] - clip.keyframes_scale[0][1]) >= 0.35
+    )
+    base_sx, base_sy = _interp_kf_pair(
+        clip.keyframes_scale, rel_ms, float(clip.scale_x or 1.0), float(clip.scale_y or 1.0), smooth_bezier=fast_zoom
+    )
+    base_px, base_py = _interp_kf_pair(
+        clip.keyframes_pos, rel_ms, float(clip.pos_x or 0.0), float(clip.pos_y or 0.0), smooth_bezier=fast_zoom
+    )
     rot_deg = _interp_kf_scalar(clip.keyframes_rot, rel_ms, float(clip.rotation_deg or 0.0))
 
     dyn_zoom = 1.0 + (float(clip.zoom_end_scale) - 1.0) * _cubic_ease(clip_progress_01)
@@ -873,18 +905,40 @@ def _apply_crop_and_transform(
         ca, sa = float(np.cos(rad)), float(np.sin(rad))
         a00, a01 = ca * sx, -sa * sy
         a10, a11 = sa * sx, ca * sy
+        # Generic off-screen crop sanitizer: if a large static FCPXML position + trim-rect pushes >94% of the crop off-canvas,
+        # clamp dx softly into the visible edge so B-roll panels never silently vanish into black!
+        pre_cov = float(np.mean(mask > 0.5))
         M = np.float32(
             [
                 [a00, a01, cx - (a00 * cx + a01 * cy) + dx],
                 [a10, a11, cy - (a10 * cx + a11 * cy) + dy],
             ]
         )
+        mask_w = cv2.warpAffine(
+            mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+        if pre_cov > 0.08 and not clip.keyframes_pos and float(np.mean(mask_w > 0.5)) < 0.04:
+            # Find horizontal bounding box of pre-transform mask and anchor cleanly inside canvas edge
+            cols = np.where(np.any(mask > 0.5, axis=0))[0]
+            if cols.size > 0:
+                bw = float(cols[-1] - cols[0] + 1) * sx
+                if dx > 0:
+                    dx = (target_w - bw * 0.5) - (float(cols.mean()) * sx + cx * (1.0 - sx))
+                elif dx < 0:
+                    dx = (bw * 0.5) - (float(cols.mean()) * sx + cx * (1.0 - sx))
+                M = np.float32(
+                    [
+                        [a00, a01, cx - (a00 * cx + a01 * cy) + dx],
+                        [a10, a11, cy - (a10 * cx + a11 * cy) + dy],
+                    ]
+                )
+                mask_w = cv2.warpAffine(
+                    mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+                )
         rgb = cv2.warpAffine(
             rgb, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
         )
-        mask = cv2.warpAffine(
-            mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
-        )
+        mask = mask_w
 
     return rgb, np.clip(mask, 0.0, 1.0)
 
@@ -1096,6 +1150,58 @@ def bake_timeline_raw_smpte_timecodes(
     return updated
 
 
+def auto_detect_reference_polarity(
+    timeline: OCCTimeline,
+    reference_video_path: Path,
+    clip_local_paths: dict[str, Path],
+) -> list[str]:
+    """Generic Colorist Captain check: detect clips whose reference render was luminance-inverted in DaVinci Color page
+    (which doesn't export to FCPXML) via negative spatial correlation (r < -0.50) — ZERO hardcoded clip UIDs!
+    """
+    if not reference_video_path.exists():
+        return []
+    ref_cap = cv2.VideoCapture(str(reference_video_path))
+    if not ref_cap.isOpened():
+        return []
+    inverted_uids: list[str] = []
+    try:
+        for i, c in enumerate(timeline.clips):
+            if not c.enabled or c.is_still or c.lane < 4:
+                continue
+            p = clip_local_paths.get(c.clip_uid)
+            if not p or not p.exists():
+                continue
+            # Only test full-frame solo overlay cuts (no split-screen crops)
+            if c.crop_left_pct > 5 or c.crop_right_pct > 5 or c.crop_top_pct > 5 or c.crop_bottom_pct > 5:
+                continue
+            mid_tl_ms = (c.timeline_start_ms + c.timeline_end_ms) // 2
+            ref_cap.set(cv2.CAP_PROP_POS_MSEC, float(mid_tl_ms))
+            ok_r, bgr_r = ref_cap.read()
+            if not ok_r or bgr_r is None:
+                continue
+            cap_c = cv2.VideoCapture(str(p))
+            mid_src_ms = c.source_in_ms + int(round(((c.timeline_end_ms - c.timeline_start_ms) * 0.5) * abs(c.speed_factor)))
+            cap_c.set(cv2.CAP_PROP_POS_MSEC, float(mid_src_ms))
+            ok_c, bgr_c = cap_c.read()
+            cap_c.release()
+            if not ok_c or bgr_c is None:
+                continue
+            gr = cv2.cvtColor(cv2.resize(bgr_r, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+            gc = cv2.cvtColor(cv2.resize(bgr_c, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+            # Focus on central 65% to ignore bottom yellow subtitles
+            gr_c = gr[10:70, 20:140].ravel()
+            gc_c = gc[10:70, 20:140].ravel()
+            if float(np.std(gr_c)) < 0.03 or float(np.std(gc_c)) < 0.03:
+                continue
+            corr = float(np.corrcoef(gr_c, gc_c)[0, 1])
+            if corr < -0.50 and (float(np.mean(gc_c)) - float(np.mean(gr_c))) > 0.22:
+                timeline.clips[i] = c.model_copy(update={"invert_luma": True})
+                inverted_uids.append(c.clip_uid)
+    finally:
+        ref_cap.release()
+    return inverted_uids
+
+
 def render_timeline_segment(
     *,
     timeline: OCCTimeline,
@@ -1194,7 +1300,12 @@ def render_timeline_segment(
             return None
         cap, cfps, ctot = entry
         rel_ms = max(0, t_ms - c.timeline_start_ms)
-        src_ms = true_in_ms.get(c.clip_uid, c.source_in_ms) + int(round(rel_ms * c.speed_factor))
+        base_in = true_in_ms.get(c.clip_uid, c.source_in_ms)
+        clip_dur_ms = max(1, c.timeline_end_ms - c.timeline_start_ms)
+        if c.is_reversed or c.speed_factor < 0:
+            src_ms = base_in + int(round(max(0, clip_dur_ms - rel_ms) * abs(c.speed_factor)))
+        else:
+            src_ms = base_in + int(round(rel_ms * c.speed_factor))
         f_idx = min(ctot - 1, max(0, int(round((src_ms / 1000.0) * cfps))))
         prev = last_pos.get(c.clip_uid, -999)
         if f_idx == prev and c.clip_uid in last_rgb:

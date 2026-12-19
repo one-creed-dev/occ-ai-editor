@@ -39,6 +39,7 @@ import {
 } from "@/lib/api";
 import { CatalogueTab } from "@/components/CatalogueTab";
 import { CreativeEditTab } from "@/components/CreativeEditTab";
+import { VfxFoundryTab } from "@/components/VfxFoundryTab";
 import { InlineVideoCard } from "@/components/InlineVideoCard";
 import { ComposePayload } from "@/components/DagRecipeBar";
 
@@ -49,6 +50,7 @@ export type NodeWorkspaceId =
   | "3d_set_world"
   | "set_matte"
   | "creative_edit"
+  | "vfx_foundry"
   | "color_grade"
   | "captions"
   | "final_composite";
@@ -63,12 +65,13 @@ export const NODE_WORKSPACES: {
   { id: "catalog_manager", num: 0, label: "Catalog & Takes", shortLabel: "0. Catalog", Icon: Database },
   { id: "sync_audio", num: 1, label: "Song Intel & Sync", shortLabel: "1. Song Intel", Icon: Music },
   { id: "base_take", num: 2, label: "Base Take", shortLabel: "2. Base Take", Icon: Film },
-  { id: "3d_set_world", num: 3, label: "3D World (Blender)", shortLabel: "3. 3D World", Icon: Box },
+  { id: "3d_set_world", num: 3, label: "3D World (Poly Haven)", shortLabel: "3. 3D World", Icon: Box },
   { id: "set_matte", num: 4, label: "Set & Matte", shortLabel: "4. Set & Matte", Icon: Layers },
   { id: "creative_edit", num: 5, label: "Creative Edit", shortLabel: "5. Creative Edit", Icon: Scissors },
-  { id: "color_grade", num: 6, label: "Color Grade", shortLabel: "6. Color Grade", Icon: Palette },
-  { id: "captions", num: 7, label: "Captions", shortLabel: "7. Captions", Icon: Type },
-  { id: "final_composite", num: 8, label: "Final Master", shortLabel: "8. Final Master", Icon: ShieldCheck },
+  { id: "vfx_foundry", num: 6, label: "VFX Foundry (Layers)", shortLabel: "6. VFX Foundry", Icon: Sparkles },
+  { id: "color_grade", num: 7, label: "Color Grade", shortLabel: "7. Color Grade", Icon: Palette },
+  { id: "captions", num: 8, label: "Captions", shortLabel: "8. Captions", Icon: Type },
+  { id: "final_composite", num: 9, label: "Final Master", shortLabel: "9. Final Master", Icon: ShieldCheck },
 ];
 
 interface NodeCaptainHubProps {
@@ -876,7 +879,19 @@ export function NodeCaptainHub({
         </div>
       )}
 
-      {/* ==================== NODE 6: COLOR GRADE ==================== */}
+      {/* ==================== NODE 6: VFX FOUNDRY (HOLLYWOOD LAYER STACK) ==================== */}
+      {activeNode === "vfx_foundry" && selectedProjectId && (
+        <div className="space-y-5">
+          <VfxFoundryTab projectId={selectedProjectId} />
+          <CaptainRulesPanel
+            rules={nodeRules}
+            evidenceUrls={evNode?.receipt?.evidence_urls}
+            onOpenEvidence={onOpenEvidence}
+          />
+        </div>
+      )}
+
+      {/* ==================== NODE 7: COLOR GRADE ==================== */}
       {activeNode === "color_grade" && (
         <div className="space-y-5">
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/55 p-5 space-y-4">

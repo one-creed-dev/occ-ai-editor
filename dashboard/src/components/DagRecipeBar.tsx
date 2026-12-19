@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { ArrowRight, Box, Download, Film, GitBranch, Layers, Music, Palette, Scissors, Type, Loader2, Lock, ShieldCheck, Zap } from "lucide-react";
+import { ArrowRight, Box, Download, Film, GitBranch, Layers, Music, Palette, Scissors, Sparkles, Type, Loader2, Lock, ShieldCheck, Zap } from "lucide-react";
 import { DagEvidenceResponse, DecisionOption, NodePreviewsResponse, ProjectDetail } from "@/lib/api";
 
 export type DagNodeKey = "base_take" | "set_background" | "color_grade" | "captions_master";
@@ -71,9 +71,10 @@ export function DagRecipeBar({
     { id: "3d_set_world", num: 3, label: "3D World", optional: true, focusKey: "set_background", Icon: Box },
     { id: "set_matte", num: 4, label: "Set & Matte", focusKey: "set_background", Icon: Layers },
     { id: "creative_edit", num: 5, label: "Creative Edit", optional: true, scrollToId: "creative-edit-workbench", Icon: Scissors },
-    { id: "color_grade", num: 6, label: "Color Grade", focusKey: "color_grade", Icon: Palette },
-    { id: "captions", num: 7, label: "Captions", focusKey: "captions_master", Icon: Type },
-    { id: "final_composite", num: 8, label: "Final Master", focusKey: "captions_master", Icon: ShieldCheck },
+    { id: "vfx_foundry", num: 6, label: "VFX Foundry", optional: true, scrollToId: "vfx-foundry-workbench", Icon: Sparkles },
+    { id: "color_grade", num: 7, label: "Color Grade", focusKey: "color_grade", Icon: Palette },
+    { id: "captions", num: 8, label: "Captions", focusKey: "captions_master", Icon: Type },
+    { id: "final_composite", num: 9, label: "Final Master", focusKey: "captions_master", Icon: ShieldCheck },
   ];
 
   const evidenceByNode = new Map((dagEvidence?.nodes || []).map((n) => [n.node_id, n]));

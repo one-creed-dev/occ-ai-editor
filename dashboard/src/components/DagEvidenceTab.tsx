@@ -57,6 +57,7 @@ const NODE_ICONS: Record<DagNodeId, React.ElementType> = {
   "3d_set_world": Box,
   set_matte: Layers,
   creative_edit: Scissors,
+  vfx_foundry: Sparkles,
   color_grade: Palette,
   captions: Type,
   final_composite: ShieldCheck,

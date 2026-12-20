@@ -2521,7 +2521,8 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Media not found: {bucket}/{key}") from exc
 
         media_type, _ = mimetypes.guess_type(str(local_path))
-        return FileResponse(path=local_path, media_type=media_type or "application/octet-stream")
+        headers = {"Cache-Control": "no-cache, must-revalidate"} if bucket != "occ-raw-footage" else {}
+        return FileResponse(path=local_path, media_type=media_type or "application/octet-stream", headers=headers)
 
     return app
 

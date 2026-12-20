@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Protocol
@@ -145,6 +146,8 @@ class GCSStorageBackend:
         from google.cloud import storage
 
         self._client = storage.Client(project=project_id)
+        # Short 3s metadata cache so video Range scrubbing stays instant while newly uploaded renders refresh immediately
+        self._gen_check_ts: dict[str, float] = {}
 
     def uri_for(self, bucket: str, key: str) -> str:
         return f"gs://{bucket}/{key.lstrip('/')}"
@@ -167,6 +170,11 @@ class GCSStorageBackend:
         try:
             blob.download_to_filename(str(tmp_path))
             os.replace(tmp_path, dest_path)
+            if blob.generation is not None:
+                try:
+                    dest_path.with_name(f".{dest_path.name}.gen").write_text(str(blob.generation), encoding="utf-8")
+                except OSError:
+                    pass
         finally:
             if tmp_path.exists():
                 try:
@@ -209,10 +217,28 @@ class GCSStorageBackend:
             # Remove broken symlinks so GCS download seamlessly succeeds after local raw deletion
             if local_dest.is_symlink() and not local_dest.exists():
                 local_dest.unlink()
-            if not local_dest.exists():
+            needs_download = not local_dest.exists()
+            # CRITICAL: Never serve stale cached renders/lineage/VFX videos after an overwrite in GCS!
+            # Immutable raw camera archives (`occ-raw-footage`) stay cached permanently; mutable output buckets
+            # validate GCS blob generation every 3 seconds so Studio & Pipeline ALWAYS serve the latest bake.
+            if not needs_download and bucket != "occ-raw-footage":
+                now = time.monotonic()
+                cache_k = f"{bucket}/{key}"
+                if now - self._gen_check_ts.get(cache_k, 0.0) >= 3.0:
+                    self._gen_check_ts[cache_k] = now
+                    try:
+                        meta_blob = self._client.bucket(bucket).get_blob(key.lstrip("/"))
+                        if meta_blob is not None and meta_blob.generation is not None:
+                            gen_file = local_dest.with_name(f".{local_dest.name}.gen")
+                            cached_gen = gen_file.read_text(encoding="utf-8").strip() if gen_file.exists() else ""
+                            if cached_gen != str(meta_blob.generation):
+                                needs_download = True
+                    except Exception:
+                        pass
+            if needs_download:
                 with _lock_for_path(local_dest):
-                    if not local_dest.exists():
-                        self.download_file(bucket, key, local_dest)
+                    self.download_file(bucket, key, local_dest)
+                    self._gen_check_ts[f"{bucket}/{key}"] = time.monotonic()
             return local_dest
         path = Path(uri)
         if path.exists():

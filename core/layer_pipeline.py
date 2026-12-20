@@ -209,6 +209,17 @@ def _write_video_with_audio(
     return output_mp4
 
 
+def derive_exact_clip_window(timeline: OCCTimeline, clip_uids: list[str] | tuple[str, ...]) -> tuple[float, float]:
+    """Derive exact `(start_s, end_s)` splice boundaries directly from the reference timeline clips (NEVER guess!)."""
+    uid_set = set(clip_uids)
+    matched = [c for c in timeline.clips if c.clip_uid in uid_set]
+    if not matched:
+        raise ValueError(f"None of clip_uids={list(clip_uids)} found in timeline '{timeline.project_id}'")
+    start_ms = min(c.timeline_start_ms for c in matched)
+    end_ms = max(c.timeline_end_ms for c in matched)
+    return round(start_ms / 1000.0, 4), round(end_ms / 1000.0, 4)
+
+
 def colorist_auto_exposure_bw_di(
     frames_rgb: list[np.ndarray],
     *,
@@ -218,16 +229,16 @@ def colorist_auto_exposure_bw_di(
     ink_micro_contrast: float = 0.0,
     vignette_strength: float = 0.0,
     film_grain: float = 0.013,
+    lock_sky_seam_floor: bool = False,
 ) -> tuple[list[np.ndarray], dict[str, Any]]:
-    """REAL Stage 3 Colorist Captain (`int_color_di`):
-    Per-frame & per-cut luminance-analyzed Kodak Tri-X 35mm Noir DI!
-    - Evaluates EVERY frame's OWN luminance (`p05 / p50 / p92`) so mixed windows (dark performance cutting to bright
-      daylight/S-Log3 B-roll like `0:18` hand tattoo) NEVER average away highlight clipping!
-    - On bright / S-Log3 highlight frames (`p50 > 0.36` OR `p92 > 0.68`): switches to high-ink-separation monochrome
-      (`0.14*R + 0.56*G + 0.30*B`), pulls exposure down cleanly into nocturnal range, applies filmic highlight rolloff
-      so skin/tattoo ink NEVER blows out to white, and carves crisp mid-highlight micro-contrast (`CLAHE` + unsharp)!
-    - On dark nocturnal sky frames (`top15_p10 > 0.018` and not bright): anchors elevated grey black floor strictly down
-      to `black_floor_target` (`#010101`) so ZERO horizontal grey band can exist!
+    """REAL Stage 3 Colorist Captain (`int_color_di`) — Scene-Aware Kodak Tri-X 35mm Noir DI:
+    - Evaluates EVERY frame's OWN luminance (`p05 / p50 / p92`) so bright S-Log3 B-roll (`0:18` hand tattoo) is
+      recovered smoothly WITHOUT ever crushing dark nocturnal street backgrounds (`156s-161s`) or intro lettering (`0:07`).
+    - On bright / S-Log3 highlight frames (`p50 > 0.36` OR `p92 > 0.68`): high-ink-separation monochrome pull + filmic
+      highlight knee + targeted ink micro-contrast (`CLAHE`).
+    - On normal nocturnal shots: clean `apply_bw_cinema_grade` preserving full real shadow detail, city bokeh & lights!
+    - Sky-seam black-floor lock ONLY runs when `lock_sky_seam_floor=True` AND the frame is a genuine dark sky (`p50 < 0.08`
+      and `0.014 < top_p10 < 0.085`), so it can NEVER crush a lit street background or face shot.
     """
     before = _measure_luma_stats(frames_rgb)
     h, w = frames_rgb[0].shape[:2]
@@ -284,16 +295,30 @@ def colorist_auto_exposure_bw_di(
                 blur = cv2.GaussianBlur(gray, (0, 0), 2.2)
                 gray = np.clip(gray + (gray - blur) * (0.65 + 0.55 * ink_micro_contrast), 0.0, min(0.82, target_p92 + 0.10))
         else:
-            # Standard nocturnal cinema grade with true black floor anchor
+            # Standard nocturnal cinema grade preserving real night city backgrounds, bokeh, sky stars & intro typography!
             looks_slog = float(np.std(fr)) < 46.0 and float(np.percentile(fr, 5)) > 16.0
-            bw = apply_bw_cinema_grade(fr, is_slog3=looks_slog, film_grain=0.0)
+            # CRITICAL (seed_color_no_global_black_crush): On already-dark nocturnal / sky / intro-title frames
+            # (non-S-Log3 with p50 < 0.16), NEVER subtract the harsh 0.062 Rec709 black floor — that chews anti-aliased
+            # intro typography (`READY OR NOT`), erases night stars (`2:48`), and crushes real night backgrounds (`156-161s`)!
+            if not looks_slog and p50_f < 0.16:
+                bw = apply_bw_cinema_grade(
+                    fr,
+                    is_slog3=False,
+                    film_grain=0.0,
+                    black_floor_override=0.008,
+                    gamma_override=0.94,
+                )
+            else:
+                bw = apply_bw_cinema_grade(fr, is_slog3=looks_slog, film_grain=0.0)
             gray = bw[..., 0].astype(np.float32) / 255.0
 
-            # Lock black floor cleanly to true nocturnal obsidian (`black_floor_target`) so skies never show grey bands!
-            top_p10_f = float(np.percentile(gray[: max(8, h // 7), :], 10))
-            if top_p10_f > 0.014:
-                floor_sub = max(0.0, top_p10_f - black_floor_target)
-                gray = np.clip((gray - floor_sub) / max(0.5, 1.0 - floor_sub), 0.0, 1.0)
+            # OCC Brain Rule (seed_color_no_global_black_crush): NEVER subtract top_p10 globally across normal scenes!
+            # Only anchor subtle sky-seam floor when explicitly requested AND frame is a true dark night sky (`p50 < 0.08`).
+            if lock_sky_seam_floor and p50_f < 0.08:
+                top_p10_f = float(np.percentile(gray[: max(8, h // 7), :], 10))
+                if 0.014 < top_p10_f < 0.085:
+                    floor_sub = max(0.0, top_p10_f - black_floor_target)
+                    gray = np.clip((gray - floor_sub) / max(0.5, 1.0 - floor_sub), 0.0, 1.0)
 
         if vig_map is not None:
             gray = gray * vig_map
@@ -451,10 +476,27 @@ def run_strict_4stage_shot_pipeline(
             sample_indices = [int(round(w0_f + frac * (w1_f - w0_f))) for frac in (0.12, 0.38, 0.65, 0.90)]
         else:
             sample_indices = [min(len(s4_frames) - 1, int(round(frac * (len(s4_frames) - 1)))) for frac in (0.15, 0.42, 0.68, 0.88)]
-        for fi in sample_indices:
-            sh_tiles.append(cv2.resize(cv2.cvtColor(s4_frames[fi], cv2.COLOR_RGB2BGR), (400, 225)))
+        for idx_s, fi in enumerate(sample_indices):
+            tile = cv2.resize(cv2.cvtColor(s4_frames[fi], cv2.COLOR_RGB2BGR), (420, 236))
+            hdr = np.full((22, 420, 3), (18, 18, 22), dtype=np.uint8)
+            t_abs = window_start_s + (fi / max(1.0, fps))
+            cv2.putText(
+                hdr,
+                f"TEMPORAL SAMPLE {idx_s + 1}/4  (t={t_abs:.2f}s)",
+                (8, 15),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (110, 220, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            sh_tiles.append(np.vstack([hdr, tile]))
+        sep_v = np.full((sh_tiles[0].shape[0], 8, 3), (45, 45, 55), dtype=np.uint8)
+        row_top = np.hstack([sh_tiles[0], sep_v, sh_tiles[1]])
+        row_bot = np.hstack([sh_tiles[2], sep_v, sh_tiles[3]])
+        sep_h = np.full((8, row_top.shape[1], 3), (45, 45, 55), dtype=np.uint8)
         crit_sheet = work_dir / f"stage4_crit_sheet_p{attempt}.jpg"
-        cv2.imwrite(str(crit_sheet), np.vstack([np.hstack(sh_tiles[:2]), np.hstack(sh_tiles[2:])]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        cv2.imwrite(str(crit_sheet), np.vstack([row_top, sep_h, row_bot]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
         s4_frame_uri = storage.upload_file(s4_jpg, settings.bucket_proxies, f"{gcs_prefix}/stage4_final_p{attempt}.jpg")
         s4_vid_uri = storage.upload_file(s4_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage4_final_p{attempt}.mp4")

@@ -31,7 +31,7 @@ from core.layer_pipeline import (
     save_shot_lineage_run,
 )
 from core.storage import StorageBackend, build_storage
-from nodes.creative_edit.showdown import LadderService
+from nodes.creative_edit.showdown import LadderService, build_l1_cinema_polish_timeline
 from nodes.creative_edit.timeline import (
     TimelineService,
     apply_timeline_titles_to_video,
@@ -159,12 +159,13 @@ def _stream_layer3_unified_color_di(
         nonlocal overexposed_total
         graded, tele = colorist_auto_exposure_bw_di(
             frames_buf,
-            target_p50=0.22,
+            target_p50=0.24,
             target_p92=0.70,
-            black_floor_target=0.002,
+            black_floor_target=0.004,
             ink_micro_contrast=0.45,
-            vignette_strength=0.14,
-            film_grain=0.013,
+            vignette_strength=0.0,
+            film_grain=0.012,
+            lock_sky_seam_floor=False,
         )
         overexposed_total += int(tele.get("overexposed_frames", 0))
         for gfr in graded:
@@ -229,8 +230,17 @@ def run_full_301_master_4layer_rebake(
     settings: OCCSettings,
     storage: StorageBackend | None = None,
     artifact_proof_dir: Path | None = None,
+    min_splice_score: float = 6.5,
+    reuse_layer1_mp4: Path | None = None,
 ) -> ShotLineageRun:
-    """Re-bake the COMPLETE 3:01 master strictly through Layers 1 -> 2 -> 3 -> 4 and publish to Studio & Pipeline."""
+    """Re-bake the COMPLETE 3:01 master strictly through Layers 1 -> 2 -> 3 -> 4 and publish to Studio & Pipeline.
+
+    Permanent OCC Brain Rules enforced here:
+    - Always start from `build_l1_cinema_polish_timeline(tl)` and honor `c.replaced_by_set_uri` so approved intro/outro/set
+      upgrades NEVER revert on re-bake.
+    - Hard Regression Gate (`min_splice_score >= 6.5`): NEVER auto-splice failing VFX shots into the master.
+    - Scene-Aware Colorist DI (`lock_sky_seam_floor=False`, `vignette_strength=0.0`): NEVER black-crush real night backgrounds.
+    """
     storage = storage or build_storage(settings)
     tl_svc = TimelineService(settings, storage)
     tl = tl_svc.load_timeline(project_id)
@@ -243,52 +253,79 @@ def run_full_301_master_4layer_rebake(
     work.mkdir(parents=True, exist_ok=True)
     ref_p = storage.materialize_uri(tl.reference_video_uri, cache)
 
-    # Clean Layer 1 timeline: disable Alex's legacy Kling glass (1:10) & Runway PNG flashes (1:41) so Layer 2 owns them cleanly!
-    tl_clean = tl.model_copy(deep=True)
+    # Start from L1 Cinema Polish timeline so approved intro transitions, seamless horizon sky,
+    # feathered smoke boxes & Tier-2 mattes are NEVER silently reverted!
+    tl_clean = build_l1_cinema_polish_timeline(tl)
+
+    # Only disable legacy overlays when the replacement VFX actually PASSED the Hard Regression Gate (`>= min_splice_score`),
+    # so we NEVER leave an empty hole!
+    shatter_run = runs_by_id.get("proof_110_bullet_shatter")
+    skull_run = runs_by_id.get("proof_141_skull_peel")
+    grid_run = runs_by_id.get("proof_021_matte_grid")
+    shatter_passes = bool(shatter_run and float(shatter_run.final_score or 0.0) >= min_splice_score)
+    skull_passes = bool(skull_run and float(skull_run.final_score or 0.0) >= min_splice_score)
+    grid_passes = bool(grid_run and float(grid_run.final_score or 0.0) >= min_splice_score)
+
     for c in tl_clean.clips:
-        if "Runway_Kling" in (c.filename or "") or c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
+        if shatter_passes and "Runway_Kling" in (c.filename or ""):
+            c.enabled = False
+        if skull_passes and c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
+            c.enabled = False
+        if grid_passes and c.clip_uid == "tl_068":
             c.enabled = False
 
-    # Materialize ALL enabled clips for the full 3:01 timeline
+    # Materialize ALL enabled clips — ALWAYS prioritizing `c.replaced_by_set_uri` over raw legacy PNGs!
     cpaths = {
-        c.clip_uid: storage.materialize_uri(c.raw_uri or c.proxy_uri, cache)
+        c.clip_uid: storage.materialize_uri(c.replaced_by_set_uri or c.raw_uri or c.proxy_uri, cache)
         for c in tl_clean.clips
-        if c.enabled and (c.raw_uri or c.proxy_uri)
+        if c.enabled and (c.replaced_by_set_uri or c.raw_uri or c.proxy_uri)
     }
 
     # --- LAYER 1: FULL 3:01 RAW NEUTRAL ASSEMBLY (ZERO LUT, ZERO CAPTIONS!) ---
     t1 = time.time()
     s1_mp4 = work / "full_301_layer1_raw.mp4"
-    print(f"[full_4layer] Layer 1: Rendering full {tl_clean.duration_ms/1000:.1f}s raw neutral assembly...", flush=True)
-    render_timeline_segment(
-        timeline=tl_clean,
-        start_ms=0,
-        end_ms=tl_clean.duration_ms,
-        clip_local_paths=cpaths,
-        audio_source_path=ref_p,
-        output_mp4=s1_mp4,
-        models_dir=cache / "models",
-        storage=storage,
-        target_height=720,
-        grade_mode="none",
-        render_titles=False,
-    )
+    if reuse_layer1_mp4 and reuse_layer1_mp4.exists():
+        s1_mp4 = reuse_layer1_mp4
+        print(f"[full_4layer] Layer 1: Reusing fresh raw neutral assembly -> {s1_mp4}", flush=True)
+    else:
+        print(f"[full_4layer] Layer 1: Rendering full {tl_clean.duration_ms/1000:.1f}s raw neutral assembly...", flush=True)
+        render_timeline_segment(
+            timeline=tl_clean,
+            start_ms=0,
+            end_ms=tl_clean.duration_ms,
+            clip_local_paths=cpaths,
+            audio_source_path=ref_p,
+            output_mp4=s1_mp4,
+            models_dir=cache / "models",
+            storage=storage,
+            target_height=720,
+            grade_mode="none",
+            render_titles=False,
+        )
     d1 = round(time.time() - t1, 1)
     print(f"[full_4layer] Layer 1 DONE in {d1}s -> {s1_mp4}", flush=True)
 
-    # --- LAYER 2: SPLICE ALL 5 VERIFIED UNGRADED STAGE-2 VFX PASSES! ---
+    # --- LAYER 2: SPLICE ONLY REGRESSION-GATED (`>= min_splice_score`) VERIFIED UNGRADED STAGE-2 VFX PASSES! ---
+    # CRITICAL: Use a fresh per-run splice download dir so we NEVER silently splice a stale cached Stage-2 MP4 from disk!
     t2 = time.time()
+    fresh_splice_dir = work / f"fresh_splices_{int(time.time())}"
+    fresh_splice_dir.mkdir(parents=True, exist_ok=True)
     splices: list[tuple[float, float, Path]] = []
+    held_back: list[str] = []
     for shot_id in ("proof_018_tattoo", "proof_021_matte_grid", "proof_110_bullet_shatter", "proof_141_skull_peel", "proof_242_outro_sky"):
         run = runs_by_id.get(shot_id)
         if not run:
             continue
+        if float(run.final_score or 0.0) < min_splice_score:
+            held_back.append(f"{shot_id} ({run.final_score}/10 < {min_splice_score})")
+            print(f"  [Layer 2 GATE BLOCKED] {shot_id}: {run.final_score}/10 < {min_splice_score} — protecting master!", flush=True)
+            continue
         stg2 = next((st for st in run.stages if st.stage_id == "int_vfx_foundry"), None)
         if stg2 and stg2.video_uri:
-            loc = storage.materialize_uri(stg2.video_uri, cache)
+            loc = storage.materialize_uri(stg2.video_uri, fresh_splice_dir)
             if loc.exists():
                 splices.append((run.window_start_s, run.window_end_s, loc))
-                print(f"  [Layer 2 splice] {shot_id}: {run.window_start_s:.2f}s-{run.window_end_s:.2f}s <- {loc.name}", flush=True)
+                print(f"  [Layer 2 splice PASS] {shot_id} ({run.final_score}/10): {run.window_start_s:.2f}s-{run.window_end_s:.2f}s <- {loc.name}", flush=True)
 
     s2_mp4 = work / "full_301_layer2_vfx_ungraded.mp4"
     s2_mp4, l2_metrics = _stream_splice_layer2_ungraded(
@@ -297,6 +334,8 @@ def run_full_301_master_4layer_rebake(
         output_mp4=s2_mp4,
         audio_source_mp4=ref_p,
     )
+    l2_metrics["min_splice_score"] = min_splice_score
+    l2_metrics["held_back_below_gate"] = held_back
     d2 = round(time.time() - t2, 1)
     print(f"[full_4layer] Layer 2 DONE in {d2}s ({l2_metrics})", flush=True)
 

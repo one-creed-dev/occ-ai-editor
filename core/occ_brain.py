@@ -264,6 +264,51 @@ SEEDED_NODE_RULES: list[dict[str, Any]] = [
         "source": "human_feedback",
     },
     {
+        "rule_id": "seed_color_no_global_black_crush",
+        "node_id": "color_grade",
+        "scope": "hard_rule",
+        "title": "Scene-Aware DI Only — Never Global Black-Crush Night Backgrounds",
+        "directive": "Never subtract top-edge luminance globally across normal shots. Preserve real night-street backgrounds, bokeh lights, and intro typography; engage highlight recovery strictly on genuinely overexposed frames (p50 > 0.36 or p92 > 0.68), and lock sky-seam black floors only on verified pure-sky frames (p50 < 0.08).",
+        "param_overrides": {"lock_sky_seam_floor": False, "global_vignette": 0.0},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_creative_exact_reference_windows",
+        "node_id": "creative_edit",
+        "scope": "hard_rule",
+        "title": "Lock All VFX & Collage Timestamps Directly to Reference Timeline",
+        "directive": "Always derive VFX, split-screen, and outro splice windows directly from exact timeline/reference clip [timeline_start_ms, timeline_end_ms] boundaries — never hardcode approximate seconds. Always preserve upgraded L1 set/intro/outro replacements (replaced_by_set_uri) on every full-master re-bake.",
+        "param_overrides": {"derive_windows_from_timeline": True, "preserve_l1_upgrades": True},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_vfx_zero_ai_talent_morph",
+        "node_id": "vfx_foundry",
+        "scope": "hard_rule",
+        "title": "Zero Generative AI Video Morphing on Live Talent",
+        "directive": "Never pass live actor performance footage (face, hands, body) to end-to-end generative AI video models (Veo/Kling/Runway) unless explicitly requested for a surreal AI shot. Keep 100% real camera footage for talent, fingers, clothing, and background using real matting and 3D compositing.",
+        "param_overrides": {"allow_ai_video_on_talent": False},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_vfx_real_engine_escalation",
+        "node_id": "vfx_foundry",
+        "scope": "hard_rule",
+        "title": "Escalate Compositing Architecture When Critic Rejects 2D Plugins",
+        "directive": "When the Blind Critic scores a VFX shot < 7.0 or flags a 2D Voronoi/sticker/AI-morph flaw, escalate to a genuinely stronger physical 3D or real rotoscope/compositing architecture (e.g. Blender Cycles 3D refractive glass with background-plate projection; foreground hand-occlusion matte + head-tracked 3D skull) rather than tweaking 2 sliders and stopping at 4.5/10.",
+        "param_overrides": {"min_vfx_pass_score": 7.0, "require_engine_escalation_on_fail": True},
+        "source": "human_feedback",
+    },
+    {
+        "rule_id": "seed_composite_hard_regression_gate",
+        "node_id": "final_composite",
+        "scope": "hard_rule",
+        "title": "Hard Master Regression Gate (Never Auto-Splice Failing VFX)",
+        "directive": "Never auto-splice any VFX shot scoring below 6.5/10 into the Full Master. Keep below-gate shots inspectable in Pipeline and L2 for further iteration while protecting the master from regressions.",
+        "param_overrides": {"min_master_splice_score": 6.5},
+        "source": "human_feedback",
+    },
+    {
         "rule_id": "seed_composite_cross_node_check",
         "node_id": "final_composite",
         "scope": "hard_rule",
@@ -440,16 +485,23 @@ class OCCBrain:
         return f"nodes/{node_id}/learnings.jsonl"
 
     def seed_initial_node_memory(self) -> None:
-        """Idempotently seed each node's OCC Brain memory with lessons proven across Little history."""
+        """Idempotently seed & top-up each node's OCC Brain memory with permanent system rules."""
         for node_id in ALL_RULE_NODES:
             r_key = self._node_rules_key(node_id)
+            seeded_for_node = [
+                BrainRule.model_validate(item).model_dump(mode="json")
+                for item in SEEDED_NODE_RULES
+                if item["node_id"] == node_id
+            ]
             if not self.storage.exists(self.bucket, r_key):
-                seeded = [
-                    BrainRule.model_validate(item).model_dump(mode="json")
-                    for item in SEEDED_NODE_RULES
-                    if item["node_id"] == node_id
-                ]
-                self.storage.put_json({"rules": seeded}, self.bucket, r_key)
+                self.storage.put_json({"rules": seeded_for_node}, self.bucket, r_key)
+            elif seeded_for_node:
+                data = self.storage.get_json(self.bucket, r_key)
+                existing_rules = list(data.get("rules", []))
+                existing_ids = {r.get("rule_id") for r in existing_rules}
+                added = [r for r in seeded_for_node if r["rule_id"] not in existing_ids]
+                if added:
+                    self.storage.put_json({"rules": existing_rules + added}, self.bucket, r_key)
 
             o_key = self._node_ops_key(node_id)
             if not self.storage.exists(self.bucket, o_key):

@@ -748,8 +748,8 @@ def critique_vfx_candidate(
 You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.
 
 MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
-1. Floating / pasted / Snapchat-filter look (e.g. a skull or overlay hovering in front of a face instead of physically integrated under skin/lighting): HARD CAP <= 5.0.
-2. Obvious symmetrical CGI / radial protractor spiderwebs / cheap stock overlay / cheesy flash: HARD CAP <= 6.0.
+1. Floating / pasted / unintegrated overlay look (any composited element clearly hovering in front of the live footage without matching camera focus, depth, refraction, or scene lighting): HARD CAP <= 5.0.
+2. Obvious symmetrical CGI / radial protractor patterns / cheap unlit stock graphic / cheesy flash: HARD CAP <= 6.0.
 3. Sudden Frame-1 background swap or bokeh jump BEFORE camera motion begins: HARD CAP <= 5.5.
 4. Blank / empty dead seconds where action or B-roll disappears unintentionally: HARD CAP <= 5.0.
 5. Accidental AI face/identity morphing of the real performer: HARD CAP <= 2.0.

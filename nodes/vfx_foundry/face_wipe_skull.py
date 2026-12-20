@@ -695,3 +695,614 @@ def render_face_tracked_hand_wipe_skull(
     if mux.returncode != 0:
         raise RuntimeError(f"Face-Wipe Skull audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
     return output_mp4
+
+
+def _blender_cycles_3d_skull_script() -> str:
+    """Render a real 97,880-vertex CC0 photogrammetry 3D skull (`ScatteringSkull.glb`) in Blender 5.3 Cycles Metal GPU,
+    locked frame-by-frame to MediaPipe 3D head pose & exact Rembrandt side key lighting with genuine 3D camera motion blur!
+    """
+    return r'''
+import bpy, math, json, sys, os
+from mathutils import Vector, Euler
+
+argv = sys.argv[sys.argv.index("--") + 1:]
+cfg = json.loads(argv[0])
+glb_path = cfg["glb_path"]
+out_dir = cfg["out_dir"]
+w, h = int(cfg["width"]), int(cfg["height"])
+fps = float(cfg["fps"])
+poses = cfg["poses"]  # list of {"x": u, "y": v, "scale": float, "yaw": rad, "pitch": rad, "roll": rad}
+key_side = float(cfg.get("key_side", 1.0))  # +1.0 = camera-right Rembrandt key, -1.0 = camera-left
+key_energy = float(cfg.get("key_energy", 95.0))
+fill_energy = float(cfg.get("fill_energy", 3.5))
+ao_power = float(cfg.get("ao_power", 2.3))
+bone_roughness = float(cfg.get("bone_roughness", 0.46))
+samples = int(cfg.get("samples", 24))
+
+os.makedirs(out_dir, exist_ok=True)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.engine = "CYCLES"
+scene.cycles.device = "CPU"
+try:
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    prefs.compute_device_type = "METAL"
+    prefs.get_devices()
+    for d in prefs.devices:
+        if d.type == "METAL":
+            d.use = True
+            scene.cycles.device = "GPU"
+except Exception:
+    pass
+
+scene.cycles.samples = samples
+scene.cycles.use_denoising = True
+scene.cycles.max_bounces = 6
+scene.cycles.diffuse_bounces = 3
+scene.cycles.glossy_bounces = 3
+scene.render.resolution_x = w
+scene.render.resolution_y = h
+scene.render.resolution_percentage = 100
+scene.render.fps = int(round(fps))
+scene.render.film_transparent = True
+scene.render.use_motion_blur = True
+scene.render.motion_blur_shutter = 0.48
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode = "RGBA"
+scene.view_settings.view_transform = "AgX"
+scene.view_settings.look = "AgX - High Contrast"
+
+# Orthographic camera (`ortho_scale = 2.0`) guarantees EXACT 1:1 linear pixel-locked UV alignment (ZERO perspective drift!):
+#   u in [0, 1] -> wx = (u - 0.5) * 2.0
+#   v in [0, 1] -> wy = (0.5 - v) * 2.0 * aspect
+cam_d = bpy.data.cameras.new("SkullCam")
+cam_d.type = "ORTHO"
+cam_d.ortho_scale = 2.0
+cam_o = bpy.data.objects.new("SkullCam", cam_d)
+cam_o.location = (0.0, 0.0, 2.0)
+cam_o.rotation_euler = (0.0, 0.0, 0.0)
+scene.collection.objects.link(cam_o)
+scene.camera = cam_o
+
+aspect = h / float(w)
+half_w = 1.0
+half_h = aspect
+
+world = bpy.data.worlds.new("NoirDark")
+scene.world = world
+world.use_nodes = True
+world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+
+# Import 97,880-vertex real photogrammetry human skull and bake exact centered front-facing geometry into mesh vertices!
+bpy.ops.import_scene.gltf(filepath=glb_path)
+meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+if not meshes:
+    raise RuntimeError("No mesh found in ScatteringSkull.glb")
+sk = meshes[0]
+# Detach from any glTF parent wrapper and zero all transforms so we own exact vertex coordinates
+sk.parent = None
+sk.location = (0.0, 0.0, 0.0)
+sk.rotation_mode = "XYZ"
+sk.rotation_euler = (math.radians(-90.0), 0.0, 0.0)
+sk.scale = (1.0, 1.0, 1.0)
+bpy.context.view_layer.update()
+# Bake world rotation directly into vertices and recenter bounding box strictly at (0, 0, 0)!
+mw = sk.matrix_world.copy()
+verts_w = [mw @ v.co for v in sk.data.vertices]
+xs = [v.x for v in verts_w]
+ys = [v.y for v in verts_w]
+zs = [v.z for v in verts_w]
+cx_m = 0.5 * (min(xs) + max(xs))
+cy_m = 0.5 * (min(ys) + max(ys))
+cz_m = 0.5 * (min(zs) + max(zs))
+skull_native_h = max(1e-4, max(ys) - min(ys))
+for v, vw in zip(sk.data.vertices, verts_w):
+    v.co = Vector((vw.x - cx_m, vw.y - cy_m, vw.z - cz_m))
+sk.data.update()
+sk.location = (0.0, 0.0, 0.0)
+sk.rotation_euler = (0.0, 0.0, 0.0)
+sk.scale = (1.0, 1.0, 1.0)
+pivot = sk
+
+# Replace Khronos jade shader with PHOTOREAL AGED ANATOMICAL BONE PBR SHADER (deep AO sockets + porous bump!)
+bone_mat = bpy.data.materials.new("RealAnatomicalBone")
+bone_mat.use_nodes = True
+nt = bone_mat.node_tree
+nt.nodes.clear()
+out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+bsdf.inputs["Roughness"].default_value = bone_roughness
+if "Subsurface Weight" in bsdf.inputs:
+    bsdf.inputs["Subsurface Weight"].default_value = 0.08
+if "Specular IOR Level" in bsdf.inputs:
+    bsdf.inputs["Specular IOR Level"].default_value = 0.38
+
+tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+
+# Ambient Occlusion node carves terrifying deep dark shadows into eye sockets, nasal cavity & teeth crevices!
+ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+ao.samples = 16
+ao.only_local = True
+ao.inputs["Distance"].default_value = 0.055
+
+ao_pow = nt.nodes.new("ShaderNodeMath")
+ao_pow.operation = "POWER"
+ao_pow.inputs[1].default_value = ao_power
+
+# Multi-scale organic weathered bone noise (weathered grime + micro-pitting + cranial crack veins — ZERO smooth plastic CGI!)
+noise_macro = nt.nodes.new("ShaderNodeTexNoise")
+noise_macro.inputs["Scale"].default_value = 22.0
+noise_macro.inputs["Detail"].default_value = 12.0
+noise_macro.inputs["Roughness"].default_value = 0.78
+
+noise_pores = nt.nodes.new("ShaderNodeTexNoise")
+noise_pores.inputs["Scale"].default_value = 140.0
+noise_pores.inputs["Detail"].default_value = 14.0
+noise_pores.inputs["Roughness"].default_value = 0.85
+
+voronoi_cracks = nt.nodes.new("ShaderNodeTexVoronoi")
+voronoi_cracks.feature = "DISTANCE_TO_EDGE"
+voronoi_cracks.inputs["Scale"].default_value = 16.0
+
+ramp_cracks = nt.nodes.new("ShaderNodeValToRGB")
+ramp_cracks.color_ramp.elements[0].position = 0.0
+ramp_cracks.color_ramp.elements[0].color = (0.28, 0.25, 0.22, 1.0)
+ramp_cracks.color_ramp.elements[1].position = 0.055
+ramp_cracks.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+
+ramp_bone = nt.nodes.new("ShaderNodeValToRGB")
+ramp_bone.color_ramp.elements[0].position = 0.20
+ramp_bone.color_ramp.elements[0].color = (0.24, 0.22, 0.19, 1.0)
+ramp_bone.color_ramp.elements[1].position = 0.78
+ramp_bone.color_ramp.elements[1].color = (0.68, 0.64, 0.56, 1.0)
+
+mix_cracks = nt.nodes.new("ShaderNodeMix")
+mix_cracks.data_type = "RGBA"
+mix_cracks.blend_type = "MULTIPLY"
+mix_cracks.inputs["Factor"].default_value = 0.72
+
+mix_ao = nt.nodes.new("ShaderNodeMix")
+mix_ao.data_type = "RGBA"
+mix_ao.blend_type = "MULTIPLY"
+mix_ao.inputs["Factor"].default_value = 1.0
+
+ramp_rough = nt.nodes.new("ShaderNodeValToRGB")
+ramp_rough.color_ramp.elements[0].position = 0.2
+ramp_rough.color_ramp.elements[0].color = (max(0.55, bone_roughness), 0.0, 0.0, 1.0)
+ramp_rough.color_ramp.elements[1].position = 0.85
+ramp_rough.color_ramp.elements[1].color = (min(0.95, bone_roughness + 0.25), 0.0, 0.0, 1.0)
+
+bump = nt.nodes.new("ShaderNodeBump")
+bump.inputs["Strength"].default_value = 0.52
+bump.inputs["Distance"].default_value = 0.004
+
+nt.links.new(tex_coord.outputs["Object"], noise_macro.inputs["Vector"])
+nt.links.new(tex_coord.outputs["Object"], noise_pores.inputs["Vector"])
+nt.links.new(tex_coord.outputs["Object"], voronoi_cracks.inputs["Vector"])
+nt.links.new(voronoi_cracks.outputs["Distance"], ramp_cracks.inputs["Fac"])
+nt.links.new(noise_macro.outputs["Fac"], ramp_bone.inputs["Fac"])
+nt.links.new(ramp_bone.outputs["Color"], mix_cracks.inputs[6])
+nt.links.new(ramp_cracks.outputs["Color"], mix_cracks.inputs[7])
+nt.links.new(ao.outputs["AO"], ao_pow.inputs[0])
+nt.links.new(mix_cracks.outputs[2], mix_ao.inputs[6])
+nt.links.new(ao_pow.outputs["Value"], mix_ao.inputs[7])
+nt.links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])
+nt.links.new(noise_macro.outputs["Fac"], ramp_rough.inputs["Fac"])
+nt.links.new(ramp_rough.outputs["Color"], bsdf.inputs["Roughness"])
+nt.links.new(noise_pores.outputs["Fac"], bump.inputs["Height"])
+nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
+
+sk.data.materials.clear()
+sk.data.materials.append(bone_mat)
+
+# EXACT Rembrandt directional side key light matching Tex's real nocturnal footage!
+# Point key light directly at the skull center (0, 0, 0) from camera-right/front-right (`+X, +Z`)!
+key_d = bpy.data.lights.new("RembrandtKey", type="AREA")
+key_d.energy = key_energy
+key_d.size = 0.65
+key_d.color = (1.0, 0.98, 0.95)
+key_o = bpy.data.objects.new("RembrandtKey", key_d)
+key_o.location = (key_side * 1.35, 0.25, 0.62)
+direction_k = Vector((0.0, 0.0, 0.0)) - key_o.location
+key_o.rotation_euler = direction_k.to_track_quat("-Z", "Y").to_euler()
+scene.collection.objects.link(key_o)
+
+# Subtle dark fill on opposite cheek so silhouette never vanishes flatly
+fill_d = bpy.data.lights.new("SubtleShadowFill", type="AREA")
+fill_d.energy = fill_energy
+fill_d.size = 1.2
+fill_d.color = (0.85, 0.90, 1.0)
+fill_o = bpy.data.objects.new("SubtleShadowFill", fill_d)
+fill_o.location = (-key_side * 1.10, -0.10, 1.15)
+direction_f = Vector((0.0, 0.0, 0.0)) - fill_o.location
+fill_o.rotation_euler = direction_f.to_track_quat("-Z", "Y").to_euler()
+scene.collection.objects.link(fill_o)
+
+# Animate pivot across every frame so Blender Cycles renders genuine 3D camera motion blur!
+n_frames = len(poses)
+scene.frame_start = 0
+scene.frame_end = max(0, n_frames - 1)
+for i, p in enumerate(poses):
+    wx = (float(p["x"]) - 0.5) * 2.0 * half_w
+    wy = (0.5 - float(p["y"])) * 2.0 * half_h
+    world_h = float(p["scale"]) * (2.0 * half_h)
+    sc = world_h / skull_native_h
+    pivot.location = (wx, wy, 0.0)
+    pivot.scale = (sc, sc, sc)
+    pivot.rotation_euler = (float(p["pitch"]), float(p["yaw"]), float(p["roll"]))
+    pivot.keyframe_insert(data_path="location", frame=i)
+    pivot.keyframe_insert(data_path="scale", frame=i)
+    pivot.keyframe_insert(data_path="rotation_euler", frame=i)
+
+for i in range(n_frames):
+    scene.frame_set(i)
+    scene.render.filepath = os.path.join(out_dir, f"skull_{i:04d}.png")
+    bpy.ops.render.render(write_still=True)
+
+print("CYCLES_3D_SKULL_DONE", n_frames)
+'''
+
+
+def _ensure_skull_glb(models_dir: Path, storage: StorageBackend | None, bucket_brain: str = "occ-brain-preferences") -> Path:
+    models_dir.mkdir(parents=True, exist_ok=True)
+    local_p = models_dir / "ScatteringSkull.glb"
+    if local_p.exists() and local_p.stat().st_size > 1_000_000:
+        return local_p
+    if storage is not None:
+        try:
+            p = storage.materialize_uri(f"gs://{bucket_brain}/models/ScatteringSkull.glb", models_dir.parent)
+            if p.exists() and p.stat().st_size > 1_000_000:
+                return p
+        except Exception:
+            pass
+    raise FileNotFoundError(f"ScatteringSkull.glb not found in {models_dir} or gs://{bucket_brain}/models/")
+
+
+def render_cycles_3d_tracked_skull_hand_peel(
+    *,
+    input_mp4: Path,
+    output_mp4: Path,
+    models_dir: Path,
+    storage: StorageBackend | None = None,
+    wipe_start_frac: float = 0.22,
+    wipe_end_frac: float = 0.56,
+    skull_scale_mult: float = 0.96,
+    key_energy: float = 95.0,
+    fill_energy: float = 3.5,
+    ao_power: float = 2.3,
+    bone_roughness: float = 0.46,
+    peel_crease_darkness: float = 0.78,
+    hollow_edge_shadow: float = 0.86,
+    samples: int = 24,
+) -> Path:
+    """TRUE ZERO-AI Hollywood 3D Cycles Photogrammetry Skull + Real Foreground Hand-Occlusion Peel (UNGRADED Layer 2).
+
+    Permanent OCC Brain Rule (`seed_vfx_zero_ai_talent_morph`):
+    - 0% generative AI video morphing on live talent!
+    - 100% real untouched camera footage for Tex's hoodie, dreadlocks, ears, neck, jacket, night bokeh & moving hand.
+    - Tracks Tex's 478-pt 3D Face Mesh + 3D head Euler pose (interpolated smoothly across hand-occluded frames).
+    - Renders the 97,880-vertex CC0 photogrammetry `ScatteringSkull.glb` in Blender 5.3 Cycles Metal GPU with matched
+      Rembrandt side lighting, deep Ambient Occlusion sockets, porous bone bump, and genuine 3D camera motion blur.
+    - Protects Tex's real moving hand strictly IN FRONT OF the skull via optical-flow downward-motion foreground matte
+      + visceral ragged torn-flesh shadow lip along the descending hand-wipe frontier!
+    """
+    import json
+    import shutil
+    import tempfile
+
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+
+    blender_bin = next((c for c in ("/Applications/Blender.app/Contents/MacOS/Blender", "blender") if Path(c).exists() or shutil.which(c)), None)
+    if not blender_bin:
+        raise RuntimeError("Blender binary not found for 3D Cycles Tracked Skull")
+
+    face_model = _ensure_mediapipe_model(models_dir, "face_landmarker.task", storage)
+    skull_glb = _ensure_skull_glb(models_dir, storage)
+
+    cap = cv2.VideoCapture(str(input_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open {input_mp4}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    frames_rgb: list[np.ndarray] = []
+    while True:
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            break
+        frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    cap.release()
+    n_frames = len(frames_rgb)
+    if n_frames == 0:
+        raise RuntimeError(f"Empty video: {input_mp4}")
+
+    # 1. Track 478-pt FaceLandmarker + 3D head pose matrix across every frame (lifted exposure for tracker only!)
+    fd = mp_vision.FaceLandmarker.create_from_options(
+        mp_vision.FaceLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(face_model)),
+            output_facial_transformation_matrixes=True,
+            num_faces=1,
+            min_face_detection_confidence=0.14,
+            min_face_presence_confidence=0.14,
+            min_tracking_confidence=0.14,
+        )
+    )
+    raw_tracks: list[dict[str, object] | None] = [None] * n_frames
+    key_side_votes: list[float] = []
+    for i, rgb in enumerate(frames_rgb):
+        lifted = np.clip(np.power(rgb.astype(np.float32) / 255.0, 0.52) * 255.0, 0, 255).astype(np.uint8)
+        res = fd.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=lifted))
+        if not res.face_landmarks:
+            continue
+        lm = res.face_landmarks[0]
+        oval_pts = np.array([[lm[idx].x * w, lm[idx].y * h] for idx in FACE_OVAL_INDICES], dtype=np.float32)
+        cx_n = float((lm[10].x + lm[152].x + lm[234].x + lm[454].x) * 0.25)
+        face_h_n = float(max(0.10, abs(lm[152].y - lm[10].y)))
+        # Shift center slightly upward (-0.11 * face_h_n) so full 3D cranium covers Tex's ENTIRE forehead right up to hairline!
+        cy_n = float((lm[10].y + lm[152].y) * 0.5) - face_h_n * 0.11
+        # Extend top of face oval polygon upward into hairline/crown so zero human forehead strip peeks above the skull!
+        top_lm_y = float(lm[10].y * h)
+        mid_lm_y = float(((lm[10].y + lm[152].y) * 0.5) * h)
+        for pi in range(len(oval_pts)):
+            if oval_pts[pi, 1] < mid_lm_y:
+                lift_w = max(0.0, (mid_lm_y - oval_pts[pi, 1]) / max(1.0, mid_lm_y - top_lm_y))
+                oval_pts[pi, 1] -= face_h_n * h * 0.28 * lift_w
+        # Extract 3D rotation (pitch, yaw, roll) from 4x4 facial transformation matrix
+        pitch, yaw, roll = 0.0, 0.0, 0.0
+        if res.facial_transformation_matrixes:
+            m = np.array(res.facial_transformation_matrixes[0], dtype=np.float64)
+            sy = float(np.hypot(m[0, 0], m[1, 0]))
+            if sy > 1e-6:
+                pitch = float(np.arctan2(m[2, 1], m[2, 2]))
+                yaw = float(np.arctan2(-m[2, 0], sy))
+                roll = float(np.arctan2(m[1, 0], m[0, 0]))
+            # Dampen extreme occlusion jitter while preserving natural 3D head turn!
+            pitch = float(np.clip(pitch * 0.65, -0.35, 0.35))
+            yaw = float(np.clip(yaw * 0.72, -0.45, 0.45))
+            roll = float(np.clip(roll * 0.85, -0.35, 0.35))
+
+        # Measure which side of Tex's face is brighter (auto-detect Rembrandt key light side!)
+        gray_f = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        x_mid = int(round(cx_n * w))
+        y0 = max(0, int(round((cy_n - face_h_n * 0.35) * h)))
+        y1 = min(h, int(round((cy_n + face_h_n * 0.35) * h)))
+        half_span = max(8, int(round(face_h_n * h * 0.32)))
+        l_mean = float(np.mean(gray_f[y0:y1, max(0, x_mid - half_span) : max(1, x_mid)]))
+        r_mean = float(np.mean(gray_f[y0:y1, min(w - 1, x_mid) : min(w, x_mid + half_span)]))
+        key_side_votes.append(1.0 if r_mean >= l_mean else -1.0)
+
+        raw_tracks[i] = {
+            "x": cx_n,
+            "y": cy_n,
+            "scale": face_h_n * skull_scale_mult,
+            "yaw": yaw,
+            "pitch": pitch,
+            "roll": roll,
+            "oval": oval_pts,
+            "top_y": float(lm[10].y * h),
+            "bot_y": float(lm[152].y * h),
+            "face_luma_p90": float(np.percentile(gray_f[y0:y1, max(0, x_mid - half_span) : min(w, x_mid + half_span)], 92)),
+            "face_luma_p15": float(np.percentile(gray_f[y0:y1, max(0, x_mid - half_span) : min(w, x_mid + half_span)], 15)),
+        }
+
+    valid_idxs = [i for i, t in enumerate(raw_tracks) if t is not None]
+    if not valid_idxs:
+        raise RuntimeError("FaceLandmarker detected zero faces across clip for 3D tracked skull")
+    detected_key_side = 1.0 if (sum(key_side_votes) >= 0.0) else -1.0
+
+    # Smooth linear interpolation across any occluded frames + gentle 3-tap temporal smoothing
+    interp_tracks: list[dict[str, object]] = []
+    for i in range(n_frames):
+        if raw_tracks[i] is not None:
+            interp_tracks.append(dict(raw_tracks[i]))  # type: ignore[arg-type]
+        else:
+            prev_i = max([v for v in valid_idxs if v < i], default=valid_idxs[0])
+            next_i = min([v for v in valid_idxs if v > i], default=valid_idxs[-1])
+            tp = raw_tracks[prev_i]
+            tn = raw_tracks[next_i]
+            assert tp is not None and tn is not None
+            alpha = 0.0 if next_i == prev_i else (i - prev_i) / float(next_i - prev_i)
+            d: dict[str, object] = {}
+            for k in ("x", "y", "scale", "yaw", "pitch", "roll", "top_y", "bot_y", "face_luma_p90", "face_luma_p15"):
+                d[k] = float(tp[k]) * (1.0 - alpha) + float(tn[k]) * alpha  # type: ignore[arg-type]
+            d["oval"] = (tp["oval"] * (1.0 - alpha) + tn["oval"] * alpha).astype(np.float32)  # type: ignore[operator]
+            interp_tracks.append(d)
+
+    # Light temporal smoothing on pose scalars & oval polygons for rock-solid cinema tracking
+    poses_for_blender: list[dict[str, float]] = []
+    ovals_smooth: list[np.ndarray] = []
+    for i in range(n_frames):
+        i0, i1 = max(0, i - 1), min(n_frames - 1, i + 1)
+        ws = [0.25, 0.50, 0.25] if (i0 < i < i1) else ([0.70, 0.30] if i == 0 else [0.30, 0.70])
+        idxs = [i0, i, i1] if (i0 < i < i1) else ([i, i1] if i == 0 else [i0, i])
+        p_out: dict[str, float] = {}
+        for k in ("x", "y", "scale", "yaw", "pitch", "roll"):
+            p_out[k] = sum(float(interp_tracks[j][k]) * wj for j, wj in zip(idxs, ws, strict=False))  # type: ignore[arg-type]
+        poses_for_blender.append(p_out)
+        ov_s = sum(interp_tracks[j]["oval"] * wj for j, wj in zip(idxs, ws, strict=False))  # type: ignore[operator]
+        ovals_smooth.append(ov_s.astype(np.float32))
+
+    # 2. Render 97,880-vertex 3D photogrammetry skull sequence in Blender 5.3 Cycles Metal GPU!
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="occ_cycles_skull_") as td:
+        td_p = Path(td)
+        out_dir = td_p / "skull_rgba"
+        script_p = td_p / "cycles_3d_skull.py"
+        script_p.write_text(_blender_cycles_3d_skull_script(), encoding="utf-8")
+        cfg = {
+            "glb_path": str(skull_glb),
+            "out_dir": str(out_dir),
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "poses": poses_for_blender,
+            "key_side": detected_key_side,
+            "key_energy": key_energy,
+            "fill_energy": fill_energy,
+            "ao_power": ao_power,
+            "bone_roughness": bone_roughness,
+            "samples": samples,
+        }
+        res = subprocess.run(
+            [blender_bin, "--background", "--python", str(script_p), "--", json.dumps(cfg)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if res.returncode != 0 or "CYCLES_3D_SKULL_DONE" not in (res.stdout or ""):
+            raise RuntimeError(
+                f"Blender Cycles 3D Skull failed (rc={res.returncode}):\n"
+                f"STDOUT: {(res.stdout or '')[-700:]}\nSTDERR: {(res.stderr or '')[-700:]}"
+            )
+
+        # 3. Compute dense optical flow between consecutive frames to protect Tex's real descending hand strictly ON TOP!
+        grays = [cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY) for fr in frames_rgb]
+        yy_grid = np.arange(h, dtype=np.float32)[:, None]
+        # Organic ragged horizontal peel-line noise (visceral torn-flesh edge, NOT a sterile laser line!)
+        rng = np.random.default_rng(141)
+        ragged_1d = cv2.GaussianBlur(rng.normal(0.0, 1.0, size=(1, w)).astype(np.float32), (31, 1), 7.0)[0]
+        ragged_1d = (ragged_1d / max(1e-5, float(np.std(ragged_1d)))) * 11.0  # ±11px organic irregular skin tear
+
+        tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_skull3d_noaud.mp4")
+        enc = subprocess.Popen(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{fps:.3f}",
+                "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", str(tmp_vid),
+            ],
+            stdin=subprocess.PIPE,
+        )
+        assert enc.stdin is not None
+        try:
+            for i, rgb in enumerate(frames_rgb):
+                bf = rgb.astype(np.float32) / 255.0
+                tr = interp_tracks[i]
+                oval = ovals_smooth[i]
+                top_y = float(tr["top_y"])  # type: ignore[arg-type]
+                bot_y = float(tr["bot_y"])  # type: ignore[arg-type]
+                face_h = max(30.0, bot_y - top_y)
+
+                # Monotonic descending hand-wipe progress synchronized to Tex's downward hand drag!
+                frac = i / float(max(1, n_frames - 1))
+                if frac <= wipe_start_frac:
+                    wipe_p = 0.0
+                elif frac >= wipe_end_frac:
+                    wipe_p = 1.18
+                else:
+                    u = (frac - wipe_start_frac) / max(1e-4, wipe_end_frac - wipe_start_frac)
+                    wipe_p = u * u * (3.0 - 2.0 * u) * 1.18
+
+                if wipe_p <= 0.01:
+                    enc.stdin.write(rgb.tobytes())
+                    continue
+
+                sk_bgra = cv2.imread(str(out_dir / f"skull_{i:04d}.png"), cv2.IMREAD_UNCHANGED)
+                if sk_bgra is None or sk_bgra.shape[2] < 4:
+                    enc.stdin.write(rgb.tobytes())
+                    continue
+                if sk_bgra.shape[1] != w or sk_bgra.shape[0] != h:
+                    sk_bgra = cv2.resize(sk_bgra, (w, h), interpolation=cv2.INTER_AREA)
+                sk_rgb = cv2.cvtColor(sk_bgra[..., :3], cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                sk_a = sk_bgra[..., 3].astype(np.float32) / 255.0
+
+                # Match 3D Cycles skull spatial lighting & exposure directly to Tex's REAL on-set camera light field!
+                # Extracts smooth low-frequency spatial illumination from Tex's real face so camera-left falls off into
+                # identical nocturnal shadow and camera-right matches his exact skin/hand/neck exposure (ZERO white mask pop!).
+                bf_luma = 0.299 * bf[..., 0] + 0.587 * bf[..., 1] + 0.114 * bf[..., 2]
+                if float(np.sum(sk_a > 0.20)) > 50:
+                    sk_luma = 0.299 * sk_rgb[..., 0] + 0.587 * sk_rgb[..., 1] + 0.114 * sk_rgb[..., 2]
+                    # Match real camera shallow-DOF softness so 3D skull never looks artificially sharper than the lens!
+                    sk_luma = cv2.GaussianBlur(sk_luma, (3, 3), 0.85)
+                    sk_p95 = max(0.08, float(np.percentile(sk_luma[sk_a > 0.20], 95)))
+                    sk_rel = np.clip(sk_luma / sk_p95, 0.0, 1.15)
+
+                    # Extract Tex's real spatial light field on this exact frame (low-frequency luminance across his face!)
+                    k_lf = max(31, int(round(face_h * 0.28)) | 1)
+                    real_light_field = cv2.GaussianBlur(bf_luma, (k_lf, k_lf), k_lf * 0.30)
+                    lf_hi = max(0.12, float(np.percentile(real_light_field[sk_a > 0.20], 92)))
+                    # Blend 3D Cycles shading (eye sockets/teeth/bone AO) with Tex's REAL spatial shadow-to-key field!
+                    spatial_mod = np.clip(real_light_field / lf_hi, 0.14, 1.12)
+                    # Anchor bone highlight strictly below Tex's real cheek highlight (0.86x -> natural recessed bone, never chalk!)
+                    target_hi = float(np.clip(float(tr["face_luma_p90"]) * 0.88, 0.22, 0.68))  # type: ignore[arg-type]
+                    target_lo = float(np.clip(float(tr["face_luma_p15"]) * 0.65, 0.008, 0.10))  # type: ignore[arg-type]
+                    bone_shaded = np.power(sk_rel, 1.18) * (0.42 + 0.58 * spatial_mod)
+                    sk_matched_luma = np.clip(target_lo + bone_shaded * (target_hi - target_lo), 0.0, 0.85)
+                    cam_mean = np.mean(bf[sk_a > 0.20], axis=0)
+                    cam_tint = np.clip(cam_mean / max(0.05, float(np.mean(cam_mean))), 0.84, 1.16)
+                    sk_matched = np.clip(sk_matched_luma[..., None] * cam_tint[None, None, :], 0.0, 1.0)
+                else:
+                    sk_matched = sk_rgb
+
+                # Build organic feathered full-cranium mask (extends into hairline, ZERO thick black halo ring!)
+                face_mask = np.zeros((h, w), dtype=np.float32)
+                cv2.fillConvexPoly(face_mask, cv2.convexHull(oval.astype(np.int32)), 1.0)
+                face_soft = cv2.GaussianBlur(face_mask, (21, 21), 6.5)
+                # Subtle narrow recess ONLY immediately inside the skull's own contour (eliminates AR sticker ring!)
+                sk_dil = cv2.dilate(sk_a, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+                rim_shadow = cv2.GaussianBlur(np.clip(sk_dil - sk_a, 0.0, 1.0), (15, 15), 4.0) * face_soft
+
+                # Smooth natural descending hand-wipe frontier (ZERO cartoon zig-zag black line!)
+                y_wipe_line = (top_y - face_h * 0.24) + wipe_p * (face_h * 1.32)
+                above_wipe = np.clip((y_wipe_line - yy_grid) / max(18.0, face_h * 0.12), 0.0, 1.0)
+                # Subtle organic shadow feather right under the dragging fingers (NO hard black zig-zag!)
+                crease_band = np.exp(-(((yy_grid - (y_wipe_line - 2.0)) / max(12.0, face_h * 0.07)) ** 2))
+                crease_mask = crease_band * face_soft * (0.28 if wipe_p < 1.02 else 0.0)
+
+                # REAL FOREGROUND HAND PROTECTION via optical flow downward motion (during hand wipe frames only!)
+                hand_protect = np.zeros((h, w), dtype=np.float32)
+                if 0 < i < n_frames - 1 and wipe_p < 1.08:
+                    flow = cv2.calcOpticalFlowFarneback(grays[i - 1], grays[i], None, 0.5, 2, 13, 2, 5, 1.1, 0)
+                    vy = flow[..., 1]
+                    band_near_hand = np.exp(-(((yy_grid - (y_wipe_line + face_h * 0.12)) / max(18.0, face_h * 0.30)) ** 2))
+                    bright_fg = np.clip((grays[i].astype(np.float32) / 255.0 - 0.14) / 0.22, 0.0, 1.0)
+                    down_motion = np.clip((vy - 1.8) / 4.5, 0.0, 1.0)
+                    hp = down_motion * bright_fg * band_near_hand
+                    if float(np.max(hp)) > 0.15:
+                        hand_protect = cv2.GaussianBlur(np.clip(hp * 1.6, 0.0, 1.0), (15, 15), 4.0)
+
+                wipe_eff = np.clip(above_wipe * (1.0 - hand_protect * 0.96), 0.0, 1.0)
+                # Close any tiny alpha pinhole under the zygomatic arch so bright skin doesn't poke through hollow bone!
+                sk_closed = cv2.morphologyEx(sk_a, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+                zyg_shadow = np.clip(sk_closed - sk_a, 0.0, 1.0) * face_soft * wipe_eff
+                # Softly feathered 3D skull alpha locked strictly inside extended cranium/face silhouette
+                sk_a_soft = cv2.GaussianBlur(sk_a, (7, 7), 1.8)
+                bone_a = np.clip(sk_a_soft * face_soft * wipe_eff, 0.0, 1.0)[..., None]
+                # Bleed subtle 14% of Tex's real camera sensor micro-grit into the bone so it shares identical lens texture!
+                bf_hp = (bf_luma - cv2.GaussianBlur(bf_luma, (7, 7), 1.8))[..., None]
+                sk_organic = np.clip(sk_matched + bf_hp * 0.35, 0.0, 1.0)
+                base_recessed = bf * (1.0 - (rim_shadow * wipe_eff * hollow_edge_shadow * 0.55 + zyg_shadow * 0.85)[..., None])
+                comp = base_recessed * (1.0 - bone_a) + sk_organic * bone_a
+                comp = comp * (1.0 - (crease_mask * peel_crease_darkness * (1.0 - hand_protect))[..., None])
+                comp = comp * (1.0 - hand_protect[..., None]) + bf * hand_protect[..., None]
+
+                rgb_out = np.clip(comp * 255.0 + 0.5, 0, 255).astype(np.uint8)
+                enc.stdin.write(rgb_out.tobytes())
+        finally:
+            enc.stdin.close()
+            rc = enc.wait()
+            if rc != 0:
+                raise RuntimeError(f"3D Cycles Skull FFmpeg encode failed (rc={rc})")
+
+    mux = subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(tmp_vid), "-i", str(input_mp4),
+            "-map", "0:v:0", "-map", "1:a:0?",
+            "-c:v", "copy", "-c:a", "copy", "-shortest", "-movflags", "+faststart",
+            str(output_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"3D Cycles Skull audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
+    return output_mp4
+

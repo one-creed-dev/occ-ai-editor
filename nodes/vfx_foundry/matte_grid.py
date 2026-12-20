@@ -77,6 +77,8 @@ def render_matte_grid_split(
     gutter_px: int = 6,
     right_split_ratio: float = 0.37,
     grade_bw: bool = True,
+    preserve_base_until_filled: bool = True,
+    balance_panel_exposures: bool = True,
 ) -> Path:
     """Render a pixel-locked, borderless Matte-Grid Split-Screen with razor-straight black matte gutters."""
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -145,8 +147,8 @@ def render_matte_grid_split(
                 if t_ms < p.enter_at_ms:
                     continue
                 if not active_any:
-                    # Once the matte-grid kicks in, clear background to pure #000 so gutters are razor-clean black!
-                    canvas[:] = 0
+                    if not preserve_base_until_filled or base_cap is None:
+                        canvas[:] = 0
                     active_any = True
                 rel_ms = t_ms - p.enter_at_ms
                 src_ms = p.source_in_ms + int(round(rel_ms * p.speed_factor))
@@ -161,6 +163,27 @@ def render_matte_grid_split(
                 if grade_bw:
                     looks_slog = float(np.std(tile)) < 46.0 and float(np.percentile(tile, 5)) > 16.0
                     tile = apply_bw_cinema_grade(tile, is_slog3=looks_slog, film_grain=0.010)
+                elif balance_panel_exposures:
+                    # Relative tonal harmonization BEFORE Layer 3 DI: prevents a neon storefront panel from
+                    # forcing Stage 3 to crush dark night-street panels (e.g. left stack) into pure black void!
+                    tf = tile.astype(np.float32) / 255.0
+                    lum = 0.299 * tf[..., 0] + 0.587 * tf[..., 1] + 0.114 * tf[..., 2]
+                    p50 = float(np.percentile(lum, 50))
+                    p95 = float(np.percentile(lum, 95))
+                    if p50 < 0.20 and p95 < 0.65:
+                        # Gently lift underexposed night panel midtones preserving shadow texture (filmic gamma lift)
+                        lift_gamma = float(np.clip(0.58 + (p50 / 0.20) * 0.28, 0.56, 0.88))
+                        tf = np.power(np.clip(tf, 0.0, 1.0), lift_gamma)
+                        tile = np.clip(tf * 255.0 + 0.5, 0, 255).astype(np.uint8)
+                    elif p95 > 0.82:
+                        # Gently tame overly bright neon storefront highlights so all panels harmonize cleanly
+                        tf = np.power(np.clip(tf, 0.0, 1.0), 1.18) * 0.92
+                        tile = np.clip(tf * 255.0 + 0.5, 0, 255).astype(np.uint8)
+                # Paint crisp black matte gutter strictly around this active panel so unoccupied slots stay live!
+                if preserve_base_until_filled and gutter_px > 0:
+                    gx0, gy0 = max(0, x0 - gutter_px), max(0, y0 - gutter_px)
+                    gx1, gy1 = min(w, x1 + gutter_px), min(h, y1 + gutter_px)
+                    canvas[gy0:gy1, gx0:gx1] = 0
                 canvas[y0:y1, x0:x1] = tile
 
             assert enc.stdin is not None

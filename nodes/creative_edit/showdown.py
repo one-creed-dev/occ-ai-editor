@@ -308,6 +308,7 @@ def build_l1_cinema_polish_timeline(tl: OCCTimeline) -> OCCTimeline:
         if c.clip_uid == "tl_067":
             upd["matte_tier"] = "tier2_isnet_fused"
             upd["owner_node"] = "set_matte"
+            upd["fade_out_ms"] = 360  # Smooth cross-blend into tl_006 so shadow/edge transition is invisible!
         if c.clip_uid == "tl_071" and seamless_sky_uri:
             # Upgrade Outro sky push with the same 10/10 seamless sky plate (no 40% crop seam!)
             upd["raw_uri"] = seamless_sky_uri
@@ -322,6 +323,13 @@ def build_l1_cinema_polish_timeline(tl: OCCTimeline) -> OCCTimeline:
             upd["crop_feather_px"] = 22.0
             if c.clip_uid in ("tl_057", "tl_066"):
                 upd["blend_mode"] = "screen"
+        if c.clip_uid == "tl_041":
+            # Strip DaVinci stop-and-go double-zoom & downward pan keyframes (causes top black bar & jerky zoom!)
+            upd["keyframes_scale"] = []
+            upd["keyframes_pos"] = []
+            upd["pos_x"] = 0.0
+            upd["pos_y"] = 0.0
+            upd["zoom_end_scale"] = 1.12
         if c.clip_uid == "tl_004":
             # Keep road night trees crushed into deep velvet noir matching intro mood
             upd["grade_black_floor_override"] = 0.115

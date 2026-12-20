@@ -230,6 +230,7 @@ def colorist_auto_exposure_bw_di(
     vignette_strength: float = 0.0,
     film_grain: float = 0.013,
     lock_sky_seam_floor: bool = False,
+    lock_per_shot: bool = False,
 ) -> tuple[list[np.ndarray], dict[str, Any]]:
     """REAL Stage 3 Colorist Captain (`int_color_di`) — Scene-Aware Kodak Tri-X 35mm Noir DI:
     - Evaluates EVERY frame's OWN luminance (`p05 / p50 / p92`) so bright S-Log3 B-roll (`0:18` hand tattoo) is
@@ -255,6 +256,41 @@ def colorist_auto_exposure_bw_di(
     overexposed_frame_count = 0
     max_p92_before = before["p92"]
 
+    # PERMANENT COLORIST RULE: When `lock_per_shot=True`, compute ONE locked exposure/tonal regime across the
+    # entire shot so a moving subject or panning camera can NEVER flip thresholds mid-clip (kills 0:49 exposure jump!).
+    locked_overexposed: bool | None = None
+    locked_black_cut: float | None = None
+    locked_gamma: float | None = None
+    locked_gain: float | None = None
+    locked_looks_slog: bool | None = None
+    locked_dark_rec709: bool | None = None
+    if lock_per_shot and frames_rgb:
+        step = max(1, len(frames_rgb) // 9)
+        samp = frames_rgb[::step][:9]
+        g_samps = [
+            0.14 * (fr.astype(np.float32)[..., 0] / 255.0)
+            + 0.56 * (fr.astype(np.float32)[..., 1] / 255.0)
+            + 0.30 * (fr.astype(np.float32)[..., 2] / 255.0)
+            for fr in samp
+        ]
+        s_p05 = float(np.median([np.percentile(g, 5) for g in g_samps]))
+        s_p50 = float(np.median([np.percentile(g, 50) for g in g_samps]))
+        s_p92 = float(np.median([np.percentile(g, 92) for g in g_samps]))
+        s_std = float(np.median([np.std(fr) for fr in samp]))
+        s_u8_p05 = float(np.median([np.percentile(fr, 5) for fr in samp]))
+        locked_overexposed = (s_p50 > 0.38) or (s_p92 > 0.72)
+        if locked_overexposed:
+            locked_black_cut = max(0.06, min(0.24, s_p05 * 0.85))
+            locked_gamma = 1.65 if s_p92 > 0.80 else 1.42
+            # Compute ONE constant exposure gain across the shot
+            mid_g = g_samps[len(g_samps) // 2]
+            norm_m = np.clip((mid_g - locked_black_cut) / max(0.32, 1.0 - locked_black_cut), 0.0, 1.0)
+            pulled_m = np.power(norm_m, locked_gamma)
+            locked_gain = min(0.92, target_p92 / max(0.18, float(np.percentile(pulled_m, 92))))
+        else:
+            locked_looks_slog = (s_std < 46.0) and (s_u8_p05 > 16.0)
+            locked_dark_rec709 = (not locked_looks_slog) and (s_p50 < 0.16)
+
     for fr in frames_rgb:
         f = fr.astype(np.float32) / 255.0
         # Green/blue-weighted monochrome filter dramatically deepens blue-black tattoo ink against bright skin!
@@ -263,18 +299,21 @@ def colorist_auto_exposure_bw_di(
         p50_f = float(np.percentile(gray_raw, 50))
         p92_f = float(np.percentile(gray_raw, 92))
         max_p92_before = max(max_p92_before, p92_f)
-        frame_overexposed = (p50_f > 0.36) or (p92_f > 0.68)
+        frame_overexposed = locked_overexposed if locked_overexposed is not None else ((p50_f > 0.36) or (p92_f > 0.68))
 
         if frame_overexposed:
             overexposed_frame_count += 1
             # 1. Anchor shadow floor without crushing jacket fabric texture
-            black_cut = max(0.06, min(0.24, p05_f * 0.85))
+            black_cut = locked_black_cut if locked_black_cut is not None else max(0.06, min(0.24, p05_f * 0.85))
             norm = np.clip((gray_raw - black_cut) / max(0.32, 1.0 - black_cut), 0.0, 1.0)
             # 2. Filmic exposure pull calibrated directly to keep p92 <= target_p92 (ZERO blown-out white skin!)
-            gamma_val = 1.65 if p92_f > 0.78 else 1.42
+            gamma_val = locked_gamma if locked_gamma is not None else (1.65 if p92_f > 0.78 else 1.42)
             pulled = np.power(norm, gamma_val)
-            cur_p92 = float(np.percentile(pulled, 92))
-            gain = min(0.92, target_p92 / max(0.18, cur_p92))
+            if locked_gain is not None:
+                gain = locked_gain
+            else:
+                cur_p92 = float(np.percentile(pulled, 92))
+                gain = min(0.92, target_p92 / max(0.18, cur_p92))
             gray = pulled * gain
             # Soft filmic highlight knee compressing anything above 0.62 smoothly so skin highlights retain full texture
             knee = 0.58
@@ -296,11 +335,13 @@ def colorist_auto_exposure_bw_di(
                 gray = np.clip(gray + (gray - blur) * (0.65 + 0.55 * ink_micro_contrast), 0.0, min(0.82, target_p92 + 0.10))
         else:
             # Standard nocturnal cinema grade preserving real night city backgrounds, bokeh, sky stars & intro typography!
-            looks_slog = float(np.std(fr)) < 46.0 and float(np.percentile(fr, 5)) > 16.0
-            # CRITICAL (seed_color_no_global_black_crush): On already-dark nocturnal / sky / intro-title frames
-            # (non-S-Log3 with p50 < 0.16), NEVER subtract the harsh 0.062 Rec709 black floor — that chews anti-aliased
-            # intro typography (`READY OR NOT`), erases night stars (`2:48`), and crushes real night backgrounds (`156-161s`)!
-            if not looks_slog and p50_f < 0.16:
+            looks_slog = (
+                locked_looks_slog
+                if locked_looks_slog is not None
+                else (float(np.std(fr)) < 46.0 and float(np.percentile(fr, 5)) > 16.0)
+            )
+            dark_rec709 = locked_dark_rec709 if locked_dark_rec709 is not None else ((not looks_slog) and (p50_f < 0.16))
+            if dark_rec709:
                 bw = apply_bw_cinema_grade(
                     fr,
                     is_slog3=False,
@@ -344,6 +385,7 @@ def colorist_auto_exposure_bw_di(
         "top15_black_after": after["top15_p10"],
         "ink_micro_contrast": round(ink_micro_contrast, 2),
         "vignette_strength": round(vignette_strength, 2),
+        "lock_per_shot": bool(lock_per_shot),
     }
     return out_frames, telemetry
 

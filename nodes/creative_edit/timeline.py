@@ -1706,6 +1706,23 @@ def render_timeline_segment(
 
                 if eff_matte == "rvm_person" and c.clip_uid in rvm_alpha_maps and f_i in rvm_alpha_maps[c.clip_uid]:
                     a = rvm_alpha_maps[c.clip_uid][f_i] * crop_mask * op
+                    # PERMANENT SET/MATTE RULE: When compositing an ungraded S-Log3 foreground over a darker
+                    # sky/night background (`grade_mode="none"`), anchor the lifted S-Log3 shadow pedestal cleanly
+                    # to the background black floor so the subject NEVER looks like a grey-black 2D cutout!
+                    if eff_grade != "bw_cinema_high_contrast":
+                        fg_px = a > 0.65
+                        bg_px = a < 0.15
+                        if bool(np.any(fg_px)) and bool(np.any(bg_px)):
+                            fg_luma = 0.299 * layer_f[..., 0] + 0.587 * layer_f[..., 1] + 0.114 * layer_f[..., 2]
+                            bg_luma = 0.299 * canvas[..., 0] + 0.587 * canvas[..., 1] + 0.114 * canvas[..., 2]
+                            fg_p05 = float(np.percentile(fg_luma[fg_px], 5))
+                            bg_p15 = float(np.percentile(bg_luma[bg_px], 15))
+                            fg_std = float(np.std(fg_luma[fg_px]))
+                            if fg_std < 0.22 and fg_p05 > bg_p15 + 0.035:
+                                # Match S-Log3 camera pedestal directly to background dark floor + filmic contrast
+                                ped = max(0.0, fg_p05 - bg_p15 - 0.006)
+                                layer_f = np.clip((layer_f - ped) / max(0.35, 0.78 - ped), 0.0, 1.0)
+                                layer_f = np.power(layer_f, 0.90)
                     a3 = np.clip(a, 0.0, 1.0)[..., None]
                     canvas = canvas * (1.0 - a3) + layer_f * a3
                 elif eff_matte == "chroma_green_vfx" and chroma_key_a is not None:

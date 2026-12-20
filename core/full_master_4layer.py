@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from core.config import OCCSettings
+from core.department_screening import run_all_department_screening
 from core.layer_pipeline import (
     CriticIterationAttempt,
     LineageStageArtifact,
@@ -128,16 +129,19 @@ def _stream_layer3_unified_color_di(
     stage2_vfx_mp4: Path,
     output_mp4: Path,
     audio_source_mp4: Path,
-    chunk_size: int = 48,
+    cut_frames: list[int] | None = None,
+    chunk_size: int = 96,
 ) -> tuple[Path, dict[str, Any]]:
-    """Stream the FULL 3:01 Layer 2 master through `colorist_auto_exposure_bw_di` in memory-safe 48-frame chunks!
-    Per-frame luminance analysis automatically recovers bright S-Log3 B-roll (`0:18`), balances dark night grids (`0:21`),
-    and locks dark night skies (`2:42`) strictly to `#000000` with ONE unified 35mm monochrome grain across all 3:01!
+    """Stream the FULL 3:01 Layer 2 master through `colorist_auto_exposure_bw_di` locked PER-SHOT along
+    exact timeline cut boundaries!
+    PERMANENT COLORIST RULE: Every shot interval gets ONE locked tonal/exposure regime (`lock_per_shot=True`),
+    so a single B-roll clip (like 0:49) can NEVER flip exposure mid-clip!
     """
     cap = cv2.VideoCapture(str(stage2_vfx_mp4))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    cut_set = set(cut_frames or [])
 
     tmp_v = output_mp4.with_name(f"{output_mp4.stem}_noaud.mp4")
     enc = subprocess.Popen(
@@ -153,10 +157,14 @@ def _stream_layer3_unified_color_di(
     assert enc.stdin is not None
     total_frames = 0
     overexposed_total = 0
+    shots_graded = 0
     buf: list[np.ndarray] = []
 
     def _flush(frames_buf: list[np.ndarray]) -> None:
-        nonlocal overexposed_total
+        nonlocal overexposed_total, shots_graded
+        if not frames_buf:
+            return
+        shots_graded += 1
         graded, tele = colorist_auto_exposure_bw_di(
             frames_buf,
             target_p50=0.24,
@@ -166,6 +174,7 @@ def _stream_layer3_unified_color_di(
             vignette_strength=0.0,
             film_grain=0.012,
             lock_sky_seam_floor=False,
+            lock_per_shot=True,
         )
         overexposed_total += int(tele.get("overexposed_frames", 0))
         for gfr in graded:
@@ -176,11 +185,12 @@ def _stream_layer3_unified_color_di(
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
-            buf.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-            total_frames += 1
-            if len(buf) >= chunk_size:
+            # Flush cleanly right at every real timeline cut boundary so each shot is graded as ONE locked unit!
+            if buf and (total_frames in cut_set or len(buf) >= max(chunk_size, 360)):
                 _flush(buf)
                 buf.clear()
+            buf.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            total_frames += 1
         if buf:
             _flush(buf)
             buf.clear()
@@ -207,8 +217,9 @@ def _stream_layer3_unified_color_di(
         raise RuntimeError(f"Layer 3 audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
     return output_mp4, {
         "total_frames_graded": total_frames,
+        "shots_locked_per_cut": shots_graded,
         "auto_highlight_recovered_frames": overexposed_total,
-        "black_floor_locked": True,
+        "per_shot_constant_di": True,
         "unified_35mm_grain": True,
     }
 
@@ -311,8 +322,17 @@ def run_full_301_master_4layer_rebake(
     fresh_splice_dir = work / f"fresh_splices_{int(time.time())}"
     fresh_splice_dir.mkdir(parents=True, exist_ok=True)
     splices: list[tuple[float, float, Path]] = []
+    spliced_meta: list[tuple[str, float, float]] = []
     held_back: list[str] = []
-    for shot_id in ("proof_018_tattoo", "proof_021_matte_grid", "proof_110_bullet_shatter", "proof_141_skull_peel", "proof_242_outro_sky"):
+    for shot_id in (
+        "proof_018_tattoo",
+        "proof_021_matte_grid",
+        "proof_038_homeless_split",
+        "proof_044_police_split",
+        "proof_110_bullet_shatter",
+        "proof_141_skull_peel",
+        "proof_242_outro_sky",
+    ):
         run = runs_by_id.get(shot_id)
         if not run:
             continue
@@ -325,6 +345,7 @@ def run_full_301_master_4layer_rebake(
             loc = storage.materialize_uri(stg2.video_uri, fresh_splice_dir)
             if loc.exists():
                 splices.append((run.window_start_s, run.window_end_s, loc))
+                spliced_meta.append((shot_id, run.window_start_s, run.window_end_s))
                 print(f"  [Layer 2 splice PASS] {shot_id} ({run.final_score}/10): {run.window_start_s:.2f}s-{run.window_end_s:.2f}s <- {loc.name}", flush=True)
 
     s2_mp4 = work / "full_301_layer2_vfx_ungraded.mp4"
@@ -339,13 +360,23 @@ def run_full_301_master_4layer_rebake(
     d2 = round(time.time() - t2, 1)
     print(f"[full_4layer] Layer 2 DONE in {d2}s ({l2_metrics})", flush=True)
 
-    # --- LAYER 3: UNIFIED PER-FRAME AUTO-EXPOSURE COLORIST DI ACROSS FULL 3:01! ---
+    # --- LAYER 3: UNIFIED PER-SHOT LOCKED COLORIST DI ACROSS FULL 3:01 (ZERO MID-CLIP JUMPS!) ---
     t3 = time.time()
+    fps_s2 = float(cv2.VideoCapture(str(s2_mp4)).get(cv2.CAP_PROP_FPS) or 24.0)
+    cut_frames_set: set[int] = {0}
+    for c in tl_clean.clips:
+        if c.enabled:
+            cut_frames_set.add(int(round((c.timeline_start_ms / 1000.0) * fps_s2)))
+            cut_frames_set.add(int(round((c.timeline_end_ms / 1000.0) * fps_s2)))
+    for _, s_t, e_t in spliced_meta:
+        cut_frames_set.add(int(round(s_t * fps_s2)))
+        cut_frames_set.add(int(round(e_t * fps_s2)))
     s3_mp4 = work / "full_301_layer3_color_di.mp4"
     s3_mp4, l3_metrics = _stream_layer3_unified_color_di(
         stage2_vfx_mp4=s2_mp4,
         output_mp4=s3_mp4,
         audio_source_mp4=ref_p,
+        cut_frames=sorted(cut_frames_set),
     )
     d3 = round(time.time() - t3, 1)
     print(f"[full_4layer] Layer 3 DONE in {d3}s ({l3_metrics})", flush=True)
@@ -362,6 +393,20 @@ def run_full_301_master_4layer_rebake(
     )
     d4 = round(time.time() - t4, 1)
     print(f"[full_4layer] Layer 4 DONE in {d4}s -> {s4_mp4}", flush=True)
+
+    # --- ALL-DEPARTMENT FULL-FILM SCREENING ROOM (EVERY CAPTAIN AUDITS ITS OWN WORK!) ---
+    screening = run_all_department_screening(
+        project_id=project_id,
+        master_mp4=s4_mp4,
+        timeline=tl_clean,
+        audio_source_mp4=ref_p,
+        vfx_splice_windows=spliced_meta,
+    )
+    print(
+        f"[full_4layer] All-Department Screening: passed={screening.passed} "
+        f"scores={screening.department_scores} critical={screening.critical_count} warn={screening.warn_count}",
+        flush=True,
+    )
 
     # Build 6-keyframe Hero Proof Sheet of the Full 3:01 Master (0:19 Tattoo, 0:22 Grid, 0:44 Police, 1:11 Shatter, 1:42 Skull, 2:45 Outro)!
     hero_stamps = [

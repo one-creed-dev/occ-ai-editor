@@ -717,6 +717,7 @@ key_energy = float(cfg.get("key_energy", 95.0))
 fill_energy = float(cfg.get("fill_energy", 3.5))
 ao_power = float(cfg.get("ao_power", 2.3))
 bone_roughness = float(cfg.get("bone_roughness", 0.46))
+bone_tex_path = cfg.get("bone_tex_path") or ""
 samples = int(cfg.get("samples", 24))
 
 os.makedirs(out_dir, exist_ok=True)
@@ -805,7 +806,38 @@ sk.rotation_euler = (0.0, 0.0, 0.0)
 sk.scale = (1.0, 1.0, 1.0)
 pivot = sk
 
-# Replace Khronos jade shader with PHOTOREAL AGED ANATOMICAL BONE PBR SHADER (deep AO sockets + porous bump!)
+# Save base vertex coordinates + precompute anatomical mandible jaw-articulation weights!
+# Hinge at TMJ joint behind cheekbones `(0.0, -0.020*H, -0.042*H)` so lower jaw opens smoothly in sync with Tex rapping!
+base_cos = [v.co.copy() for v in sk.data.vertices]
+jaw_hinge = Vector((0.0, -0.022 * skull_native_h, -0.040 * skull_native_h))
+jaw_weights = []
+for co in base_cos:
+    # Lower jaw & chin live strictly below mouth split (`y < -0.17 * H`) and forward of hinge
+    if co.y < -0.165 * skull_native_h and co.z > -0.08 * skull_native_h:
+        # Smooth ramp from upper-lip hinge zone down into solid lower mandible
+        wy = min(1.0, max(0.0, (-0.165 * skull_native_h - co.y) / (0.075 * skull_native_h)))
+        wz = min(1.0, max(0.0, (co.z - (-0.08 * skull_native_h)) / (0.12 * skull_native_h)))
+        jaw_weights.append(wy * wy * (3.0 - 2.0 * wy) * wz)
+    else:
+        jaw_weights.append(0.0)
+
+# Add solid matte-obsidian inner cranial cavity core inside the skull so eye sockets, nasal cavity,
+# open rapping mouth, and zygomatic hollows are 100% deep anatomical shadow (ZERO bright skin poking through!).
+bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=1.0, location=(0.0, 0.0, 0.0))
+core_obj = bpy.context.active_object
+core_obj.name = "InnerCavityCore"
+core_obj.parent = pivot
+core_obj.location = (0.0, 0.02 * skull_native_h, -0.10 * skull_native_h)
+core_obj.scale = (0.31 * skull_native_h, 0.36 * skull_native_h, 0.34 * skull_native_h)
+core_mat = bpy.data.materials.new("ObsidianCavity")
+core_mat.use_nodes = True
+core_bsdf = core_mat.node_tree.nodes.get("Principled BSDF")
+if core_bsdf:
+    core_bsdf.inputs["Base Color"].default_value = (0.008, 0.008, 0.009, 1.0)
+    core_bsdf.inputs["Roughness"].default_value = 0.96
+core_obj.data.materials.append(core_mat)
+
+# Replace Khronos jade shader with REAL PHOTOGRAPHIC MACRO BONE PBR SHADER (or procedural fallback)!
 bone_mat = bpy.data.materials.new("RealAnatomicalBone")
 bone_mat.use_nodes = True
 nt = bone_mat.node_tree
@@ -814,84 +846,81 @@ out_n = nt.nodes.new("ShaderNodeOutputMaterial")
 bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
 bsdf.inputs["Roughness"].default_value = bone_roughness
 if "Subsurface Weight" in bsdf.inputs:
-    bsdf.inputs["Subsurface Weight"].default_value = 0.08
+    bsdf.inputs["Subsurface Weight"].default_value = 0.06
 if "Specular IOR Level" in bsdf.inputs:
-    bsdf.inputs["Specular IOR Level"].default_value = 0.38
+    bsdf.inputs["Specular IOR Level"].default_value = 0.28
 
 tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+mapping = nt.nodes.new("ShaderNodeMapping")
+mapping.inputs["Scale"].default_value = (4.2, 4.2, 4.2)
+nt.links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
 
-# Ambient Occlusion node carves terrifying deep dark shadows into eye sockets, nasal cavity & teeth crevices!
 ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
 ao.samples = 16
 ao.only_local = True
-ao.inputs["Distance"].default_value = 0.055
+ao.inputs["Distance"].default_value = 0.058
 
 ao_pow = nt.nodes.new("ShaderNodeMath")
 ao_pow.operation = "POWER"
 ao_pow.inputs[1].default_value = ao_power
-
-# Multi-scale organic weathered bone noise (weathered grime + micro-pitting + cranial crack veins — ZERO smooth plastic CGI!)
-noise_macro = nt.nodes.new("ShaderNodeTexNoise")
-noise_macro.inputs["Scale"].default_value = 22.0
-noise_macro.inputs["Detail"].default_value = 12.0
-noise_macro.inputs["Roughness"].default_value = 0.78
-
-noise_pores = nt.nodes.new("ShaderNodeTexNoise")
-noise_pores.inputs["Scale"].default_value = 140.0
-noise_pores.inputs["Detail"].default_value = 14.0
-noise_pores.inputs["Roughness"].default_value = 0.85
-
-voronoi_cracks = nt.nodes.new("ShaderNodeTexVoronoi")
-voronoi_cracks.feature = "DISTANCE_TO_EDGE"
-voronoi_cracks.inputs["Scale"].default_value = 16.0
-
-ramp_cracks = nt.nodes.new("ShaderNodeValToRGB")
-ramp_cracks.color_ramp.elements[0].position = 0.0
-ramp_cracks.color_ramp.elements[0].color = (0.28, 0.25, 0.22, 1.0)
-ramp_cracks.color_ramp.elements[1].position = 0.055
-ramp_cracks.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-
-ramp_bone = nt.nodes.new("ShaderNodeValToRGB")
-ramp_bone.color_ramp.elements[0].position = 0.20
-ramp_bone.color_ramp.elements[0].color = (0.24, 0.22, 0.19, 1.0)
-ramp_bone.color_ramp.elements[1].position = 0.78
-ramp_bone.color_ramp.elements[1].color = (0.68, 0.64, 0.56, 1.0)
-
-mix_cracks = nt.nodes.new("ShaderNodeMix")
-mix_cracks.data_type = "RGBA"
-mix_cracks.blend_type = "MULTIPLY"
-mix_cracks.inputs["Factor"].default_value = 0.72
 
 mix_ao = nt.nodes.new("ShaderNodeMix")
 mix_ao.data_type = "RGBA"
 mix_ao.blend_type = "MULTIPLY"
 mix_ao.inputs["Factor"].default_value = 1.0
 
-ramp_rough = nt.nodes.new("ShaderNodeValToRGB")
-ramp_rough.color_ramp.elements[0].position = 0.2
-ramp_rough.color_ramp.elements[0].color = (max(0.55, bone_roughness), 0.0, 0.0, 1.0)
-ramp_rough.color_ramp.elements[1].position = 0.85
-ramp_rough.color_ramp.elements[1].color = (min(0.95, bone_roughness + 0.25), 0.0, 0.0, 1.0)
-
 bump = nt.nodes.new("ShaderNodeBump")
-bump.inputs["Strength"].default_value = 0.52
-bump.inputs["Distance"].default_value = 0.004
+bump.inputs["Strength"].default_value = 0.46
+bump.inputs["Distance"].default_value = 0.0035
 
-nt.links.new(tex_coord.outputs["Object"], noise_macro.inputs["Vector"])
-nt.links.new(tex_coord.outputs["Object"], noise_pores.inputs["Vector"])
-nt.links.new(tex_coord.outputs["Object"], voronoi_cracks.inputs["Vector"])
-nt.links.new(voronoi_cracks.outputs["Distance"], ramp_cracks.inputs["Fac"])
-nt.links.new(noise_macro.outputs["Fac"], ramp_bone.inputs["Fac"])
-nt.links.new(ramp_bone.outputs["Color"], mix_cracks.inputs[6])
-nt.links.new(ramp_cracks.outputs["Color"], mix_cracks.inputs[7])
-nt.links.new(ao.outputs["AO"], ao_pow.inputs[0])
-nt.links.new(mix_cracks.outputs[2], mix_ao.inputs[6])
-nt.links.new(ao_pow.outputs["Value"], mix_ao.inputs[7])
-nt.links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])
-nt.links.new(noise_macro.outputs["Fac"], ramp_rough.inputs["Fac"])
-nt.links.new(ramp_rough.outputs["Color"], bsdf.inputs["Roughness"])
-nt.links.new(noise_pores.outputs["Fac"], bump.inputs["Height"])
-nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+if bone_tex_path and os.path.exists(bone_tex_path):
+    tex_img = nt.nodes.new("ShaderNodeTexImage")
+    tex_img.projection = "BOX"
+    tex_img.projection_blend = 0.28
+    b_img = bpy.data.images.load(bone_tex_path)
+    b_img.colorspace_settings.name = "sRGB"
+    tex_img.image = b_img
+    nt.links.new(mapping.outputs["Vector"], tex_img.inputs["Vector"])
+
+    # Darken aged photographic bone slightly into nocturnal film gamut & multiply with deep AO!
+    hsv = nt.nodes.new("ShaderNodeHueSaturation")
+    hsv.inputs["Saturation"].default_value = 0.15
+    hsv.inputs["Value"].default_value = 0.72
+    nt.links.new(tex_img.outputs["Color"], hsv.inputs["Color"])
+    nt.links.new(ao.outputs["AO"], ao_pow.inputs[0])
+    nt.links.new(hsv.outputs["Color"], mix_ao.inputs[6])
+    nt.links.new(ao_pow.outputs["Value"], mix_ao.inputs[7])
+    nt.links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])
+
+    # Drive real matte bone roughness & real porous bone bump directly from the macro photo!
+    ramp_r = nt.nodes.new("ShaderNodeValToRGB")
+    ramp_r.color_ramp.elements[0].position = 0.25
+    ramp_r.color_ramp.elements[0].color = (max(0.54, bone_roughness), 0.0, 0.0, 1.0)
+    ramp_r.color_ramp.elements[1].position = 0.85
+    ramp_r.color_ramp.elements[1].color = (min(0.95, bone_roughness + 0.24), 0.0, 0.0, 1.0)
+    nt.links.new(tex_img.outputs["Color"], ramp_r.inputs["Fac"])
+    nt.links.new(ramp_r.outputs["Color"], bsdf.inputs["Roughness"])
+    nt.links.new(tex_img.outputs["Color"], bump.inputs["Height"])
+    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+else:
+    noise_macro = nt.nodes.new("ShaderNodeTexNoise")
+    noise_macro.inputs["Scale"].default_value = 22.0
+    noise_macro.inputs["Detail"].default_value = 12.0
+    noise_macro.inputs["Roughness"].default_value = 0.78
+    ramp_bone = nt.nodes.new("ShaderNodeValToRGB")
+    ramp_bone.color_ramp.elements[0].position = 0.20
+    ramp_bone.color_ramp.elements[0].color = (0.24, 0.22, 0.19, 1.0)
+    ramp_bone.color_ramp.elements[1].position = 0.78
+    ramp_bone.color_ramp.elements[1].color = (0.68, 0.64, 0.56, 1.0)
+    nt.links.new(tex_coord.outputs["Object"], noise_macro.inputs["Vector"])
+    nt.links.new(noise_macro.outputs["Fac"], ramp_bone.inputs["Fac"])
+    nt.links.new(ao.outputs["AO"], ao_pow.inputs[0])
+    nt.links.new(ramp_bone.outputs["Color"], mix_ao.inputs[6])
+    nt.links.new(ao_pow.outputs["Value"], mix_ao.inputs[7])
+    nt.links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])
+    nt.links.new(noise_macro.outputs["Fac"], bump.inputs["Height"])
+    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
 nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
 
 sk.data.materials.clear()
@@ -938,6 +967,21 @@ for i, p in enumerate(poses):
 
 for i in range(n_frames):
     scene.frame_set(i)
+    # Articulate the 3D skull mandible jaw per frame in sync with Tex's vocal rapping!
+    jaw_rad = math.radians(float(poses[i].get("jaw_deg", 0.0)))
+    if abs(jaw_rad) > 0.002:
+        ca, sa = math.cos(jaw_rad), math.sin(jaw_rad)
+        for v, bco, jw in zip(sk.data.vertices, base_cos, jaw_weights):
+            if jw > 0.001:
+                rel = bco - jaw_hinge
+                # Rotate around X axis (positive tilts chin downward/open!)
+                ny = rel.y * ca - rel.z * sa
+                nz = rel.y * sa + rel.z * ca
+                rot_co = jaw_hinge + Vector((rel.x, ny, nz))
+                v.co = bco.lerp(rot_co, jw)
+            else:
+                v.co = bco
+        sk.data.update()
     scene.render.filepath = os.path.join(out_dir, f"skull_{i:04d}.png")
     bpy.ops.render.render(write_still=True)
 
@@ -973,6 +1017,9 @@ def render_cycles_3d_tracked_skull_hand_peel(
     fill_energy: float = 3.5,
     ao_power: float = 2.3,
     bone_roughness: float = 0.46,
+    bone_tex_path: Path | None = None,
+    jaw_open_max_deg: float = 16.0,
+    subdermal_skin_bleed: float = 0.14,
     peel_crease_darkness: float = 0.78,
     hollow_edge_shadow: float = 0.86,
     samples: int = 24,
@@ -1024,6 +1071,7 @@ def render_cycles_3d_tracked_skull_hand_peel(
     fd = mp_vision.FaceLandmarker.create_from_options(
         mp_vision.FaceLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=str(face_model)),
+            output_face_blendshapes=True,
             output_facial_transformation_matrixes=True,
             num_faces=1,
             min_face_detection_confidence=0.14,
@@ -1075,6 +1123,14 @@ def render_cycles_3d_tracked_skull_hand_peel(
         r_mean = float(np.mean(gray_f[y0:y1, min(w - 1, x_mid) : min(w, x_mid + half_span)]))
         key_side_votes.append(1.0 if r_mean >= l_mean else -1.0)
 
+        # Measure jaw-open amplitude from MediaPipe jawOpen blendshape + real lip aperture (`lm[14].y - lm[13].y`)
+        jaw_bs = 0.0
+        if res.face_blendshapes:
+            jaw_bs = float(next((b.score for b in res.face_blendshapes[0] if b.category_name == "jawOpen"), 0.0))
+        lip_gap = max(0.0, float(lm[14].y - lm[13].y)) / max(0.05, face_h_n)
+        jaw_norm = float(np.clip(max(jaw_bs * 1.4, (lip_gap - 0.015) * 6.5), 0.0, 1.0))
+        jaw_deg = jaw_norm * float(jaw_open_max_deg)
+
         raw_tracks[i] = {
             "x": cx_n,
             "y": cy_n,
@@ -1082,6 +1138,7 @@ def render_cycles_3d_tracked_skull_hand_peel(
             "yaw": yaw,
             "pitch": pitch,
             "roll": roll,
+            "jaw_deg": jaw_deg,
             "oval": oval_pts,
             "top_y": float(lm[10].y * h),
             "bot_y": float(lm[152].y * h),
@@ -1107,7 +1164,7 @@ def render_cycles_3d_tracked_skull_hand_peel(
             assert tp is not None and tn is not None
             alpha = 0.0 if next_i == prev_i else (i - prev_i) / float(next_i - prev_i)
             d: dict[str, object] = {}
-            for k in ("x", "y", "scale", "yaw", "pitch", "roll", "top_y", "bot_y", "face_luma_p90", "face_luma_p15"):
+            for k in ("x", "y", "scale", "yaw", "pitch", "roll", "jaw_deg", "top_y", "bot_y", "face_luma_p90", "face_luma_p15"):
                 d[k] = float(tp[k]) * (1.0 - alpha) + float(tn[k]) * alpha  # type: ignore[arg-type]
             d["oval"] = (tp["oval"] * (1.0 - alpha) + tn["oval"] * alpha).astype(np.float32)  # type: ignore[operator]
             interp_tracks.append(d)
@@ -1120,7 +1177,7 @@ def render_cycles_3d_tracked_skull_hand_peel(
         ws = [0.25, 0.50, 0.25] if (i0 < i < i1) else ([0.70, 0.30] if i == 0 else [0.30, 0.70])
         idxs = [i0, i, i1] if (i0 < i < i1) else ([i, i1] if i == 0 else [i0, i])
         p_out: dict[str, float] = {}
-        for k in ("x", "y", "scale", "yaw", "pitch", "roll"):
+        for k in ("x", "y", "scale", "yaw", "pitch", "roll", "jaw_deg"):
             p_out[k] = sum(float(interp_tracks[j][k]) * wj for j, wj in zip(idxs, ws, strict=False))  # type: ignore[arg-type]
         poses_for_blender.append(p_out)
         ov_s = sum(interp_tracks[j]["oval"] * wj for j, wj in zip(idxs, ws, strict=False))  # type: ignore[operator]
@@ -1145,6 +1202,7 @@ def render_cycles_3d_tracked_skull_hand_peel(
             "fill_energy": fill_energy,
             "ao_power": ao_power,
             "bone_roughness": bone_roughness,
+            "bone_tex_path": str(bone_tex_path) if (bone_tex_path and bone_tex_path.exists()) else "",
             "samples": samples,
         }
         res = subprocess.run(
@@ -1273,11 +1331,17 @@ def render_cycles_3d_tracked_skull_hand_peel(
                 zyg_shadow = np.clip(sk_closed - sk_a, 0.0, 1.0) * face_soft * wipe_eff
                 # Softly feathered 3D skull alpha locked strictly inside extended cranium/face silhouette
                 sk_a_soft = cv2.GaussianBlur(sk_a, (7, 7), 1.8)
-                bone_a = np.clip(sk_a_soft * face_soft * wipe_eff, 0.0, 1.0)[..., None]
-                # Bleed subtle 14% of Tex's real camera sensor micro-grit into the bone so it shares identical lens texture!
+                bone_a_raw = np.clip(sk_a_soft * face_soft * wipe_eff, 0.0, 1.0)
+                # Organic sub-dermal skin-to-bone edge decay: subtle real skin/beard/temple contour bleeds
+                # organically over the outer perimeter so the bone reads INSIDE his head rather than as a floating mask!
+                inner_core = cv2.erode(face_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)))
+                inner_soft = cv2.GaussianBlur(inner_core, (25, 25), 8.0)
+                bleed = float(np.clip(subdermal_skin_bleed, 0.0, 0.45))
+                bone_a = np.clip(bone_a_raw * (1.0 - bleed * (1.0 - inner_soft * 0.65)), 0.0, 1.0)[..., None]
+                # Bleed subtle real camera sensor micro-grit into the bone so it shares identical lens texture!
                 bf_hp = (bf_luma - cv2.GaussianBlur(bf_luma, (7, 7), 1.8))[..., None]
                 sk_organic = np.clip(sk_matched + bf_hp * 0.35, 0.0, 1.0)
-                base_recessed = bf * (1.0 - (rim_shadow * wipe_eff * hollow_edge_shadow * 0.55 + zyg_shadow * 0.85)[..., None])
+                base_recessed = bf * (1.0 - (rim_shadow * wipe_eff * hollow_edge_shadow * 0.45 + zyg_shadow * 0.85)[..., None])
                 comp = base_recessed * (1.0 - bone_a) + sk_organic * bone_a
                 comp = comp * (1.0 - (crease_mask * peel_crease_darkness * (1.0 - hand_protect))[..., None])
                 comp = comp * (1.0 - hand_protect[..., None]) + bf * hand_protect[..., None]

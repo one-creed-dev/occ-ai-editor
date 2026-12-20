@@ -1192,6 +1192,12 @@ def render_photoreal_plate_refractive_shatter(
     scene_light_coupling: float = 0.55,
     impact_flash_boost: float = 0.48,
     recoil_px: float = 7.0,
+    plate_crop_scale: float = 1.0,
+    dof_blur_sigma: float = 1.05,
+    exit_mode: str = "hold_to_cut",  # "hold_to_cut" | "reverse_heal"
+    hold_before_heal_s: float = 1.65,
+    heal_dur_s: float = 0.55,
+    behind_glass_shards: int = 28,
     seed: int = 110,
 ) -> Path:
     """Hollywood Photoreal Practical Glass Plate Optical Refraction Engine (UNGRADED Layer 2 VFX).
@@ -1226,30 +1232,30 @@ def render_photoreal_plate_refractive_shatter(
     plate_bgr = cv2.imread(str(glass_plate_path), cv2.IMREAD_COLOR)
     if plate_bgr is None:
         raise FileNotFoundError(f"Could not read glass plate: {glass_plate_path}")
-    # Slight scale/framing shift (1.16x) so bullet craters frame Tex's face dynamically without burying his eyes in white frost!
     ph0, pw0 = plate_bgr.shape[:2]
-    crop_w = int(round(pw0 / 1.16))
-    crop_h = int(round(ph0 / 1.16))
+    crop_sc = max(1.0, float(plate_crop_scale))
+    crop_w = int(round(pw0 / crop_sc))
+    crop_h = int(round(ph0 / crop_sc))
     cx0 = (pw0 - crop_w) // 2
-    cy0 = int(round((ph0 - crop_h) * 0.44))
+    cy0 = int(round((ph0 - crop_h) * 0.48))
     plate_crop = plate_bgr[cy0 : cy0 + crop_h, cx0 : cx0 + crop_w]
     plate_gray = cv2.cvtColor(cv2.resize(plate_crop, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    # Subtract sensor floor so unbroken glass panes stay 100.0% optically clear!
     p15 = float(np.percentile(plate_gray, 15))
-    crack_spec_sharp = np.clip((plate_gray - (p15 + 0.045)) / max(0.25, 1.0 - (p15 + 0.045)), 0.0, 1.0)
-    # CRITICAL CINEMATOGRAPHY: A glass pane 1-2ft in front of the camera lens sits slightly in foreground shallow-DOF!
-    # Never render razor-sharp vector cracks sharper than the live camera footage — apply realistic optical foreground DOF!
-    crack_spec = cv2.GaussianBlur(crack_spec_sharp, (5, 5), 1.45)
-    crack_spec = np.power(np.clip(crack_spec, 0.0, 1.0), 1.12)
+    crack_spec_sharp = np.clip((plate_gray - (p15 + 0.04)) / max(0.25, 1.0 - (p15 + 0.04)), 0.0, 1.0)
+    if dof_blur_sigma > 0.2:
+        k_dof = max(3, int(round(dof_blur_sigma * 3.2)) | 1)
+        crack_spec = cv2.GaussianBlur(crack_spec_sharp, (k_dof, k_dof), dof_blur_sigma)
+    else:
+        crack_spec = crack_spec_sharp.copy()
+    crack_spec = np.power(np.clip(crack_spec, 0.0, 1.0), 1.04)
 
-    # Impact centers remapped cleanly to the 1.16x cropped practical glass plate
     def _remap_uv(u0: float, v0: float) -> tuple[float, float]:
         return (
             float(np.clip((u0 * pw0 - cx0) / max(1.0, crop_w), 0.05, 0.95)),
             float(np.clip((v0 * ph0 - cy0) / max(1.0, crop_h), 0.05, 0.95)),
         )
 
-    uvs = impact_uvs or [_remap_uv(0.432, 0.352), _remap_uv(0.598, 0.502), _remap_uv(0.398, 0.695)]
+    uvs = impact_uvs or [_remap_uv(0.588, 0.326), _remap_uv(0.495, 0.502), _remap_uv(0.627, 0.598)]
     hit_frames = [max(0, min(n_frames - 1, int(round(t * fps)))) for t in impact_times_rel_s]
 
     yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
@@ -1260,7 +1266,6 @@ def render_photoreal_plate_refractive_shatter(
     shard_islands = (1 - crack_closed).astype(np.uint8)
     num_labels, labels = cv2.connectedComponents(shard_islands, connectivity=4)
 
-    # Assign every real irregular shard polygon a coherent physical Snell's Law refraction offset `(dx, dy)`
     rng = np.random.default_rng(seed)
     dists = [
         np.hypot((xx - u * w) / float(w), (yy - v * h) / float(w))
@@ -1269,23 +1274,86 @@ def render_photoreal_plate_refractive_shatter(
     dist_stack = np.stack(dists, axis=0)
     nearest_imp = np.argmin(dist_stack, axis=0)
 
-    # Open-air bullet holes (strictly inside the 3 punched perforations -> ZERO refraction!)
+    # Open-air bullet holes (strictly inside the 3 compact perforations -> ZERO refraction!)
+    # Plus subtle conoidal crater frost damping so bullet entries look like dark punctured glass, NOT white clipart stickers!
     hole_mask = np.zeros((h, w), dtype=np.float32)
+    crater_damp = np.ones((h, w), dtype=np.float32)
     for u, v in uvs:
         r_hole = np.hypot(xx - u * w, yy - v * h)
-        hole_mask = np.maximum(hole_mask, np.clip((w * 0.028 - r_hole) / 4.0, 0.0, 1.0))
+        hole_mask = np.maximum(hole_mask, np.clip((w * 0.015 - r_hole) / 3.0, 0.0, 1.0))
+        crater_damp *= 1.0 - 0.58 * np.exp(-((r_hole / (w * 0.030)) ** 2))
+    crack_spec = crack_spec * crater_damp
 
-    # Pre-generate kinetic ballistic glass-dust & micro-splinter particles bursting outward from each bullet impact!
-    burst_particles: list[tuple[int, float, float, float, float, float, float]] = []
+    # TRUE POLAR-WEDGE PRISM SEGMENTATION:
+    # Even when high-velocity radial hairline cracks on a real glass plate don't form closed polygon loops,
+    # each angular wedge between consecutive real radial cracks tilts independently -> genuine Snell's Law
+    # image splitting across EVERY crack line over Tex's face and background streetlights!
+    wedge_dx = np.zeros((h, w), dtype=np.float32)
+    wedge_dy = np.zeros((h, w), dtype=np.float32)
     for k, (u, v) in enumerate(uvs):
-        for _ in range(38):
-            ang = float(rng.uniform(0.0, 2.0 * math.pi))
-            spd = float(rng.uniform(18.0, 82.0))
-            vx = math.cos(ang) * spd
-            vy = math.sin(ang) * spd - float(rng.uniform(4.0, 18.0))
-            sz = float(rng.uniform(1.6, 5.2))
-            br = float(rng.uniform(0.35, 0.85))
-            burst_particles.append((k, u * w, v * h, vx, vy, sz, br))
+        ux, uy = u * w, v * h
+        # Detect the real radial fracture spoke angles directly from the photographic plate!
+        n_bins = 180
+        ang_grid = np.linspace(-math.pi, math.pi, n_bins, endpoint=False)
+        spoke_scores = np.zeros(n_bins, dtype=np.float32)
+        for rad_px in np.linspace(w * 0.025, w * 0.22, 16):
+            sx = np.clip(np.round(ux + np.cos(ang_grid) * rad_px).astype(np.int32), 0, w - 1)
+            sy = np.clip(np.round(uy + np.sin(ang_grid) * rad_px).astype(np.int32), 0, h - 1)
+            spoke_scores += crack_spec_sharp[sy, sx]
+        # Pick local angular peaks separated by >= 14 deg so boundaries lock onto real cracks!
+        spoke_angles: list[float] = []
+        order_bins = np.argsort(-spoke_scores)
+        for bi in order_bins:
+            if spoke_scores[bi] < 0.25 and len(spoke_angles) >= 8:
+                break
+            a_cand = float(ang_grid[bi])
+            if all(abs(((a_cand - a_ex + math.pi) % (2 * math.pi)) - math.pi) > math.radians(16.0) for a_ex in spoke_angles):
+                spoke_angles.append(a_cand)
+            if len(spoke_angles) >= 14:
+                break
+        if len(spoke_angles) < 6:
+            spoke_angles = [(-math.pi + 2 * math.pi * j / 10.0) for j in range(10)]
+        spoke_angles.sort()
+
+        terr_k = nearest_imp == k
+        theta_map = np.arctan2(yy - uy, xx - ux)
+        r_map = np.hypot(xx - ux, yy - uy) / float(w)
+        sector_id = np.searchsorted(np.array(spoke_angles, dtype=np.float32), theta_map) % len(spoke_angles)
+        # Distinct Snell's Law prism vector per real angular glass wedge!
+        n_sec = len(spoke_angles)
+        sec_dx = np.zeros(n_sec, dtype=np.float32)
+        sec_dy = np.zeros(n_sec, dtype=np.float32)
+        for si in range(n_sec):
+            a_mid = spoke_angles[si] + 0.22
+            # Alternate inward/outward & tangential prism tilt so adjacent shards visibly shear across every crack!
+            tilt_ang = a_mid + (math.pi * 0.42 if (si % 2 == 0) else -math.pi * 0.38) + float(rng.uniform(-0.35, 0.35))
+            mag_s = refract_px * float(rng.uniform(0.75, 1.45))
+            sec_dx[si] = math.cos(tilt_ang) * mag_s
+            sec_dy[si] = math.sin(tilt_ang) * mag_s
+        falloff_k = 1.0 / (1.0 + (r_map / 0.28) ** 1.15)
+        wedge_dx = np.where(terr_k, sec_dx[sector_id] * falloff_k, wedge_dx)
+        wedge_dy = np.where(terr_k, sec_dy[sector_id] * falloff_k, wedge_dy)
+
+    # TRUE DEPTH-LAYERED BEHIND-GLASS GRAVITY SHARDS:
+    # Positioned strictly BETWEEN the shattered glass pane and Tex (receding subtly into depth -Z and falling
+    # downward with real 9.8 m/s^2 gravity — NEVER floating in camera foreground!).
+    gravity_shards: list[dict[str, Any]] = []
+    for k, (u, v) in enumerate(uvs):
+        for _ in range(max(4, behind_glass_shards // max(1, len(uvs)))):
+            ang = float(rng.uniform(-math.pi * 0.85, math.pi * 0.85))
+            # Realistic lateral spread + slight upward pop before gravity pulls downward
+            vx = math.cos(ang) * float(rng.uniform(35.0, 165.0))
+            vy = math.sin(ang) * float(rng.uniform(20.0, 95.0)) - float(rng.uniform(15.0, 65.0))
+            vz_recede = float(rng.uniform(0.28, 0.72))  # Moves away from glass pane toward Tex -> shrinks naturally!
+            spin_rps = float(rng.uniform(-4.5, 4.5))
+            # Irregular sharp triangular glass chip polygon (in pixels)
+            r_sz = float(rng.uniform(3.5, 10.5))
+            poly_ang = sorted([float(rng.uniform(0, 2 * math.pi)) for _ in range(3)])
+            poly = np.array([[math.cos(a) * r_sz * rng.uniform(0.6, 1.3), math.sin(a) * r_sz * rng.uniform(0.6, 1.3)] for a in poly_ang], dtype=np.float32)
+            gravity_shards.append({
+                "k": k, "x0": u * w, "y0": v * h, "vx": vx, "vy": vy, "vz": vz_recede,
+                "spin": spin_rps, "poly": poly, "phase": float(rng.uniform(0, 6.28)),
+            })
 
     # Build per-shard coherent prism refraction lookup tables
     shard_dx = np.zeros(num_labels, dtype=np.float32)
@@ -1311,14 +1379,15 @@ def render_photoreal_plate_refractive_shatter(
         shard_dx[lid] = math.cos(ang) * mag
         shard_dy[lid] = math.sin(ang) * mag
 
-    dx_full = shard_dx[labels]
-    dy_full = shard_dy[labels]
+    dx_full = shard_dx[labels] + wedge_dx
+    dy_full = shard_dy[labels] + wedge_dy
     gx_c = cv2.Sobel(crack_spec, cv2.CV_32F, 1, 0, ksize=3)
     gy_c = cv2.Sobel(crack_spec, cv2.CV_32F, 0, 1, ksize=3)
     dx_full = (dx_full + gx_c * (refract_px * 0.55)) * (1.0 - hole_mask)
     dy_full = (dy_full + gy_c * (refract_px * 0.55)) * (1.0 - hole_mask)
-    dx_full = cv2.GaussianBlur(dx_full, (3, 3), 0.7)
-    dy_full = cv2.GaussianBlur(dy_full, (3, 3), 0.7)
+    # Keep prism seams razor-sharp across cracks (only tiny 1px AA blur!)
+    dx_full = cv2.GaussianBlur(dx_full, (3, 3), 0.45)
+    dy_full = cv2.GaussianBlur(dy_full, (3, 3), 0.45)
 
     terr_masks: list[np.ndarray] = []
     for k in range(len(uvs)):
@@ -1348,9 +1417,23 @@ def render_photoreal_plate_refractive_shatter(
         stdin=subprocess.PIPE,
     )
     assert enc.stdin is not None
+    heal_start_f = max(hit_frames) + int(round(hold_before_heal_s * fps))
+    heal_frames = max(4, int(round(heal_dur_s * fps)))
+    g_px_s2 = 640.0  # Real downward gravity in 720p pixels/sec^2
+
     try:
         for fi, rgb in enumerate(raw_frames):
             bf = rgb.astype(np.float32) / 255.0
+
+            # Compute reverse-heal multiplier `heal_scale` in [0..1] when `exit_mode == "reverse_heal"`
+            heal_prog = 0.0
+            if exit_mode == "reverse_heal" and fi >= heal_start_f:
+                heal_prog = min(1.0, (fi - heal_start_f) / float(heal_frames))
+                # Smooth S-curve heal pulling fractures cleanly back into bullet entry points -> 0.00px frame-lock exit!
+                heal_prog = heal_prog * heal_prog * (3.0 - 2.0 * heal_prog)
+                if heal_prog >= 0.999:
+                    enc.stdin.write(rgb.tobytes())
+                    continue
 
             active_mask = np.zeros((h, w), dtype=np.float32)
             flash_field = np.zeros((h, w), dtype=np.float32)
@@ -1360,14 +1443,16 @@ def render_photoreal_plate_refractive_shatter(
                 if fi < hf:
                     continue
                 dt = fi - hf
-                # Organic 4-frame supersonic crack propagation wave radiating outward from bullet hole!
                 wave_r = 0.14 + dt * 0.28
+                if heal_prog > 0.0:
+                    # Reverse-shatter heal: radial cracks smoothly zip backward toward the bullet craters!
+                    wave_r = max(0.0, (1.0 - heal_prog) * 1.15)
                 wave_m = np.clip((wave_r - dists[k % len(dists)]) / 0.12, 0.0, 1.0)
                 active_mask = np.maximum(active_mask, terr_masks[k % len(terr_masks)] * wave_m)
-                if dt <= 3:
+                if dt <= 3 and heal_prog <= 0.0:
                     dec = 0.50 ** dt
                     flash_field = np.maximum(flash_field, np.exp(-(dists[k % len(dists)] / 0.24) ** 2) * dec)
-                if dt <= 5:
+                if dt <= 5 and heal_prog <= 0.0:
                     amp = recoil_px * (0.58 ** dt)
                     shake_x += math.sin(dt * 2.9 + k * 1.7) * amp
                     shake_y += math.cos(dt * 3.3 + k * 2.1) * amp
@@ -1376,64 +1461,80 @@ def render_photoreal_plate_refractive_shatter(
                 enc.stdin.write(rgb.tobytes())
                 continue
 
-            if fi >= max(hit_frames) + 4:
+            if heal_prog <= 0.0 and fi >= max(hit_frames) + 4:
                 active_mask[:] = 1.0
-            else:
+            elif heal_prog <= 0.0:
                 active_mask = np.clip(active_mask * 1.25, 0.0, 1.0)
+            else:
+                active_mask = np.clip(active_mask * (1.0 - heal_prog * 0.35), 0.0, 1.0)
 
-            # Shift glass maps slightly with camera parallax + impact shockwave so glass feels physically mounted in 3D space!
-            gx_shift = cam_drift_x[fi] + shake_x * 0.65
-            gy_shift = cam_drift_y[fi] + shake_y * 0.65
+            gx_shift = (cam_drift_x[fi] + shake_x * 0.65) * (1.0 - heal_prog)
+            gy_shift = (cam_drift_y[fi] + shake_y * 0.65) * (1.0 - heal_prog)
             M_glass = np.float32([[1.0, 0.0, gx_shift], [0.0, 1.0, gy_shift]])
             dx_sh = cv2.warpAffine(dx_full, M_glass, (w, h), borderMode=cv2.BORDER_REFLECT_101)
             dy_sh = cv2.warpAffine(dy_full, M_glass, (w, h), borderMode=cv2.BORDER_REFLECT_101)
             cr_sh = cv2.warpAffine(crack_spec, M_glass, (w, h), borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
             am_sh = cv2.warpAffine(active_mask, M_glass, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
-            # 1. TRUE OPTICAL REFRACTION (`cv2.remap`) bending Tex's real untouched pixels per irregular glass shard!
+            # 1. COMPOSITE BEHIND-GLASS GRAVITY-FALLING SHARDS STRICTLY *BEFORE* GLASS REFRACTION!
+            # Physically places falling glass chips BETWEEN the shattered pane and Tex (receding + falling under gravity)!
+            scene_with_behind_shards = bf.copy()
+            bf_luma0 = 0.299 * bf[..., 0] + 0.587 * bf[..., 1] + 0.114 * bf[..., 2]
+            loc_lit0 = cv2.GaussianBlur(bf_luma0, (41, 41), 14.0)
+            shard_spec = np.zeros((h, w), dtype=np.float32)
+            shard_dark = np.zeros((h, w), dtype=np.float32)
+            for sh in gravity_shards:
+                hf = hit_frames[sh["k"] % len(hit_frames)]
+                if fi < hf:
+                    continue
+                if heal_prog > 0.0:
+                    # Reverse gravity pulls shards smoothly back up into their bullet entry points!
+                    t_s = max(0.0, (1.0 - heal_prog) * 0.62)
+                else:
+                    t_s = (fi - hf) / max(1.0, fps)
+                if t_s > 1.35:
+                    continue
+                # True ballistic parabola + depth recession (`1 / (1 + vz * t)`) away from camera toward Tex!
+                depth_sc = 1.0 / (1.0 + sh["vz"] * t_s)
+                cx_p = sh["x0"] + sh["vx"] * t_s * depth_sc + gx_shift
+                cy_p = sh["y0"] + (sh["vy"] * t_s + 0.5 * g_px_s2 * t_s * t_s) * depth_sc + gy_shift
+                if cx_p < -20 or cx_p > w + 20 or cy_p < -20 or cy_p > h + 20:
+                    continue
+                ang = sh["phase"] + sh["spin"] * t_s * 2.0 * math.pi
+                ca, sa = math.cos(ang), math.sin(ang)
+                rot_m = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
+                pts_2d = (sh["poly"] * depth_sc) @ rot_m.T + np.array([cx_p, cy_p], dtype=np.float32)
+                pts_i = np.round(pts_2d).astype(np.int32)
+                # Specular glint flashes naturally as the glass chip tumbles past the streetlight angle!
+                glint = float(0.18 + 0.72 * (abs(math.sin(ang * 1.5)) ** 2.6)) * min(1.0, depth_sc * 1.15)
+                cv2.fillConvexPoly(shard_dark, pts_i, 0.22 * depth_sc)
+                cv2.polylines(shard_spec, [pts_i], True, glint, thickness=1, lineType=cv2.LINE_AA)
+                if glint > 0.45:
+                    cv2.fillConvexPoly(shard_spec, pts_i, glint * 0.45)
+
+            if float(np.max(shard_spec)) > 0.01:
+                shard_spec = cv2.GaussianBlur(shard_spec, (3, 3), 0.75)
+                sh_lit = np.clip(shard_spec * (0.25 + 1.15 * loc_lit0), 0.0, 0.80)[..., None]
+                scene_with_behind_shards = scene_with_behind_shards * (1.0 - shard_dark[..., None])
+                scene_with_behind_shards = 1.0 - (1.0 - scene_with_behind_shards) * (1.0 - sh_lit)
+
+            # 2. TRUE OPTICAL REFRACTION (`cv2.remap`) bending BOTH Tex AND the behind-glass falling shards!
             map_x = np.clip(xx + dx_sh * am_sh + shake_x, 0.0, w - 1.0).astype(np.float32)
             map_y = np.clip(yy + dy_sh * am_sh + shake_y, 0.0, h - 1.0).astype(np.float32)
-            refracted = cv2.remap(bf, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+            refracted = cv2.remap(scene_with_behind_shards, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
-            # 2. Strong real on-set nocturnal light coupling: glass cracks gleam ONLY where scene light / streetlight hits them!
+            # 3. Nocturnal scene-light coupling on the shattered glass cracks (delicate silver glints ONLY where light hits!)
             scene_luma = 0.299 * refracted[..., 0] + 0.587 * refracted[..., 1] + 0.114 * refracted[..., 2]
             local_light = cv2.GaussianBlur(scene_luma, (61, 61), 22.0)
-            light_mod = (1.0 - scene_light_coupling) * 0.35 + scene_light_coupling * np.clip(local_light * 2.8 + 0.08, 0.08, 1.35)
+            light_mod = (1.0 - scene_light_coupling) * 0.32 + scene_light_coupling * np.clip(local_light * 2.8 + 0.10, 0.10, 1.35)
 
             crack_act = cr_sh * am_sh
-            # Subtle dark physical bevel shadow immediately next to thick glass fractures
-            crack_shadow = np.clip(cv2.GaussianBlur(crack_act, (7, 7), 1.8) - crack_act * 0.65, 0.0, 1.0)
-            comp = refracted * (1.0 - crack_shadow[..., None] * 0.38)
-            # Screen-blend scene-lit soft foreground-DOF glass bevels + gentle optical halation (NEVER pasted white lines!)
+            crack_shadow = np.clip(cv2.GaussianBlur(crack_act, (5, 5), 1.4) - crack_act * 0.65, 0.0, 1.0)
+            comp = refracted * (1.0 - crack_shadow[..., None] * 0.34)
             spec_core = crack_act * (crack_specular_gain * light_mod + flash_field * impact_flash_boost)
-            spec_halo = cv2.GaussianBlur(spec_core, (15, 15), 4.5) * 0.25
+            spec_halo = cv2.GaussianBlur(spec_core, (13, 13), 3.8) * 0.20
             spec_layer = np.clip(spec_core + spec_halo, 0.0, 0.78)[..., None]
             comp = 1.0 - (1.0 - comp) * (1.0 - spec_layer)
-
-            # 3. Kinetic motion-blurred ballistic glass dust & micro-splinters spraying from each bullet impact!
-            dust_layer = np.zeros((h, w), dtype=np.float32)
-            for k, px0, py0, vx, vy, sz, br in burst_particles:
-                hf = hit_frames[k % len(hit_frames)]
-                dt = fi - hf
-                if 0 <= dt <= 10:
-                    t_s = dt / 2.2
-                    x_cur = px0 + vx * t_s + gx_shift
-                    y_cur = py0 + vy * t_s + 7.5 * t_s * t_s + gy_shift
-                    x_prev = px0 + vx * max(0.0, t_s - 0.32) + gx_shift
-                    y_prev = py0 + vy * max(0.0, t_s - 0.32) + 7.5 * max(0.0, t_s - 0.32) ** 2 + gy_shift
-                    fade = max(0.0, 1.0 - dt / 11.0) * br
-                    cv2.line(
-                        dust_layer,
-                        (int(round(x_prev)), int(round(y_prev))),
-                        (int(round(x_cur)), int(round(y_cur))),
-                        float(fade),
-                        thickness=max(1, int(round(sz * 0.7))),
-                        lineType=cv2.LINE_AA,
-                    )
-            if float(np.max(dust_layer)) > 0.01:
-                dust_soft = cv2.GaussianBlur(dust_layer, (5, 5), 1.2)
-                d_mod = np.clip(dust_soft * (0.35 + 0.85 * light_mod), 0.0, 0.85)[..., None]
-                comp = 1.0 - (1.0 - comp) * (1.0 - d_mod)
 
             rgb_out = np.clip(comp * 255.0 + 0.5, 0, 255).astype(np.uint8)
             enc.stdin.write(rgb_out.tobytes())

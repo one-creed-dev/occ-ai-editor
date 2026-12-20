@@ -291,37 +291,49 @@ def _build_voronoi_curved_lens_fracture(
     crack_bright_h = np.clip(seam_mask * seam_var * (0.42 + 0.58 * np.clip(light_catch + 0.35, 0.0, 1.0)), 0.0, 1.0)
     crack_dark_h = np.clip(seam_mask * np.clip(-light_catch, 0.0, 1.0) * 0.72, 0.0, 0.75)
 
-    # Irregular jagged conchoidal crushed-glass core polygon (NOT a circular glow!)
+    # Physically accurate dense micro-Voronoi pulverized safety-glass impact core (ZERO chalky white polygons or vector rays!)
     hole_core = np.zeros((h, w), dtype=np.float32)
     crush_spec = np.zeros((h, w), dtype=np.float32)
-    n_poly = int(rng.integers(7, 11))
+    # Small irregular dark bullet-entry void (real 9mm/.38 entry hole in tempered lens glass: ~9-14px!)
+    n_poly = int(rng.integers(9, 14))
     poly_pts = []
-    outer_pts = []
-    base_r = max(7.0, w * 0.0085 * impact_scale)
+    base_r = max(7.5, w * 0.0085 * impact_scale)
     for k in range(n_poly):
-        a = k * (2.0 * math.pi / n_poly) + float(rng.uniform(-0.22, 0.22))
-        rk = base_r * float(rng.uniform(0.55, 1.45))
+        a = k * (2.0 * math.pi / n_poly) + float(rng.uniform(-0.25, 0.25))
+        rk = base_r * float(rng.uniform(0.55, 1.35))
         poly_pts.append([int(round(ix + math.cos(a) * rk)), int(round(iy + math.sin(a) * rk))])
-        rk2 = rk * float(rng.uniform(1.45, 2.25))
-        outer_pts.append([int(round(ix + math.cos(a) * rk2)), int(round(iy + math.sin(a) * rk2))])
     cv2.fillPoly(hole_core, [np.array(poly_pts, dtype=np.int32)], 1.0)
-    hole_core = cv2.GaussianBlur(hole_core, (3, 3), 0.8)
-    # Crisp jagged crushed-glass rim ONLY right around the jagged chip (no giant fuzzy sun halo!)
-    cv2.polylines(crush_spec, [np.array(poly_pts, dtype=np.int32)], True, 0.85, 2, cv2.LINE_AA)
-    cv2.polylines(crush_spec, [np.array(outer_pts, dtype=np.int32)], True, 0.45, 1, cv2.LINE_AA)
+    hole_core = cv2.GaussianBlur(hole_core, (3, 3), 0.7)
 
-    # True per-Voronoi-shard 3D rigid-body tilted refraction vectors!
+    # Dense pulverized micro-granule crushed glass collar around the entry void (organic crystalline noise, NOT drawn shapes!)
+    yy_f, xx_f = np.ogrid[:h, :w]
+    r_imp_full = np.hypot(xx_f - ix, yy_f - iy).astype(np.float32)
+    ang_full = np.arctan2(yy_f - iy, xx_f - ix).astype(np.float32)
+    aniso_full = 1.0 + 0.38 * np.cos(ang_full - stress_axis) + 0.20 * np.sin(3.0 * ang_full + seed)
+    collar_r = base_r * 3.1 * aniso_full
+    collar_mask = np.clip(1.0 - np.abs(r_imp_full - base_r * 1.45) / np.maximum(6.0, collar_r * 0.55), 0.0, 1.0)
+    collar_mask = np.where(r_imp_full < base_r * 0.85, 0.0, collar_mask)
+    crystal = rng.uniform(0.0, 1.0, size=(h // 2, w // 2)).astype(np.float32)
+    crystal = (crystal > 0.72).astype(np.float32) * rng.uniform(0.4, 1.0, size=(h // 2, w // 2)).astype(np.float32)
+    crystal = cv2.resize(crystal, (w, h), interpolation=cv2.INTER_NEAREST)
+    crush_spec = np.clip(collar_mask * crystal * 0.85, 0.0, 0.90)
+
+    # True per-Voronoi-shard 3D rigid-body tilted refraction vectors (stronger near craters so face splits convincingly!)
     k_cells = len(pts_x)
     cell_dx = rng.uniform(-1.0, 1.0, size=k_cells).astype(np.float32)
     cell_dy = rng.uniform(-1.0, 1.0, size=k_cells).astype(np.float32)
-    # Stronger refraction near impact, subtle optical shift on big outer plates (keeps face distorted & readable!)
-    refract_env = np.clip(1.0 - (dist_imp / np.maximum(50.0, max_reach * 1.15)) ** 1.1, 0.0, 1.0)
+    refract_env = np.clip(1.0 - (dist_imp / np.maximum(65.0, max_reach * 1.25)) ** 1.05, 0.0, 1.0)
     dx_h = cell_dx[nearest_id] * refract_env
     dy_h = cell_dy[nearest_id] * refract_env
 
-    # Upsample cleanly to full video resolution
-    crack_bright = np.clip(cv2.resize(crack_bright_h, (w, h), interpolation=cv2.INTER_LINEAR) + crush_spec * 0.72, 0.0, 1.0)
-    crack_dark = cv2.resize(crack_dark_h, (w, h), interpolation=cv2.INTER_LINEAR)
+    # Razor-thin physically delicate fracture seams (0.8-1.5px!) modulated downstream by real scene luminance!
+    crack_bright = np.clip(
+        cv2.resize(crack_bright_h, (w, h), interpolation=cv2.INTER_LINEAR) * 0.82
+        + crush_spec * 0.65,
+        0.0,
+        1.0,
+    )
+    crack_dark = np.clip(cv2.resize(crack_dark_h, (w, h), interpolation=cv2.INTER_LINEAR) * 1.10, 0.0, 0.88)
     dx_map = cv2.resize(dx_h, (w, h), interpolation=cv2.INTER_LINEAR)
     dy_map = cv2.resize(dy_h, (w, h), interpolation=cv2.INTER_LINEAR)
     return crack_bright, crack_dark, hole_core, dx_map, dy_map
@@ -483,10 +495,13 @@ def render_3d_refractive_lens_shatter(
                 refracted = cv2.remap(rgb, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 comp_f = refracted.astype(np.float32) / 255.0
 
-                # 3. Conchoidal jagged bullet void + real glass thickness dark-edge shadow + razor-sharp directional specular glints!
-                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.90)
-                comp_f = comp_f * (1.0 - acc_crack_d[..., None] * 0.65)
-                glass_spec = np.clip(acc_crack_b * 0.84, 0.0, 1.0)[..., None]
+                # 3. PHYSICALLY SCENE-LIT GLASS FRACTURE: Cracks catch specular light proportional to LOCAL SCENE LUMINANCE!
+                #    Over pitch-black night shadow, glass cracks stay dark & subtle; over lit face/hood/streetlight, they glint sharply!
+                scene_luma = cv2.GaussianBlur(comp_f.mean(axis=-1), (51, 51), 16.0)
+                light_mod = np.clip(0.16 + scene_luma * 2.25, 0.16, 1.0)
+                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.92)
+                comp_f = comp_f * (1.0 - acc_crack_d[..., None] * 0.72)
+                glass_spec = np.clip(acc_crack_b * light_mod * 0.78, 0.0, 0.88)[..., None]
                 comp_f = 1.0 - (1.0 - comp_f) * (1.0 - glass_spec)
 
                 # 4. Composite Blender 5.3 Cycles 3D Fresnel flying glass splinters ON TOP (shallow cinema DOF!)

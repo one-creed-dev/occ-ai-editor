@@ -77,6 +77,7 @@ export const NODE_WORKSPACES: {
 interface NodeCaptainHubProps {
   activeNode: NodeWorkspaceId;
   onSelectNode: (node: NodeWorkspaceId) => void;
+  hideTopNav?: boolean;
   projects: ProjectHead[];
   selectedProjectId: string | null;
   onSelectProject: (pid: string) => Promise<void>;
@@ -181,6 +182,7 @@ function CaptainRulesPanel({
 export function NodeCaptainHub({
   activeNode,
   onSelectNode,
+  hideTopNav = false,
   projects,
   selectedProjectId,
   onSelectProject,
@@ -335,7 +337,8 @@ export function NodeCaptainHub({
 
   return (
     <div className="space-y-5">
-      {/* 9-CAPTAIN DEDICATED TAB STRIP + ACTIVE REEL SWITCHER */}
+      {/* 9-CAPTAIN DEDICATED TAB STRIP + ACTIVE REEL SWITCHER (Hidden when hosted inside DepartmentsRoom sidebar!) */}
+      {!hideTopNav && (
       <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -382,6 +385,7 @@ export function NodeCaptainHub({
           )}
         </div>
       </div>
+      )}
 
       {/* UNIFIED CAPTAIN HEADER BANNER (Nodes 1..8) */}
       {activeNode !== "catalog_manager" && (

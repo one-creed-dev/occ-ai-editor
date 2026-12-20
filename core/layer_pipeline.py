@@ -75,7 +75,7 @@ class CriticIterationAttempt(BaseModel):
 
 
 class ShotLineageRun(BaseModel):
-    """Complete inspectable dbt-style DAG lineage graph for one shot."""
+    """Complete inspectable 4-layer production lineage graph for one shot or single-take reel."""
 
     shot_id: str
     project_id: str
@@ -86,13 +86,16 @@ class ShotLineageRun(BaseModel):
     stages: list[LineageStageArtifact] = Field(default_factory=list)
     critic_loop: list[CriticIterationAttempt] = Field(default_factory=list)
     final_score: float = 0.0
+    best_attempt: int = 1
+    score_trajectory: list[float] = Field(default_factory=list)
+    plateau_reason: str = ""
     final_video_uri: str | None = None
     proof_strip_uri: str | None = None
 
 
 class ProjectLineageStore(BaseModel):
     project_id: str
-    architecture_version: str = "v5.2_strict_4stage_dbt"
+    architecture_version: str = "v6.0_unified_4layer_tend_to_10"
     updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
     runs: list[ShotLineageRun] = Field(default_factory=list)
 
@@ -337,17 +340,27 @@ def run_strict_4stage_shot_pipeline(
     gemini: GeminiRouter | None,
     probe_rel_s: float,
     audio_source_mp4: Path | None = None,
-    max_critic_passes: int = 2,
-    pass_threshold: float = 7.0,
+    max_critic_passes: int = 5,
+    pass_threshold: float = 8.5,
+    plateau_delta: float = 0.3,
+    plateau_patience: int = 2,
+    vfx_params_init: dict[str, Any] | None = None,
+    captain_mutate_fn: Callable[[int, str, dict[str, Any], dict[str, Any]], str] | None = None,
     artifact_proof_dir: Path | None = None,
 ) -> ShotLineageRun:
-    """Execute the REAL 4-stage dbt-style pipeline on a shot, emitting inspectable artifacts at EVERY stage
-    and running a CLOSED Blind Defect-First Critic loop that actually iterates when score < `pass_threshold`!
+    """Execute the REAL 4-Layer Production Pipeline on a shot, emitting inspectable artifacts at EVERY layer
+    and running a true CLOSED 'Tend-Towards-10' Blind Defect-First Critic plateau loop:
+      - Layer 1 · Assembly (raw ungraded frames, zero LUT, zero captions)
+      - Layer 2 · VFX & 3D World (operates strictly on Layer 1 raw frames)
+      - Layer 3 · Color DI (per-frame auto-exposure + black-floor lock AFTER VFX)
+      - Layer 4 · Captions & Critic Gate (single-pass titles + ruthless Blind Critic)
+    Stops early ONLY when score >= `pass_threshold` (8.5) OR `plateau_patience` consecutive passes gain < `plateau_delta`.
+    ALWAYS keeps the mathematically highest-scoring pass as winner (never regresses!).
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     gcs_prefix = f"creative_edit/{project_id}/lineage/{shot_id}"
 
-    # --- STAGE 1: stg_raw_assembly (100% RAW UNGRADED, ZERO CAPTIONS!) ---
+    # --- LAYER 1: Assembly (100% RAW UNGRADED, ZERO CAPTIONS!) ---
     t0 = time.time()
     s1_frames, fps, w, h = _read_video_frames(stage1_raw_mp4)
     probe_idx = min(len(s1_frames) - 1, max(0, int(round(probe_rel_s * fps))))
@@ -359,7 +372,7 @@ def run_strict_4stage_shot_pipeline(
     stage1 = LineageStageArtifact(
         stage_id="stg_raw_assembly",
         node_owner="creative_edit",
-        title="Stage 1 · Raw Neutral Timeline Assembly",
+        title="Layer 1 · Raw Neutral Assembly",
         upstream_stage=None,
         status="passed",
         frame_uri=s1_frame_uri,
@@ -371,17 +384,21 @@ def run_strict_4stage_shot_pipeline(
             f"exact_fps == {fps:.1f}, frames == {len(s1_frames)}",
         ],
         metrics=s1_stats,
-        handoff_note=f"Handed {len(s1_frames)} raw ungraded frames (p50={s1_stats['p50']}, p92={s1_stats['p92']}) -> Stage 2 VFX Foundry.",
+        handoff_note=f"Handed {len(s1_frames)} raw ungraded frames (p50={s1_stats['p50']}, p92={s1_stats['p92']}) -> Layer 2 VFX & 3D.",
     )
 
-    # --- CLOSED CRITIC LOOP OVER STAGE 2 -> STAGE 3 -> STAGE 4 ---
+    # --- CLOSED 'TEND-TOWARDS-10' PLATEAU LOOP OVER LAYER 2 -> LAYER 3 -> LAYER 4 ---
     color_params = dict(color_params_init)
-    vfx_params: dict[str, Any] = {}
+    vfx_params: dict[str, Any] = dict(vfx_params_init or {})
     critic_attempts: list[CriticIterationAttempt] = []
+    score_trajectory: list[float] = []
     stage2: LineageStageArtifact | None = None
     stage3: LineageStageArtifact | None = None
     stage4: LineageStageArtifact | None = None
     best_score = -1.0
+    best_attempt = 1
+    stagnant_passes = 0
+    plateau_reason = f"Completed all {max_critic_passes} passes"
     best_final_mp4: Path | None = None
     best_final_uri: str | None = None
     best_s2_img = s1_frames[probe_idx]
@@ -389,7 +406,7 @@ def run_strict_4stage_shot_pipeline(
     best_s4_img = s1_frames[probe_idx]
 
     for attempt in range(1, max_critic_passes + 1):
-        # STAGE 2: In-line VFX strictly on Stage 1 raw frames (ZERO color grade, ZERO captions!)
+        # LAYER 2: VFX & 3D strictly on Layer 1 raw frames (ZERO color grade, ZERO captions!)
         t2 = time.time()
         s2_frames, vfx_metrics = stage2_vfx_fn(s1_frames, fps, vfx_params)
         s2_jpg = work_dir / f"stage2_vfx_p{attempt}.jpg"
@@ -398,7 +415,7 @@ def run_strict_4stage_shot_pipeline(
         s2_mp4 = _write_video_with_audio(s2_frames, fps, work_dir / f"stage2_vfx_p{attempt}.mp4", audio_source_mp4, window_start_s)
         s2_vid_uri = storage.upload_file(s2_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage2_vfx_p{attempt}.mp4")
 
-        # STAGE 3: REAL Post-Assembly Per-Shot Auto-Exposure Colorist DI!
+        # LAYER 3: REAL Post-VFX Per-Frame Auto-Exposure Colorist DI!
         t3 = time.time()
         s3_frames, color_metrics = colorist_auto_exposure_bw_di(s2_frames, **color_params)
         s3_jpg = work_dir / f"stage3_color_p{attempt}.jpg"
@@ -407,7 +424,7 @@ def run_strict_4stage_shot_pipeline(
         s3_mp4 = _write_video_with_audio(s3_frames, fps, work_dir / f"stage3_color_p{attempt}.mp4", audio_source_mp4, window_start_s)
         s3_vid_uri = storage.upload_file(s3_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage3_color_p{attempt}.mp4")
 
-        # STAGE 4: Unified Single-Pass Captions + Ruthless Blind Defect-First Critic!
+        # LAYER 4: Unified Single-Pass Captions + Ruthless Blind Defect-First Critic!
         t4 = time.time()
         s4_mp4 = work_dir / f"stage4_final_p{attempt}.mp4"
         apply_timeline_titles_to_video(
@@ -443,24 +460,92 @@ def run_strict_4stage_shot_pipeline(
             offline=settings.offline_no_llm,
         )
         sc = round(float(crit.score), 1)
+        score_trajectory.append(sc)
+        prev_best = best_score
+        if sc > best_score:
+            improved_by = sc - prev_best if prev_best >= 0 else 9.9
+            best_score = sc
+            best_attempt = attempt
+            best_final_mp4 = s4_mp4
+            best_final_uri = s4_vid_uri
+            best_s2_img = s2_frames[min(probe_idx, len(s2_frames) - 1)]
+            best_s3_img = s3_frames[min(probe_idx, len(s3_frames) - 1)]
+            best_s4_img = s4_probe
+            stage2 = LineageStageArtifact(
+                stage_id="int_vfx_foundry",
+                node_owner=vfx_node_owner,
+                title=f"Layer 2 · {vfx_title} (Ungraded)",
+                upstream_stage="stg_raw_assembly",
+                status="retried" if attempt > 1 else "passed",
+                frame_uri=s2_frame_uri,
+                video_uri=s2_vid_uri,
+                duration_s=round(time.time() - t2, 2),
+                contract_assertions=["Operated strictly on Layer 1 raw frames", "ZERO color LUT applied", "ZERO captions baked"],
+                metrics=vfx_metrics,
+                handoff_note=f"Passed ungraded Layer 2 plate -> Layer 3 Colorist DI ({json.dumps(vfx_metrics)[:120]}).",
+            )
+            stage3 = LineageStageArtifact(
+                stage_id="int_color_di",
+                node_owner="color_grade",
+                title="Layer 3 · Per-Frame Auto-Exposure Color DI",
+                upstream_stage="int_vfx_foundry",
+                status="retried" if attempt > 1 else "passed",
+                frame_uri=s3_frame_uri,
+                video_uri=s3_vid_uri,
+                duration_s=round(time.time() - t3, 2),
+                contract_assertions=[
+                    f"Measured shot histogram: p50 {color_metrics['p50_before']} -> {color_metrics['p50_after']} ({color_metrics['exposure_delta_stops']} stops)",
+                    f"Highlight ceiling p92: {color_metrics['p92_before']} -> {color_metrics['p92_after']}",
+                    f"Top-edge black floor: {color_metrics['top15_black_before']} -> {color_metrics['top15_black_after']}",
+                ],
+                metrics=color_metrics,
+                handoff_note=f"Graded AFTER assembly & VFX ({color_metrics['exposure_delta_stops']} stops) -> Layer 4 Captions & Critic Gate.",
+            )
+            stage4 = LineageStageArtifact(
+                stage_id="mart_captions_qc",
+                node_owner="captions",
+                title=f"Layer 4 · Unified Captions & Critic Gate ({sc}/10)",
+                upstream_stage="int_color_di",
+                status="passed" if sc >= pass_threshold else "retried",
+                frame_uri=s4_frame_uri,
+                video_uri=s4_vid_uri,
+                duration_s=round(time.time() - t4, 2),
+                contract_assertions=[
+                    "Unified single-pass caption typography burned ONCE at end",
+                    f"Blind Artistic Critic Best Pass #{attempt}: {sc}/10",
+                ],
+                metrics={"blind_score": sc, "best_attempt": attempt, "total_passes": attempt},
+                handoff_note=crit.summary[:180],
+            )
+            stagnant_passes = 0 if improved_by >= plateau_delta else stagnant_passes + 1
+        else:
+            stagnant_passes += 1
+
+        will_continue = (
+            sc < pass_threshold
+            and attempt < max_critic_passes
+            and stagnant_passes < plateau_patience
+        )
         adj_note = ""
-        if sc < pass_threshold and attempt < max_critic_passes:
-            # CLOSED LOOP: Translate Blind Critic's defect report directly into concrete Stage 3 / Stage 2 parameter upgrades!
+        if will_continue:
             txt_all = f"{crit.summary} {' '.join(crit.defects_found)} {crit.tech_post_mortem}".lower()
-            adjustments = []
+            adjustments: list[str] = []
+            if captain_mutate_fn is not None:
+                custom_note = captain_mutate_fn(attempt, txt_all, vfx_params, color_params)
+                if custom_note:
+                    adjustments.append(custom_note)
             if any(k in txt_all for k in ("overexpos", "bright", "white", "blown", "washed", "flat")):
-                color_params["target_p50"] = max(0.14, float(color_params.get("target_p50", 0.24)) - 0.06)
-                color_params["ink_micro_contrast"] = min(0.85, float(color_params.get("ink_micro_contrast", 0.35)) + 0.28)
-                color_params["vignette_strength"] = min(0.75, float(color_params.get("vignette_strength", 0.35)) + 0.22)
-                adjustments.append(f"Colorist pulled target_p50->{color_params['target_p50']:.2f}, boosted ink micro-contrast->{color_params['ink_micro_contrast']:.2f} & vignette->{color_params['vignette_strength']:.2f}")
-            if any(k in txt_all for k in ("seam", "horizon", "band", "grey", "gray", "dark", "sky")):
-                color_params["black_floor_target"] = 0.001
-                vfx_params["deepen_seam_black"] = True
-                adjustments.append("Colorist locked sky black floor to 0.001 & deepened horizon feather")
+                color_params["target_p92"] = max(0.54, float(color_params.get("target_p92", 0.66)) - 0.04)
+                color_params["ink_micro_contrast"] = min(0.85, float(color_params.get("ink_micro_contrast", 0.45)) + 0.12)
+                adjustments.append(f"Colorist tightened p92 ceiling->{color_params['target_p92']:.2f} & ink contrast->{color_params['ink_micro_contrast']:.2f}")
+            elif any(k in txt_all for k in ("too dark", "crushed", "muddy", "underexpos", "black crush")):
+                color_params["target_p50"] = min(0.34, float(color_params.get("target_p50", 0.24)) + 0.04)
+                color_params["vignette_strength"] = max(0.0, float(color_params.get("vignette_strength", 0.25)) - 0.12)
+                adjustments.append(f"Colorist lifted shadow midtones target_p50->{color_params['target_p50']:.2f} & eased vignette")
             if not adjustments:
-                color_params["target_p50"] = max(0.16, float(color_params.get("target_p50", 0.24)) - 0.04)
-                color_params["vignette_strength"] = min(0.65, float(color_params.get("vignette_strength", 0.25)) + 0.18)
-                adjustments.append("Colorist deepened noir contrast & edge vignette based on Blind Critic feedback")
+                color_params["target_p50"] = max(0.16, float(color_params.get("target_p50", 0.24)) - 0.025)
+                color_params["vignette_strength"] = min(0.55, float(color_params.get("vignette_strength", 0.20)) + 0.10)
+                adjustments.append(f"Pass {attempt + 1} contrast & framing refinement based on Blind Critic verdict")
             adj_note = "; ".join(adjustments)
 
         critic_attempts.append(
@@ -476,66 +561,18 @@ def run_strict_4stage_shot_pipeline(
             )
         )
 
-        if sc >= best_score:
-            best_score = sc
-            best_final_mp4 = s4_mp4
-            best_final_uri = s4_vid_uri
-            best_s2_img = s2_frames[min(probe_idx, len(s2_frames) - 1)]
-            best_s3_img = s3_frames[min(probe_idx, len(s3_frames) - 1)]
-            best_s4_img = s4_probe
-            stage2 = LineageStageArtifact(
-                stage_id="int_vfx_foundry",
-                node_owner=vfx_node_owner,
-                title=f"Stage 2 · {vfx_title} (Ungraded, No Captions)",
-                upstream_stage="stg_raw_assembly",
-                status="retried" if attempt > 1 else "passed",
-                frame_uri=s2_frame_uri,
-                video_uri=s2_vid_uri,
-                duration_s=round(time.time() - t2, 2),
-                contract_assertions=["Operated strictly on Stage 1 raw frames", "ZERO color LUT applied", "ZERO captions baked"],
-                metrics=vfx_metrics,
-                handoff_note=f"Passed ungraded VFX plate -> Stage 3 Colorist DI ({json.dumps(vfx_metrics)[:120]}).",
-            )
-            stage3 = LineageStageArtifact(
-                stage_id="int_color_di",
-                node_owner="color_grade",
-                title="Stage 3 · Per-Shot Auto-Exposure Colorist DI",
-                upstream_stage="int_vfx_foundry",
-                status="retried" if attempt > 1 else "passed",
-                frame_uri=s3_frame_uri,
-                video_uri=s3_vid_uri,
-                duration_s=round(time.time() - t3, 2),
-                contract_assertions=[
-                    f"Measured shot histogram: p50 {color_metrics['p50_before']} -> {color_metrics['p50_after']} ({color_metrics['exposure_delta_stops']} stops)",
-                    f"Top-edge black floor: {color_metrics['top15_black_before']} -> {color_metrics['top15_black_after']}",
-                ],
-                metrics=color_metrics,
-                handoff_note=f"Graded AFTER assembly & VFX ({color_metrics['exposure_delta_stops']} stops pull) -> Stage 4 Captions & Blind Critic.",
-            )
-            stage4 = LineageStageArtifact(
-                stage_id="mart_captions_qc",
-                node_owner="captions",
-                title=f"Stage 4 · Unified Captions + Blind Critic ({sc}/10)",
-                upstream_stage="int_color_di",
-                status="passed" if sc >= pass_threshold else "retried",
-                frame_uri=s4_frame_uri,
-                video_uri=s4_vid_uri,
-                duration_s=round(time.time() - t4, 2),
-                contract_assertions=[
-                    "Unified single-pass caption font burned ONCE at end",
-                    f"Blind Artistic Critic Pass {attempt}: {sc}/10",
-                ],
-                metrics={"blind_score": sc, "attempts": attempt},
-                handoff_note=crit.summary[:180],
-            )
         if sc >= pass_threshold:
+            plateau_reason = f"Cleared cinema bar ({sc}/10 >= {pass_threshold}) on Pass #{attempt}"
+            break
+        if stagnant_passes >= plateau_patience:
+            plateau_reason = f"Plateaued after {attempt} passes (best locked at Pass #{best_attempt}: {best_score}/10)"
             break
 
-    # Build a crisp 4-column visual dbt Lineage Proof Strip: [STAGE 1 RAW | STAGE 2 VFX | STAGE 3 COLOR DI | STAGE 4 FINAL + CRITIC]!
+    # Build a crisp 4-column visual 4-Layer Proof Strip: [1. ASSEMBLY | 2. VFX & 3D | 3. COLOR DI | 4. CAPTIONS + CRITIC]!
     strip_tiles = []
     for title_t, img_rgb, color_bgr in [
-        (f"1. RAW ASSEMBLY (p50={s1_stats['p50']:.2f})", s1_frames[probe_idx], (160, 210, 255)),
-        ("2. VFX LAYER (UNGRADED)", best_s2_img, (255, 215, 90)),
+        (f"1. ASSEMBLY RAW (p50={s1_stats['p50']:.2f})", s1_frames[probe_idx], (160, 210, 255)),
+        ("2. VFX / 3D (UNGRADED)", best_s2_img, (255, 215, 90)),
         (f"3. COLOR DI ({stage3.metrics.get('exposure_delta_stops', 0) if stage3 else 0} EV)", best_s3_img, (80, 255, 180)),
         (f"4. CAPTIONS + CRITIC ({best_score}/10)", best_s4_img, (120, 255, 120)),
     ]:
@@ -550,9 +587,12 @@ def run_strict_4stage_shot_pipeline(
     strip_uri = storage.upload_file(strip_jpg, settings.bucket_proxies, f"{gcs_prefix}/dbt_lineage_strip.jpg")
     if artifact_proof_dir:
         artifact_proof_dir.mkdir(parents=True, exist_ok=True)
-        (artifact_proof_dir / f"v52_lineage_{shot_id}.jpg").write_bytes(strip_jpg.read_bytes())
+        (artifact_proof_dir / f"v60_layer_{shot_id}.jpg").write_bytes(strip_jpg.read_bytes())
 
     assert stage2 is not None and stage3 is not None and stage4 is not None and best_final_mp4 is not None
+    stage4.metrics["total_passes"] = len(critic_attempts)
+    stage4.metrics["plateau_reason"] = plateau_reason
+
     run = ShotLineageRun(
         shot_id=shot_id,
         project_id=project_id,
@@ -562,6 +602,9 @@ def run_strict_4stage_shot_pipeline(
         stages=[stage1, stage2, stage3, stage4],
         critic_loop=critic_attempts,
         final_score=best_score,
+        best_attempt=best_attempt,
+        score_trajectory=score_trajectory,
+        plateau_reason=plateau_reason,
         final_video_uri=best_final_uri,
         proof_strip_uri=strip_uri,
     )

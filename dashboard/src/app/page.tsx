@@ -1,7 +1,21 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Layers, Brain, GitBranch, Network, Plus, Sparkles, Loader2, X, Download, Scissors, ArrowRight } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowRight,
+  Clapperboard,
+  Download,
+  Film,
+  Layers,
+  Loader2,
+  Network,
+  Play,
+  Plus,
+  Scissors,
+  Sparkles,
+  Users,
+  X,
+} from "lucide-react";
 import {
   api,
   BrainSummary,
@@ -18,17 +32,28 @@ import {
 import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
-import { NodeCaptainHub, NodeWorkspaceId } from "@/components/NodeCaptainHub";
 import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
 import { ShowdownLadderPanel } from "@/components/ShowdownLadderPanel";
-import { DagEvidenceTab } from "@/components/DagEvidenceTab";
-import { PipelineLineageTab } from "@/components/PipelineLineageTab";
-import { BrainTab } from "@/components/BrainTab";
+import { PipelineRoom } from "@/components/PipelineRoom";
+import { DepartmentId, DepartmentsRoom } from "@/components/DepartmentsRoom";
+
+type StudioRoom = "studio" | "pipeline" | "departments";
+
+function isMultiClipProject(projectId: string | null): boolean {
+  return projectId === "little_history_reel_3";
+}
+
+function projectFormatLabel(p: ProjectHead): string {
+  if (isMultiClipProject(p.project_id)) return "3-Min Video";
+  const dur = Math.max(1, Math.round((p.window_end_ms - p.window_start_ms) / 1000));
+  return `${dur}s Reel`;
+}
 
 export default function StudioPage() {
-  const [tab, setTab] = useState<"studio" | "lineage" | "nodes" | "evidence" | "brain">("studio");
-  const [studioView, setStudioView] = useState<"ladder" | "timeline" | "single_take">("ladder");
-  const [activeNodeWorkspace, setActiveNodeWorkspace] = useState<NodeWorkspaceId>("creative_edit");
+  const [room, setRoom] = useState<StudioRoom>("studio");
+  const [studioMode, setStudioMode] = useState<"watch" | "timeline">("watch");
+  const [activeDept, setActiveDept] = useState<DepartmentId>("vfx_foundry");
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exportBanner, setExportBanner] = useState<{ url: string; label: string } | null>(null);
@@ -38,54 +63,65 @@ export default function StudioPage() {
   const [projects, setProjects] = useState<ProjectHead[]>([]);
   const [presets, setPresets] = useState<PresetsResponse | null>(null);
   const [brain, setBrain] = useState<BrainSummary | null>(null);
-  const [effects, setEffects] = useState<EffectRecipeItem[]>([]);
-
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [nodePreviews, setNodePreviews] = useState<NodePreviewsResponse | null>(null);
   const [dagEvidence, setDagEvidence] = useState<DagEvidenceResponse | null>(null);
   const [loadingEvidence, setLoadingEvidence] = useState(false);
+
   const [focusedNode, setFocusedNode] = useState<DagNodeKey>("set_background");
   const [composingLabel, setComposingLabel] = useState<string | null>(null);
   const [jobProgressPct, setJobProgressPct] = useState<number>(0);
   const [exporting1080p, setExporting1080p] = useState(false);
 
-  const [showNewForm, setShowNewForm] = useState(false);
+  // Unified "+ New Video" modal (Auto-Assemble from Clips OR Polish Existing Cut)
+  const [showNewModal, setShowNewModal] = useState(false);
+  const [newMode, setNewMode] = useState<"from_clips" | "polish_cut">("from_clips");
   const [newSongId, setNewSongId] = useState("");
   const [newWindow, setNewWindow] = useState("");
   const [newPrompt, setNewPrompt] = useState(
-    "Clean continuous single take, elusive high-fashion vibe, exact timestamp linger until next word"
+    "Gritty 2am East London cinema vibe, moody monochrome/nocturne contrast, beat-locked cuts, crisp typography"
   );
   const [newColorA, setNewColorA] = useState("french_nocturne_35mm");
   const [newFadeOut, setNewFadeOut] = useState(1200);
   const [runningEdit, setRunningEdit] = useState(false);
 
+  const bootedRef = useRef(false);
+  const activePidRef = useRef<string | null>(null);
+
   const refreshProjectAndPreviews = useCallback(async (pid: string) => {
+    activePidRef.current = pid;
     setLoadingEvidence(true);
     try {
-      const [detail, prev, ev] = await Promise.all([
-        api.projectDetail(pid),
+      // Load core project detail FIRST so Studio paints in < 1.5s without blocking on slow dagEvidence!
+      const detail = await api.projectDetail(pid);
+      if (activePidRef.current !== pid) return;
+      setProjectDetail(detail);
+
+      // Load previews & receipts concurrently in background (guarded against stale project switches!)
+      const [prev, ev] = await Promise.all([
         api.nodePreviews(pid).catch(() => null),
         api.dagEvidence(pid).catch(() => null),
       ]);
-      setProjectDetail(detail);
+      if (activePidRef.current !== pid) return;
       setNodePreviews(prev);
       setDagEvidence(ev);
     } finally {
-      setLoadingEvidence(false);
+      if (activePidRef.current === pid) {
+        setLoadingEvidence(false);
+      }
     }
   }, []);
 
   const loadAll = useCallback(async () => {
     try {
       setError(null);
-      const [s, f, p, pr, br, fx] = await Promise.all([
+      const [s, f, p, pr, br] = await Promise.all([
         api.songs(),
         api.footage(),
         api.projects(),
         api.presets(),
         api.brain(),
-        api.effects().catch(() => [] as EffectRecipeItem[]),
       ]);
       const sortedProjects = [...p].sort((a, b) => a.project_id.localeCompare(b.project_id));
       setSongs(s);
@@ -93,39 +129,75 @@ export default function StudioPage() {
       setProjects(sortedProjects);
       setPresets(pr);
       setBrain(br);
-      setEffects(fx);
 
       const defaultSong =
         s.find((x) => x.title.toLowerCase().includes("little history")) || s[0];
-      if (defaultSong && !newSongId) {
-        setNewSongId(defaultSong.song_id);
-        setNewWindow(defaultSong.reel_windows[0]?.label || "reel_1");
+      if (defaultSong) {
+        setNewSongId((prev) => prev || defaultSong.song_id);
+        setNewWindow((prev) => prev || defaultSong.reel_windows[0]?.label || "reel_1");
       }
 
       if (sortedProjects.length > 0) {
         const pid =
-          selectedProjectId ||
+          activePidRef.current ||
           sortedProjects.find((x) => x.project_id === "little_history_reel_3")?.project_id ||
           sortedProjects[0].project_id;
+        activePidRef.current = pid;
         setSelectedProjectId(pid);
-        await refreshProjectAndPreviews(pid);
+        // Paint immediately once projectDetail returns — don't block whole app on dagEvidence!
+        const detail = await api.projectDetail(pid);
+        if (activePidRef.current === pid) {
+          setProjectDetail(detail);
+          setLoading(false);
+          void Promise.all([
+            api.nodePreviews(pid).catch(() => null),
+            api.dagEvidence(pid).catch(() => null),
+          ]).then(([prev, ev]) => {
+            if (activePidRef.current === pid) {
+              setNodePreviews(prev);
+              setDagEvidence(ev);
+            }
+          });
+        }
+      } else {
+        setLoading(false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect to OCC API on :8000");
-    } finally {
       setLoading(false);
     }
-  }, [selectedProjectId, newSongId, refreshProjectAndPreviews]);
+  }, []);
 
   useEffect(() => {
+    if (bootedRef.current) return;
+    bootedRef.current = true;
     void loadAll();
   }, [loadAll]);
 
   const selectProject = async (pid: string) => {
+    activePidRef.current = pid;
     setSelectedProjectId(pid);
     setExportBanner(null);
     setNodePreviews(null);
+    setDagEvidence(null);
+    window.scrollTo({ top: 0, behavior: "instant" });
     await refreshProjectAndPreviews(pid);
+  };
+
+  const switchRoom = (next: StudioRoom) => {
+    setRoom(next);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+
+  const openDepartment = (deptId: string) => {
+    const mapId: Record<string, DepartmentId> = {
+      song_intel: "sync_audio",
+      catalog_takes: "catalog_manager",
+      set_background: "3d_set_world",
+      brain: "studio_memory",
+    };
+    setActiveDept((mapId[deptId] || deptId) as DepartmentId);
+    switchRoom("departments");
   };
 
   const handleRunNewEdit = async (e: React.FormEvent) => {
@@ -146,7 +218,8 @@ export default function StudioPage() {
       });
       setSelectedProjectId(detail.head.project_id);
       setProjectDetail(detail);
-      setShowNewForm(false);
+      setShowNewModal(false);
+      setRoom("studio");
       await refreshProjectAndPreviews(detail.head.project_id);
       const updatedProjects = (await api.projects()).sort((a, b) =>
         a.project_id.localeCompare(b.project_id)
@@ -160,38 +233,27 @@ export default function StudioPage() {
   };
 
   const handleComposeDag = async (payload: ComposePayload, statusLabel: string) => {
-    if (!selectedProjectId) return;
+    if (!projectDetail) return;
     setError(null);
     setExportBanner(null);
     setComposingLabel(statusLabel);
-    setJobProgressPct(8);
+    setJobProgressPct(10);
     try {
-      const submitted = await api.composeDagAsync(selectedProjectId, payload);
-      let detail: ProjectDetail | null = null;
-      for (let i = 0; i < 420; i++) {
-        await new Promise((r) => setTimeout(r, 800));
-        const st = await api.getJob(submitted.job_id);
-        setJobProgressPct(st.progress_pct);
-        setComposingLabel(st.stage_message || statusLabel);
-        if (st.status === "completed") {
-          detail = st.result || (await api.projectDetail(selectedProjectId));
-          break;
-        }
-        if (st.status === "failed") {
-          throw new Error(st.error || "Background compose job failed");
-        }
+      const job = await api.composeDagAsync(projectDetail.head.project_id, payload);
+      let cur = job;
+      while (cur.status === "queued" || cur.status === "running") {
+        setJobProgressPct(cur.progress_pct || 20);
+        if (cur.stage_message) setComposingLabel(cur.stage_message);
+        await new Promise((r) => setTimeout(r, 900));
+        cur = await api.getJob(cur.job_id);
       }
-      if (detail) setProjectDetail(detail);
-      const [prev, ev, updatedProjects] = await Promise.all([
-        api.nodePreviews(selectedProjectId).catch(() => null),
-        api.dagEvidence(selectedProjectId).catch(() => null),
-        api.projects(),
-      ]);
-      setNodePreviews(prev);
-      setDagEvidence(ev);
-      setProjects(updatedProjects.sort((a, b) => a.project_id.localeCompare(b.project_id)));
+      if (cur.status === "failed") {
+        throw new Error(cur.error || "DAG compose job failed");
+      }
+      setJobProgressPct(100);
+      await refreshProjectAndPreviews(projectDetail.head.project_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to compose DAG node");
+      setError(err instanceof Error ? err.message : "Failed to update layer");
     } finally {
       setComposingLabel(null);
       setJobProgressPct(0);
@@ -199,28 +261,15 @@ export default function StudioPage() {
   };
 
   const handleExport1080p = async () => {
-    if (!selectedProjectId) return;
+    if (!projectDetail) return;
     setExporting1080p(true);
     setError(null);
-    setExportBanner(null);
     try {
-      const res = await api.export1080p(selectedProjectId);
+      const res = await api.export1080p(projectDetail.head.project_id);
       const fullUrl = mediaUrl(res.download_url);
       if (fullUrl) {
-        const dlFilename = `${selectedProjectId}_1080p_v${res.stage6_version}.mp4`;
-        setExportBanner({
-          url: fullUrl,
-          label: `${dlFilename} (${res.resolution})`,
-        });
-        // Auto-trigger immediate browser download so the MP4 lands directly in Downloads!
-        const link = document.createElement("a");
-        link.href = fullUrl;
-        link.download = dlFilename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        setExportBanner({ url: fullUrl, label: `${res.project_id}_v${res.stage6_version} (${res.resolution})` });
       }
-      await refreshProjectAndPreviews(selectedProjectId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "1080p export failed");
     } finally {
@@ -228,36 +277,42 @@ export default function StudioPage() {
     }
   };
 
-  const handleGenerateSet = async (label: string, prompt: string, mode: "2d" | "3d" = "3d") => {
-    if (!selectedProjectId) return;
+  const handleGenerateSet = async (label: string, prompt: string, mode: "2d" | "3d" = "2d") => {
     setError(null);
+    setComposingLabel(
+      mode === "3d"
+        ? `Rendering 3D Blender world: "${label}"...`
+        : `Generating studio set: "${label}"...`
+    );
     try {
       if (mode === "3d") {
         await api.generateBlender3DSet({ label, prompt });
       } else {
-        await api.generateSet({ label, prompt, subtle_motion: true, light_wrap_strength: 0.22 });
+        await api.generateSet({ label, prompt });
       }
-      const prev = await api.nodePreviews(selectedProjectId).catch(() => null);
-      setNodePreviews(prev);
+      if (selectedProjectId) {
+        const prev = await api.nodePreviews(selectedProjectId);
+        setNodePreviews(prev);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Set generation failed");
+    } finally {
+      setComposingLabel(null);
     }
   };
 
   const handleSaveCurrentLook = async (name: string) => {
-    if (!selectedProjectId) return;
+    if (!projectDetail) return;
     setError(null);
+    setComposingLabel(`Saving "${name}" to Colorist DI presets...`);
     try {
-      const res = await api.saveBrainLook({
-        name,
-        project_id: selectedProjectId,
-        preset_name: nodePreviews?.active_recipe.color_preset || "french_nocturne_35mm",
-      });
-      setBrain(res.brain);
-      const prev = await api.nodePreviews(selectedProjectId).catch(() => null);
-      setNodePreviews(prev);
+      await api.saveBrainLook({ name, project_id: projectDetail.head.project_id });
+      await refreshProjectAndPreviews(projectDetail.head.project_id);
+      setBrain(await api.brain());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save House LUT");
+      setError(err instanceof Error ? err.message : "Failed to save custom look");
+    } finally {
+      setComposingLabel(null);
     }
   };
 
@@ -269,23 +324,18 @@ export default function StudioPage() {
     annotated_frame_b64?: string | null;
     timestamp_sec?: number | null;
   }) => {
-    if (!selectedProjectId) return null;
-    // Route Review Studio feedback (+ optional circled frame PNG) through Overall Feedback Orchestrator
-    const res = await api.distillFeedback(selectedProjectId, {
+    if (!projectDetail) return null;
+    const pid = projectDetail.head.project_id;
+    const res = await api.distillFeedback(pid, {
       human_feedback: payload.human_note,
-      default_scope: null,
       auto_rerun: true,
-      annotated_frame_b64: payload.annotated_frame_b64 ?? null,
       timestamp_sec: payload.timestamp_sec ?? null,
+      annotated_frame_b64: payload.annotated_frame_b64 ?? null,
     });
+    setBrain(await api.brain());
     setDagEvidence(res.evidence);
     setProjectDetail(res.project);
-    const [prev, br] = await Promise.all([
-      api.nodePreviews(selectedProjectId).catch(() => null),
-      api.brain().catch(() => null),
-    ]);
-    if (prev) setNodePreviews(prev);
-    if (br) setBrain(br);
+    await refreshProjectAndPreviews(pid);
     return res.event;
   };
 
@@ -304,11 +354,6 @@ export default function StudioPage() {
       setComposingLabel(null);
       setJobProgressPct(0);
     }
-  };
-
-  const openNodeWorkspace = (nodeId: string) => {
-    setActiveNodeWorkspace(nodeId as NodeWorkspaceId);
-    setTab("nodes");
   };
 
   const handleLogClipNote = async (clipId: string, filename: string, note: string) => {
@@ -341,43 +386,74 @@ export default function StudioPage() {
     );
 
   const selectedNewSong = songs.find((s) => s.song_id === newSongId);
+  const multiClip = isMultiClipProject(selectedProjectId);
+  const activeProjectHead = projects.find((p) => p.project_id === selectedProjectId) || null;
 
   return (
     <div className="min-h-screen flex flex-col bg-zinc-950">
-      <header className="sticky top-0 z-20 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur">
-        <div className="mx-auto flex max-w-[1520px] items-center justify-between px-6 py-3.5">
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400 text-zinc-950 font-black text-sm">
+      {/* CLEAN 3-ROOM TOP BAR + ALWAYS-VISIBLE PROJECT SWITCHER + NEW VIDEO */}
+      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur">
+        <div className="mx-auto flex max-w-[1520px] items-center justify-between gap-2 px-4 py-2.5">
+          {/* Brand + Unified Project Selector */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-400 text-zinc-950 font-black text-xs">
               OCC
             </div>
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-zinc-100">
-                One Creed Collective — AI Video Editor
+            <div className="hidden lg:block shrink-0">
+              <h1 className="text-sm font-bold tracking-tight text-zinc-100 leading-none">
+                One Creed Collective
               </h1>
-              <p className="text-xs text-zinc-400">
-                v5.2 · Real 4-Stage dbt Video Layer DAG · Closed Blind Critic Loop · Real 3D Blender Arch · OCC Brain v{brain?.profile.version ?? 1}
+              <p className="text-[11px] text-zinc-500 mt-0.5">
+                4-Layer AI Post Studio · v6.0
               </p>
             </div>
+
+            {projects.length > 0 && (
+              <div className="flex items-center gap-2 border-l border-zinc-800 pl-2.5 min-w-0">
+                <select
+                  aria-label="Active Project"
+                  value={selectedProjectId || ""}
+                  onChange={(e) => void selectProject(e.target.value)}
+                  className="max-w-[210px] sm:max-w-[260px] truncate rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-100 hover:border-zinc-700 focus:border-amber-400 focus:outline-none"
+                >
+                  {projects.map((p) => (
+                    <option key={p.project_id} value={p.project_id}>
+                      {p.project_id.replace(/_/g, " ")} · {projectFormatLabel(p)}
+                    </option>
+                  ))}
+                </select>
+                {activeProjectHead && (
+                  <span
+                    className={`hidden xl:inline-flex shrink-0 rounded-lg border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      multiClip
+                        ? "border-amber-400/35 bg-amber-400/10 text-amber-300"
+                        : "border-sky-500/35 bg-sky-500/10 text-sky-300"
+                    }`}
+                  >
+                    {projectFormatLabel(activeProjectHead)}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
-          <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
+          {/* ONLY 3 CLEAN ROOMS */}
+          <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1 shrink-0">
             {[
-              { id: "studio", label: "Review Studio", icon: Clapperboard },
-              { id: "lineage", label: "Pipeline Lineage", icon: Network },
-              { id: "nodes", label: "Node Workspaces (10)", icon: Layers },
-              { id: "evidence", label: "DAG & Evidence", icon: GitBranch },
-              { id: "brain", label: "OCC Brain", icon: Brain },
+              { id: "studio" as const, label: "Studio", icon: Clapperboard },
+              { id: "pipeline" as const, label: "Pipeline", icon: Network },
+              { id: "departments" as const, label: "Departments", icon: Users },
             ].map((item) => {
               const Icon = item.icon;
-              const active = tab === item.id;
+              const active = room === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id as "studio" | "lineage" | "nodes" | "evidence" | "brain")}
-                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  onClick={() => switchRoom(item.id)}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
                     active
-                      ? "bg-amber-400 text-zinc-950 font-semibold"
+                      ? "bg-amber-400 text-zinc-950 font-semibold shadow-sm"
                       : "text-zinc-400 hover:text-zinc-100"
                   }`}
                 >
@@ -387,13 +463,27 @@ export default function StudioPage() {
               );
             })}
           </nav>
+
+          {/* Primary Creation CTA */}
+          <button
+            type="button"
+            onClick={() => setShowNewModal((v) => !v)}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition"
+          >
+            {showNewModal ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            New Video
+          </button>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-[1520px] flex-1 px-6 py-6 space-y-6">
+      <main className="mx-auto w-full max-w-[1520px] flex-1 px-5 py-6 space-y-6">
+        {/* Global Status Banners */}
         {error && (
-          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
-            {error}
+          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200 flex items-center justify-between">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} className="text-red-300 hover:text-white">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
@@ -417,7 +507,9 @@ export default function StudioPage() {
 
         {exportBanner && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <span>Full-resolution 1080p master ready: <strong>{exportBanner.label}</strong></span>
+            <span>
+              Full-resolution 1080p master ready: <strong>{exportBanner.label}</strong>
+            </span>
             <a
               href={exportBanner.url}
               download={exportBanner.label.split(" ")[0]}
@@ -428,61 +520,46 @@ export default function StudioPage() {
           </div>
         )}
 
-        {loading ? (
-          <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v5.1...
-          </div>
-        ) : tab === "studio" ? (
-          <div className="space-y-6">
-            {/* Horizontal Reel Selector Strip */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500 mr-1">
-                  Reels:
-                </span>
-                {projects.map((p) => {
-                  const active = p.project_id === selectedProjectId;
-                  return (
-                    <button
-                      key={p.project_id}
-                      type="button"
-                      onClick={() => void selectProject(p.project_id)}
-                      className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs transition ${
-                        active
-                          ? "border-amber-400 bg-amber-400/15 text-amber-200 font-semibold"
-                          : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
-                      }`}
-                    >
-                      <span>{p.project_id.replace(/_/g, " ")}</span>
-                      <span className="font-mono text-[11px] text-zinc-400">
-                        {(p.window_start_ms / 1000).toFixed(1)}s–{(p.window_end_ms / 1000).toFixed(1)}s
-                      </span>
-                    </button>
-                  );
-                })}
+        {/* UNIFIED "+ NEW VIDEO" PANEL (Auto-Assemble from Clips OR Polish Existing Cut) */}
+        {showNewModal && (
+          <section className="rounded-2xl border border-amber-500/40 bg-zinc-900/90 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+              <div>
+                <h2 className="text-sm font-bold text-zinc-100">Start a New Video</h2>
+                <p className="text-xs text-zinc-400">
+                  Same 4-layer workflow whether you start from raw clips or polish an existing DaVinci cut.
+                </p>
               </div>
-
-              <button
-                type="button"
-                onClick={() => setShowNewForm((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition"
-              >
-                {showNewForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-                {showNewForm ? "Close" : "New Reel Edit"}
-              </button>
+              <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+                <button
+                  type="button"
+                  onClick={() => setNewMode("from_clips")}
+                  className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                    newMode === "from_clips" ? "bg-amber-400 text-zinc-950" : "text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  Auto-Assemble from Clips
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNewMode("polish_cut")}
+                  className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                    newMode === "polish_cut" ? "bg-amber-400 text-zinc-950" : "text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  Polish Existing Cut (DaVinci)
+                </button>
+              </div>
             </div>
 
-            {showNewForm && (
-              <form
-                onSubmit={handleRunNewEdit}
-                className="rounded-2xl border border-amber-500/40 bg-zinc-900/80 p-5 grid grid-cols-1 md:grid-cols-12 gap-4 text-xs"
-              >
-                <div className="md:col-span-3 space-y-1.5">
+            {newMode === "from_clips" ? (
+              <form onSubmit={handleRunNewEdit} className="grid grid-cols-1 md:grid-cols-12 gap-4 text-xs">
+                <div className="md:col-span-6 space-y-1.5">
                   <label className="block text-[11px] text-zinc-400">Song</label>
                   <select
                     value={newSongId}
                     onChange={(e) => setNewSongId(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
                   >
                     {songs.map((s) => (
                       <option key={s.song_id} value={s.song_id}>
@@ -491,14 +568,14 @@ export default function StudioPage() {
                     ))}
                   </select>
                 </div>
-                <div className="md:col-span-3 space-y-1.5">
-                  <label className="block text-[11px] text-zinc-400">Reel Window / Exact Timestamps</label>
+                <div className="md:col-span-6 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-400">Length / Section (30s Reel or Full Song)</label>
                   <input
                     type="text"
                     value={newWindow}
                     onChange={(e) => setNewWindow(e.target.value)}
-                    placeholder="reel_1 or 00:20-00:48.5"
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                    placeholder="reel_1 or 00:20-00:50"
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
                   />
                   {selectedNewSong && selectedNewSong.reel_windows.length > 0 && (
                     <div className="flex flex-wrap gap-1 pt-0.5">
@@ -515,34 +592,34 @@ export default function StudioPage() {
                     </div>
                   )}
                 </div>
-                <div className="md:col-span-4 space-y-1.5">
-                  <label className="block text-[11px] text-zinc-400">Creative Brief</label>
+                <div className="md:col-span-9 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-400">Creative Vibe (Captains figure out cuts, VFX &amp; grade)</label>
                   <input
                     type="text"
                     value={newPrompt}
                     onChange={(e) => setNewPrompt(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2"
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
                   />
                 </div>
-                <div className="md:col-span-2 flex flex-col justify-end">
+                <div className="md:col-span-3 flex flex-col justify-end">
                   <button
                     type="submit"
                     disabled={runningEdit}
                     className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 py-2.5 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
                   >
                     {runningEdit ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                    {runningEdit ? "Rendering..." : "Generate Reel"}
+                    {runningEdit ? "Building..." : "Build Video"}
                   </button>
                 </div>
-                <div className="md:col-span-12 flex flex-wrap gap-4 pt-1 border-t border-zinc-800">
+                <div className="md:col-span-12 flex flex-wrap gap-4 pt-2 border-t border-zinc-800">
                   <div className="flex items-center gap-2">
                     <span className="text-zinc-400">Starting Color Look:</span>
                     <select
                       value={newColorA}
                       onChange={(e) => setNewColorA(e.target.value)}
-                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1"
+                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-zinc-200"
                     >
-                      {(presets?.color_presets || ["occ_high_fashion_elusive"]).map((p) => (
+                      {(presets?.color_presets || ["french_nocturne_35mm"]).map((p) => (
                         <option key={p} value={p}>
                           {p.replace("occ_", "").replace(/_/g, " ")}
                         </option>
@@ -555,67 +632,90 @@ export default function StudioPage() {
                       type="number"
                       value={newFadeOut}
                       onChange={(e) => setNewFadeOut(Number(e.target.value))}
-                      className="w-20 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono"
+                      className="w-20 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-200"
                     />
                   </div>
                 </div>
               </form>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-xs">
+                <div className="space-y-1">
+                  <div className="font-semibold text-zinc-100">Import DaVinci FCPXML &amp; Reference MP4</div>
+                  <p className="text-zinc-400">
+                    Reconstructs your timeline from raw 4K GCS footage and runs every shot through our 4-layer engine.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewModal(false);
+                    setStudioMode("timeline");
+                    setRoom("studio");
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 font-bold text-zinc-950 hover:bg-amber-300"
+                >
+                  <Scissors className="h-3.5 w-3.5" /> Open Timeline Importer →
+                </button>
+              </div>
             )}
+          </section>
+        )}
 
-            {/* Studio Workspace Mode Switcher: Multi-Track Studio Timeline (Primary) vs Single-Take Quick DAG */}
-            {projectDetail ? (
-              <div className="space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/55 backdrop-blur-sm px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setStudioView("ladder")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
-                        studioView === "ladder"
-                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
-                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
-                      }`}
-                    >
-                      <Sparkles className="h-3.5 w-3.5" /> Differentiation Ladder &amp; VFX Showdown (L0–L4)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStudioView("timeline")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
-                        studioView === "timeline"
-                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
-                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
-                      }`}
-                    >
-                      <Layers className="h-3.5 w-3.5" /> Multi-Track Studio Timeline (78 Raw Clips)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStudioView("single_take")}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
-                        studioView === "single_take"
-                          ? "bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/20"
-                          : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
-                      }`}
-                    >
-                      <GitBranch className="h-3.5 w-3.5" /> Single-Take Composable DAG
-                    </button>
-                  </div>
-                  <div className="text-[11px] text-zinc-400">
-                    All 9 Captains (<span className="text-zinc-200">Edit · Set · Matte · Color · Captions · Grand Critic</span>) share this unified Studio.
-                  </div>
+        {/* MAIN ROOM CONTENT */}
+        {loading ? (
+          <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio...
+          </div>
+        ) : room === "studio" ? (
+          projectDetail ? (
+            <div className="space-y-5">
+              {/* Clean Unified Studio Sub-Header (Identical for 30s Reel AND 3-Min Video!) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStudioMode("watch")}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                      studioMode === "watch"
+                        ? "bg-amber-400 text-zinc-950"
+                        : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <Play className="h-3.5 w-3.5" /> Watch &amp; Review
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStudioMode("timeline")}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                      studioMode === "timeline"
+                        ? "bg-amber-400 text-zinc-950"
+                        : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    {multiClip ? "Timeline (Multi-Clip)" : "Timeline (1-Clip Reel)"}
+                  </button>
                 </div>
 
-                {studioView === "ladder" ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRoom("pipeline")}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-amber-300 hover:border-amber-400/50 transition"
+                  >
+                    Inspect 4 Layers in Pipeline <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* STUDIO BODY: Same mental model for both 3-Min Videos & 30s Reels */}
+              {studioMode === "watch" ? (
+                multiClip ? (
                   <ShowdownLadderPanel projectId={projectDetail.head.project_id} />
-                ) : studioView === "timeline" ? (
-                  <InteractiveTimelinePanel
-                    projectId={projectDetail.head.project_id}
-                    onOpenNodeWorkspace={(nid) => openNodeWorkspace(nid as NodeWorkspaceId)}
-                  />
                 ) : (
-                  <div className="space-y-6">
+                  <div className="space-y-5">
                     <DagRecipeBar
+                      compact
                       project={projectDetail}
                       nodePreviews={nodePreviews}
                       focusedNode={focusedNode}
@@ -625,14 +725,14 @@ export default function StudioPage() {
                       onExport1080p={handleExport1080p}
                       onCompose={handleComposeDag}
                       dagEvidence={dagEvidence}
-                      onOpenEvidence={() => setTab("evidence")}
-                      onOpenNodeWorkspace={openNodeWorkspace}
+                      onOpenEvidence={() => switchRoom("pipeline")}
+                      onOpenNodeWorkspace={openDepartment}
                     />
                     <ABVideoPlayer
                       projectId={projectDetail.head.project_id}
                       snapshot={finalSnap || null}
                       onSubmitFeedback={handleFeedback}
-                      onOpenEvidence={() => setTab("evidence")}
+                      onOpenEvidence={() => setRoom("pipeline")}
                     />
                     <NodeGalleryPanel
                       projectId={projectDetail.head.project_id}
@@ -648,91 +748,89 @@ export default function StudioPage() {
                       onLogClipNote={handleLogClipNote}
                     />
                   </div>
-                )}
-
-                {/* Sleek jump card into the dedicated Node 5 Creative Edit Concept Catalog */}
-                <div className="rounded-2xl border border-amber-500/25 bg-zinc-900/50 px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3">
-                    <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-300">
-                      <Scissors className="h-4 w-4" />
-                    </span>
+                )
+              ) : multiClip ? (
+                <InteractiveTimelinePanel
+                  projectId={projectDetail.head.project_id}
+                  onOpenNodeWorkspace={openDepartment}
+                />
+              ) : (
+                /* Unified 1-Clip 4-Layer Timeline View for 30s Single-Take Reels */
+                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-bold text-zinc-100">
-                        Node 5 · Creative Edit Concept Catalog &amp; Isolated Tool Demos
-                      </div>
-                      <div className="text-[11px] text-zinc-400">
-                        Browse all 8 editing techniques, preview 2-second loops, or test isolated Cloud Run tool demos.
-                      </div>
+                      <h3 className="text-sm font-bold text-zinc-100 flex items-center gap-2">
+                        <Film className="h-4 w-4 text-amber-400" />
+                        1-Clip 4-Layer Timeline · {(selectedProjectId || projectDetail.head.project_id).replace(/_/g, " ")}
+                      </h3>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        A 30s reel uses the exact same 4-layer stack as a full music video — click any track to open its Captain.
+                      </p>
                     </div>
+                    <span className="font-mono text-xs text-zinc-400">
+                      {(projectDetail.head.window_start_ms / 1000).toFixed(1)}s → {(projectDetail.head.window_end_ms / 1000).toFixed(1)}s
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openNodeWorkspace("creative_edit")}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 transition"
-                  >
-                    Open 5. Creative Edit Tab <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
 
-                {/* Opt-In Camera & Edit Rhythm Effects Bar (Pure Single Take locked default) */}
-                {effects.length > 0 && (
-                  <div className="rounded-2xl border border-zinc-800 bg-zinc-900/45 p-4 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-300">
-                        <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                        Opt-In Camera &amp; Edit Rhythm Effects (Foundation)
-                      </div>
-                      <span className="text-[11px] text-zinc-500">
-                        Default stays locked on Clean Single Take — opt in to test motion / rhythm polish
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {effects.map((fx) => {
-                        const activeFx = String(finalSnap?.params?.effect_id || "none") === fx.effect_id;
-                        return (
-                          <button
-                            key={fx.effect_id}
-                            type="button"
-                            disabled={composingLabel !== null}
-                            onClick={() => void handleApplyCameraEffect(fx)}
-                            title={fx.description}
-                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition disabled:opacity-40 ${
-                              activeFx
-                                ? "border-amber-400 bg-amber-400/15 text-amber-200 font-semibold"
-                                : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
-                            }`}
-                          >
-                            <span>{fx.label}</span>
-                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] font-mono text-zinc-400">
-                              {fx.category}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                  <div className="space-y-2.5">
+                    {[
+                      {
+                        layer: "Layer 4 · Captions",
+                        dept: "captions",
+                        accent: "border-emerald-500/40 bg-emerald-500/10 text-emerald-200",
+                        detail: String(finalSnap?.params?.caption_style_name || "occ_freedom_charter"),
+                      },
+                      {
+                        layer: "Layer 3 · Color DI",
+                        dept: "color_grade",
+                        accent: "border-amber-500/40 bg-amber-500/10 text-amber-200",
+                        detail: String(nodePreviews?.active_recipe?.color_preset || "french_nocturne_35mm"),
+                      },
+                      {
+                        layer: "Layer 2 · 3D Set & Matte",
+                        dept: "3d_set_world",
+                        accent: "border-violet-500/40 bg-violet-500/10 text-violet-200",
+                        detail: String(nodePreviews?.active_recipe?.set_id || "active_set"),
+                      },
+                      {
+                        layer: "Layer 1 · Base Take (Raw)",
+                        dept: "base_take",
+                        accent: "border-sky-500/40 bg-sky-500/10 text-sky-200",
+                        detail: String(baseTakeSnap?.params?.clip_id || "selected_take"),
+                      },
+                    ].map((tr) => (
+                      <button
+                        key={tr.layer}
+                        type="button"
+                        onClick={() => openDepartment(tr.dept)}
+                        className="w-full grid grid-cols-12 items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/85 p-3 text-left hover:border-amber-400/50 transition"
+                      >
+                        <span className="col-span-4 md:col-span-3 text-xs font-semibold text-zinc-300">
+                          {tr.layer}
+                        </span>
+                        <div className={`col-span-8 md:col-span-9 rounded-lg border px-3 py-2 text-xs font-mono flex items-center justify-between ${tr.accent}`}>
+                          <span>{tr.detail}</span>
+                          <span className="text-[10px] opacity-80">Open Captain →</span>
+                        </div>
+                      </button>
+                    ))}
                   </div>
-                )}
-              </div>
-            ) : (
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-16 text-center text-sm text-zinc-400">
-                No active project selected. Click <strong>New Reel Edit</strong> to render your first cut.
-              </div>
-            )}
-          </div>
-        ) : tab === "lineage" ? (
-          <PipelineLineageTab
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-16 text-center text-sm text-zinc-400">
+              No active project selected. Click <strong>New Video</strong> to start your first cut.
+            </div>
+          )
+        ) : room === "pipeline" ? (
+          <PipelineRoom
             projects={projects}
             selectedProjectId={selectedProjectId}
-            onSelectProject={selectProject}
-            onOpenNodeWorkspace={openNodeWorkspace}
-          />
-        ) : tab === "evidence" ? (
-          <DagEvidenceTab
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            evidence={dagEvidence}
+            dagEvidence={dagEvidence}
             loadingEvidence={loadingEvidence}
             onSelectProject={selectProject}
+            onOpenDepartment={openDepartment}
             onEvidenceAndProjectUpdated={(ev, proj) => {
               setDagEvidence(ev);
               if (proj) {
@@ -746,18 +844,17 @@ export default function StudioPage() {
               if (selectedProjectId) {
                 setLoadingEvidence(true);
                 try {
-                  const ev = await api.dagEvidence(selectedProjectId);
-                  setDagEvidence(ev);
+                  setDagEvidence(await api.dagEvidence(selectedProjectId));
                 } finally {
                   setLoadingEvidence(false);
                 }
               }
             }}
           />
-        ) : tab === "nodes" ? (
-          <NodeCaptainHub
-            activeNode={activeNodeWorkspace}
-            onSelectNode={setActiveNodeWorkspace}
+        ) : (
+          <DepartmentsRoom
+            activeDepartment={activeDept}
+            onSelectDepartment={setActiveDept}
             projects={projects}
             selectedProjectId={selectedProjectId}
             onSelectProject={selectProject}
@@ -767,6 +864,7 @@ export default function StudioPage() {
             songs={songs}
             footage={footage}
             brain={brain}
+            onBrainUpdated={setBrain}
             composingLabel={composingLabel}
             exporting1080p={exporting1080p}
             onExport1080p={handleExport1080p}
@@ -778,11 +876,8 @@ export default function StudioPage() {
             onRefreshProject={async () => {
               if (selectedProjectId) await refreshProjectAndPreviews(selectedProjectId);
             }}
-            onOpenBrain={() => setTab("brain")}
-            onOpenEvidence={() => setTab("evidence")}
+            onOpenPipeline={() => setRoom("pipeline")}
           />
-        ) : (
-          <BrainTab brain={brain} onBrainUpdated={setBrain} />
         )}
       </main>
     </div>

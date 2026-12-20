@@ -762,6 +762,9 @@ export interface ShotLineageRun {
   stages: LineageStageArtifact[];
   critic_loop: CriticIterationAttempt[];
   final_score: number;
+  best_attempt?: number;
+  score_trajectory?: number[];
+  plateau_reason?: string;
   final_video_uri?: string | null;
   final_video_url?: string | null;
   proof_strip_uri?: string | null;
@@ -779,6 +782,7 @@ export interface ProjectLineageResponse {
   project_id: string;
   architecture_version: string;
   updated_at: string;
+  is_single_take_synthesized?: boolean;
   runs: ShotLineageRun[];
   macro_dag_layers: MacroDagLayer[];
 }

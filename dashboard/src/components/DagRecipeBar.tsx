@@ -28,6 +28,7 @@ interface DagRecipeBarProps {
   dagEvidence?: DagEvidenceResponse | null;
   onOpenEvidence?: () => void;
   onOpenNodeWorkspace?: (nodeId: string) => void;
+  compact?: boolean;
 }
 
 export function DagRecipeBar({
@@ -42,6 +43,7 @@ export function DagRecipeBar({
   dagEvidence,
   onOpenEvidence,
   onOpenNodeWorkspace,
+  compact = false,
 }: DagRecipeBarProps) {
   const activeS3 = (project.stages.stage3_rough || []).find(
     (s) => s.version === project.head.active_versions.stage3_rough
@@ -81,7 +83,8 @@ export function DagRecipeBar({
 
   return (
     <div className="space-y-3">
-      {/* Full 8-Node Studio Pipeline Strip — exact 1-to-1 mirror with DAG & Evidence */}
+      {/* Full 8-Node Studio Pipeline Strip — hidden in compact 30s Studio mode to avoid clutter! */}
+      {!compact && (
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {fullDagPills.map((node, idx) => {
@@ -136,6 +139,7 @@ export function DagRecipeBar({
           </button>
         )}
       </div>
+      )}
 
       {/* 4 Quick-Swap Composable Studio Controls: swap any ONE node, freeze the other three */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">

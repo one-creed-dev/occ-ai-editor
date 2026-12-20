@@ -41,79 +41,77 @@ from nodes.world_3d.polyhaven import (
 
 POLYHAVEN_L4_WORLDS: list[dict[str, Any]] = [
     {
-        "set_id": "l4_polyhaven_gothic_church",
-        "label": "Real Gothic Sanctuary · Poly Haven 4K HDRI + Scanned PBR Stone & Chandelier",
+        "set_id": "l4_polyhaven_east_london_underpass",
+        "label": "East London Railway Underpass · Vision-Scouted `birbeck_street_underpass` 4K HDRI",
         "description": (
-            "Zero procedural cubes, zero soupy fog: real photographed `afrikaans_church_interior` 360° HDRI dome "
-            "driving physically accurate church light, flanked by real 4K photogrammetry-scanned `castle_brick_01` "
-            "stone piers, a real sculpted `Chandelier_01` suspended in the crown negative space above Tex, and "
-            "practical `brass_candleholders` rendered through a real Cycles 50mm f/1.8 shallow-DOF cinema lens."
+            "Selected by our Vision-Vetted Poly Haven Asset Scout (9.0/10 brief fit, rejecting bright chapels & "
+            "quaint tourist streets): real photographed East London Bethnal Green brick railway arch underpass "
+            "(`birbeck_street_underpass`) with warm sodium lighting, wet `broken_brick_wall` 4K scanned PBR ground, "
+            "and real Cycles 50mm f/1.8 shallow lens bokeh (ZERO random chandeliers, ZERO procedural cubes!)."
         ),
         "negative_space_design": (
-            "Crown (top 34%): real sculpted `Chandelier_01` + photographed Gothic sanctuary nave in optical f/1.8 bokeh. "
-            "Flanks (0–28% / 72–100%): real 4K scanned `castle_brick_01` piers + warm `brass_candleholders` practicals."
+            "Crown & Flanks: authentic East London brick railway arch + warm sodium streetlights melted into creamy "
+            "50mm f/1.8 optical bokeh behind Tex — zero intrusive floating props."
         ),
-        "hdri_id": "afrikaans_church_interior",
-        "hdri_rot_z_deg": 25.0,
-        "hdri_strength": 0.65,
-        "pbr_id": "castle_brick_01",
-        "crown_model_id": "Chandelier_01",
-        "flank_model_id": "brass_candleholders",
-        "key_rgb": [1.0, 0.78, 0.50],
-        "rim_rgb": [0.38, 0.52, 0.85],
+        "hdri_id": "birbeck_street_underpass",
+        "hdri_rot_z_deg": 18.0,
+        "hdri_strength": 0.72,
+        "pbr_id": "broken_brick_wall",
+        "crown_model_id": None,
+        "flank_model_id": None,
+        "key_rgb": [1.0, 0.74, 0.42],
+        "rim_rgb": [0.35, 0.52, 0.85],
         "relight_strength": 0.30,
         "light_wrap_strength": 0.24,
-        "exposure": -0.75,
+        "exposure": -0.55,
     },
     {
-        "set_id": "l4_polyhaven_abbey_cloister",
-        "label": "Real Medieval Abbey Cloister · 4K Photogrammetry Slate & Sculpted Statue",
+        "set_id": "l4_polyhaven_dark_stone_vault",
+        "label": "Low-Key Gothic Stone Sanctuary · Vision-Scouted `church_museum_table` + Sculpted Statue",
         "description": (
-            "Authentic photographed `bellapais_abbey_cloister` 360° HDRI surrounding real 4K scanned "
-            "`castle_wall_slates` masonry & rain-damp flagstones, anchored by a real sculpted `gothic_statue` "
-            "on a stone plinth in the right flank negative space and hanging `Lantern_01` iron practicals "
-            "shot with a 50mm f/1.8 Cycles cinema lens."
+            "Selected by our Vision-Vetted Poly Haven Asset Scout (rejecting sunny bright chapels): genuinely dark, "
+            "low-key historic stone sanctuary (`church_museum_table`) with 4K photogrammetry `castle_wall_slates` "
+            "flanking masonry, sculpted `gothic_statue`, and dramatic chiaroscuro 50mm f/1.8 cinema optics."
         ),
         "negative_space_design": (
-            "Crown (top 34%): real medieval Bellapais abbey stone arches in creamy f/1.8 bokeh. "
-            "Left & Right flanks: sculpted `gothic_statue` + warm practical `Lantern_01` casting amber rim light."
+            "Crown: deep dark historic stone sanctuary shadows. Right flank: sculpted `gothic_statue` catching warm "
+            "chiaroscuro key light in shallow f/1.8 bokeh."
         ),
-        "hdri_id": "bellapais_abbey_cloister",
-        "hdri_rot_z_deg": 110.0,
-        "hdri_strength": 0.92,
+        "hdri_id": "church_museum_table",
+        "hdri_rot_z_deg": 95.0,
+        "hdri_strength": 0.85,
         "pbr_id": "castle_wall_slates",
-        "crown_model_id": "lantern_chandelier_01",
+        "crown_model_id": None,
         "flank_model_id": "gothic_statue",
-        "key_rgb": [0.84, 0.90, 1.0],
-        "rim_rgb": [1.0, 0.68, 0.34],
-        "relight_strength": 0.28,
-        "light_wrap_strength": 0.22,
-        "exposure": -0.05,
+        "key_rgb": [0.95, 0.82, 0.62],
+        "rim_rgb": [0.38, 0.52, 0.82],
+        "relight_strength": 0.30,
+        "light_wrap_strength": 0.24,
+        "exposure": -0.35,
     },
     {
-        "set_id": "l4_polyhaven_london_night",
-        "label": "Real Nocturnal Cobblestone Alley · 4K Night HDRI + Wet Scanned Brick Bokeh",
+        "set_id": "l4_polyhaven_nocturnal_courtyard",
+        "label": "Nocturnal Stone Courtyard · `courtyard_night` 4K HDRI + Wet Scanned Brick",
         "description": (
-            "Directly bridges Little History's gritty nocturnal London street aesthetic into true 3D: "
-            "real `cobblestone_street_night` 360° HDRI + wet 4K photogrammetry `brick_wall_02` flanking walls + "
-            "sculpted iron `Lantern_01` practicals casting warm sodium highlights across rain-slick cobbles "
-            "with real 50mm f/1.8 circular optical bokeh."
+            "Deep twilight indigo night sky & warm amber courtyard shadows (`courtyard_night` 4K HDRI) over wet "
+            "4K photogrammetry `brick_wall_02` masonry with subtle wrought-iron `Lantern_01` practicals and creamy "
+            "50mm f/1.8 optical bokeh (zero oversized floating ceiling props!)."
         ),
         "negative_space_design": (
-            "Crown (top 34%): real nocturnal street lamps melted into creamy 50mm f/1.8 bokeh. "
-            "Left & Right flanks: wet 4K scanned `brick_wall_02` + hanging iron `Lantern_01` sodium practicals."
+            "Crown: deep twilight blue-black night sky. Flanks: warm amber stone architecture & wrought-iron "
+            "lantern bokeh framing Tex."
         ),
         "hdri_id": "courtyard_night",
         "hdri_rot_z_deg": 40.0,
-        "hdri_strength": 0.52,
+        "hdri_strength": 0.56,
         "pbr_id": "brick_wall_02",
-        "crown_model_id": "lantern_chandelier_01",
+        "crown_model_id": None,
         "flank_model_id": "Lantern_01",
         "key_rgb": [1.0, 0.70, 0.38],
         "rim_rgb": [0.35, 0.55, 0.96],
         "relight_strength": 0.32,
         "light_wrap_strength": 0.24,
-        "exposure": -0.95,
+        "exposure": -0.85,
     },
 ]
 

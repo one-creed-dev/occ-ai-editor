@@ -310,8 +310,9 @@ def run_full_master_l0_l1(
             else None
         )
 
-        print(f"[full_master] Rendering FULL 3:01 L1 Cinema Polish ({len(clip_paths_l1)} clips)...", flush=True)
+        print("[full_master] Rendering FULL 3:01 L1 Cinema Polish (CAPTION-FREE base for strict DAG separation)...", flush=True)
         l1_mp4_raw = tmp_dir / "full_L1_cinema_polish_raw.mp4"
+        l1_mp4_spliced = tmp_dir / "full_L1_cinema_polish_spliced.mp4"
         l1_mp4 = tmp_dir / "full_L1_cinema_polish.mp4"
         render_timeline_segment(
             timeline=tl_l1,
@@ -326,9 +327,11 @@ def run_full_master_l0_l1(
             target_height=target_height,
             grade_mode="bw_cinema_high_contrast",
             title_style_tier="cinema_editorial",
+            render_titles=False,  # STRICT DAG SEPARATION: Node 8 Captions burns ONCE at the very end!
         )
-        # Upgrade L1 Cinema Polish Master with ALL pre-verified Hollywood Layer-First VFX Captain passes (0% AI Tex!)
+        # Splice ALL caption-free v5.1 Hollywood VFX Captain passes (0% AI Tex!) cleanly BEFORE Node 8 Captions!
         from nodes.creative_edit.showdown import splice_vfx_passes_into_master
+        from nodes.creative_edit.timeline import apply_timeline_titles_to_video
 
         def _maybe_vfx_pass(fname: str) -> Path | None:
             key = f"creative_edit/{project_id}/vfx_passes/{fname}"
@@ -337,25 +340,39 @@ def run_full_master_l0_l1(
             return None
 
         l1_splices: list[tuple[float, float, Path]] = []
+        p_tat = _maybe_vfx_pass("v51_tattoo_macro_snap_018.mp4")
+        if p_tat:
+            l1_splices.append((18.50, 20.40, p_tat))
         p_grid = _maybe_vfx_pass("v5_matte_grid_021.mp4")
         if p_grid:
             l1_splices.append((21.30, 23.80, p_grid))
-        p_shatter = _maybe_vfx_pass("v5_3d_refractive_shatter_110.mp4")
+        p_shatter = _maybe_vfx_pass("v51_shatter_laminated_hold.mp4") or _maybe_vfx_pass("v5_3d_refractive_shatter_110.mp4")
         if p_shatter:
             l1_splices.append((69.50, 72.50, p_shatter))
-        p_skull = _maybe_vfx_pass("v5_face_wipe_skull_141.mp4")
+        p_skull = _maybe_vfx_pass("v51_skull_peel_snapback_141.mp4") or _maybe_vfx_pass("v5_face_wipe_skull_141.mp4")
         if p_skull:
             l1_splices.append((100.50, 103.20, p_skull))
-        p_outro = _maybe_vfx_pass("v5_parallax_outro_242.mp4")
+        p_outro = _maybe_vfx_pass("v51_outro_uk_night_moon.mp4") or _maybe_vfx_pass("v5_parallax_outro_242.mp4")
         if p_outro:
             l1_splices.append((161.20, 171.70, p_outro))
 
         if l1_splices:
-            print(f"[full_master] Splicing {len(l1_splices)} Hollywood Layer-First v5.0 VFX passes (0% AI Tex!) into L1 master...", flush=True)
-            splice_vfx_passes_into_master(base_mp4=l1_mp4_raw, splices=l1_splices, output_mp4=l1_mp4)
+            print(f"[full_master] Splicing {len(l1_splices)} caption-free v5.1 VFX passes into L1 master...", flush=True)
+            splice_vfx_passes_into_master(base_mp4=l1_mp4_raw, splices=l1_splices, output_mp4=l1_mp4_spliced)
             l1_mp4_raw.unlink(missing_ok=True)
         else:
-            l1_mp4_raw.replace(l1_mp4)
+            l1_mp4_raw.replace(l1_mp4_spliced)
+
+        # NODE 8 CAPTIONS CAPTAIN: Burn ALL subtitles ONCE over the unified graded + VFX-spliced master (ZERO font shifts!)
+        print("[full_master] Running Node 8 Captions Captain ONCE across entire 3:01 L1 master...", flush=True)
+        apply_timeline_titles_to_video(
+            timeline=tl_l1,
+            input_mp4=l1_mp4_spliced,
+            output_mp4=l1_mp4,
+            start_ms=0,
+            title_style_tier="cinema_editorial",
+        )
+        l1_mp4_spliced.unlink(missing_ok=True)
         l1_sheet = tmp_dir / "full_L1_sheet.jpg"
         if ref_local and ref_local.exists():
             build_before_after_sheet(
@@ -435,10 +452,17 @@ def run_l2_vfx_showdowns_and_l3(
                 return storage.materialize_uri(storage.uri_for(settings.bucket_proxies, key), cache_dir)
             return None
 
-        v5_shatter = _maybe_vfx("v5_3d_refractive_shatter_110.mp4")
-        v5_face_wipe = _maybe_vfx("v5_face_wipe_skull_141.mp4")
+        v51_shatter_a = _maybe_vfx("v51_shatter_laminated_hold.mp4") or _maybe_vfx("v5_3d_refractive_shatter_110.mp4")
+        v51_shatter_b = _maybe_vfx("v51_shatter_tempered_explosive.mp4")
+        v51_shatter_c = _maybe_vfx("v51_shatter_hairline_french.mp4")
+        v51_skull_a = _maybe_vfx("v51_skull_peel_snapback_141.mp4") or _maybe_vfx("v5_face_wipe_skull_141.mp4")
+        v51_skull_b = _maybe_vfx("v51_skull_peel_hold_141.mp4")
         v5_matte_grid = _maybe_vfx("v5_matte_grid_021.mp4")
-        v5_parallax_outro = _maybe_vfx("v5_parallax_outro_242.mp4")
+        v51_outro_moon = _maybe_vfx("v51_outro_uk_night_moon.mp4") or _maybe_vfx("v5_parallax_outro_242.mp4")
+        v51_outro_pure = _maybe_vfx("v51_outro_uk_night_pure.mp4")
+        v51_tat_a = _maybe_vfx("v51_tattoo_macro_snap_018.mp4")
+        v51_tat_b = _maybe_vfx("v51_tattoo_double_exp_018.mp4")
+        v51_tat_c = _maybe_vfx("v51_tattoo_anamorphic_018.mp4")
 
         # 1. SHOWDOWN 1: Intro Transitions & Title Card (0:00-0:11)
         def _clone_intro(tr0: str, tr1: str, title_tier: str, zoom: float = 1.0) -> OCCTimeline:
@@ -474,23 +498,9 @@ def run_l2_vfx_showdowns_and_l3(
                 {
                     "title": "Silver-Halide Atmospheric Breath + Slow Cinema Push",
                     "technique": "Dreamy 35mm silver-halide halation across both transitions + subtle 1.05x dolly push-in on establishing road & Tex entrance.",
-                    "engine_used": "occ_silver_halation_dolly_v4.2",
+                    "engine_used": "occ_silver_halation_dolly_v5.1",
                     "timeline": _clone_intro("silver_halation_fade", "silver_halation_fade", "cinema_editorial", zoom=1.05),
                     "apply_params": {"tr_000": "silver_halation_fade", "tr_001": "silver_halation_fade", "zoom_end_scale": 1.05},
-                },
-                {
-                    "title": "Mechanical Shutter Flash Cut + Kinetic Glow Title",
-                    "technique": "Crisp 2-frame mechanical camera shutter pulse on the sky reveal + kinetic push + bold editorial title.",
-                    "engine_used": "occ_shutter_kinetic_v4.2",
-                    "timeline": _clone_intro("shutter_flash_cut", "luma_bleed_dissolve", "kinetic_glow", zoom=1.06),
-                    "apply_params": {"tr_000": "shutter_flash_cut", "tr_001": "luma_bleed_dissolve", "title_style_tier": "kinetic_glow"},
-                },
-                {
-                    "title": "Clean Linear Replica Baseline (Control)",
-                    "technique": "Standard cubic dissolve baseline without editorial glow.",
-                    "engine_used": "occ_replica_baseline",
-                    "timeline": _clone_intro("luma_dissolve", "luma_dissolve", "replica"),
-                    "apply_params": {"tr_000": "luma_dissolve", "tr_001": "luma_dissolve", "title_style_tier": "replica"},
                 },
             ],
             clip_local_paths=cp_intro,
@@ -505,48 +515,43 @@ def run_l2_vfx_showdowns_and_l3(
         state = ladder_svc.load(project_id)
         state = ladder_svc.upsert_showdown(state, sd_intro)
 
-        # 2. SHOWDOWN 2: Bullet Shatter Burst (1:09.5-1:12.5 — "GRIP THE .38")
+        # 2. SHOWDOWN 2: Asymmetric Voronoi Curved-Lens Glass Shatter (1:09.5-1:12.5 — ZERO Kling leftovers, ZERO filler!)
         cp_bullet = _materialize_clips_for_window(base_l1, 69500, 72500, storage, cache_dir, uri_cache)
-        bullet_impacts = [70.54, 70.67, 70.79]
-        bullet_specs: list[dict[str, Any]] = [
-            {
-                "title": "Luma-Keyed Spiderweb Glass + Gunshot Recoil & Muzzle Flash",
-                "technique": "All 8 bullet shatter layers cleanly luma-keyed (zero black box) + 2-frame muzzle-flash exposure burst + physical camera recoil jolt on each hit.",
-                "engine_used": "occ_bullet_recoil_muzzle_v4.2",
-                "timeline": base_l1,
-                "post_vfx_mode": "bullet_recoil_muzzle",
-                "impact_times_abs_s": bullet_impacts,
-            },
-            {
-                "title": "Chromatic Shockwave Fracture + Radial Impact Punch",
-                "technique": "High-impact radial zoom shockwave + crisp cinema cyan/silver chromatic split + specular fracture bloom on every gunshot.",
-                "engine_used": "occ_chromatic_shockwave_v4.2",
-                "timeline": base_l1,
-                "post_vfx_mode": "bullet_chromatic_shockwave",
-                "impact_times_abs_s": bullet_impacts,
-            },
-            {
-                "title": "Clean Luma-Keyed Glass Fracture (Zero Shake Restraint)",
-                "technique": "Pure high-fashion restrained execution: razor-clean luma-keyed spiderweb glass cracks over Tex with zero camera shake.",
-                "engine_used": "occ_clean_luma_key_glass",
-                "timeline": base_l1,
-            },
-        ]
-        if v5_shatter is not None:
-            bullet_specs.insert(
-                0,
+        bullet_specs: list[dict[str, Any]] = []
+        if v51_shatter_a is not None:
+            bullet_specs.append(
                 {
-                    "title": "Blender 5.3 3D Refractive Glass Shatter + Optical Refraction (0% AI Tex)",
-                    "technique": "Hollywood layered VFX: 100% untouched real camera Tex optically refracted (`cv2.remap`) through pulverized bullet craters & branching spiderweb fractures + Blender 5.3 Cycles 3D flying glass splinters with shallow lens DOF.",
-                    "engine_used": "vfx_foundry:vfx_3d_lens_shatter (Blender 5.3 Cycles + cv2.remap)",
+                    "title": "Asymmetric Laminated Lens Fracture (Held Until Scene Cut · 0% AI Tex)",
+                    "technique": "True asymmetric Voronoi curved-lens fracture + per-shard Snell refraction bending Tex's real face + conchoidal jagged craters + Blender Cycles 3D flying splinters — stays shattered until the camera cut.",
+                    "engine_used": "vfx_foundry:voronoi_curved_lens_v3 (laminated_asymmetric_hold)",
                     "timeline": base_l1,
-                    "prebuilt_video_path": v5_shatter,
-                },
+                    "prebuilt_video_path": v51_shatter_a,
+                }
+            )
+        if v51_shatter_b is not None:
+            bullet_specs.append(
+                {
+                    "title": "Explosive Tempered Curved-Lens Shatter + Deep Optical Displacement",
+                    "technique": "Wider asymmetric tempered-glass stress network + aggressive 21px shard optical refraction + dense Blender Cycles 3D flying glass splinters.",
+                    "engine_used": "vfx_foundry:voronoi_curved_lens_v3 (tempered_explosive_splinters)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v51_shatter_b,
+                }
+            )
+        if v51_shatter_c is not None:
+            bullet_specs.append(
+                {
+                    "title": "Restrained French-Cinema Hairline Fracture (Readable Expression Hold)",
+                    "technique": "Subtle high-fashion asymmetric hairline cracks & delicate 11.5px optical plane shift keeping Tex's eyes cleanly readable behind the broken glass.",
+                    "engine_used": "vfx_foundry:voronoi_curved_lens_v3 (hairline_french_restraint)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v51_shatter_c,
+                }
             )
         sd_bullet = run_vfx_showdown_for_set_piece(
             set_piece_id="bullet_shatter_110",
             title="Bullet Shatter Burst · 'GRIP THE .38' (1:09.5–1:12.5)",
-            description="Hollywood Layer-First 3D glass refraction & Cycles flying splinters around 100% untouched real camera Tex (ZERO AI subject replacement!).",
+            description="3 serious asymmetric Voronoi curved-lens optical refraction & Cycles 3D splinter variations (0% leftover Kling overlays, 0% filler trash!).",
             start_s=69.5,
             end_s=72.5,
             base_timeline=base_l1,
@@ -562,52 +567,33 @@ def run_l2_vfx_showdowns_and_l3(
         )
         state = ladder_svc.upsert_showdown(state, sd_bullet)
 
-        # 3. SHOWDOWN 3: Skull / Zombie Strobe (1:40.5-1:43.2 — "RIP HIS WHOLE FACE OUT")
+        # 3. SHOWDOWN 3: Frame-Locked Anatomical Skull Hand-Peel (1:40.5-1:43.2 — ZERO floating sticker!)
         cp_skull = _materialize_clips_for_window(base_l1, 100500, 103200, storage, cache_dir, uri_cache)
-        skull_impacts = [101.58, 101.71, 101.83, 101.96]
-        tl_skull_bleed = OCCTimeline.model_validate(base_l1.model_dump(mode="json"))
-        for i, c in enumerate(tl_skull_bleed.clips):
-            if c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
-                tl_skull_bleed.clips[i] = c.model_copy(update={"blend_mode": "screen", "opacity": 0.88, "fade_in_ms": 30, "fade_out_ms": 30})
-        skull_specs: list[dict[str, Any]] = [
-            {
-                "title": "Silver-Halide X-Ray Strobe + Micro-Zoom Punch",
-                "technique": "Frame-locked 2-frame skull strobes supercharged with 35mm silver-halide flash peaks + 1.08x optical punch-in on each hit.",
-                "engine_used": "occ_skull_xray_punch_v4.2",
-                "timeline": base_l1,
-                "post_vfx_mode": "skull_xray_punch",
-                "impact_times_abs_s": skull_impacts,
-            },
-            {
-                "title": "Luminance Double-Exposure Bone Bleed",
-                "technique": "Screen-blended double-exposure where the skull highlights burn through Tex's lit face skin while his hand & dreads stay locked.",
-                "engine_used": "occ_bone_double_exposure_v4.2",
-                "timeline": tl_skull_bleed,
-                "post_vfx_mode": "skull_xray_punch",
-                "impact_times_abs_s": skull_impacts,
-            },
-            {
-                "title": "Clean Hard Strobe Replica (Baseline)",
-                "technique": "Sharp 2-frame hard-cut skull strobe strictly matching original DaVinci beat timing.",
-                "engine_used": "occ_skull_replica",
-                "timeline": base_l1,
-            },
-        ]
-        if v5_face_wipe is not None:
-            skull_specs.insert(
-                0,
+        skull_specs: list[dict[str, Any]] = []
+        if v51_skull_a is not None:
+            skull_specs.append(
                 {
-                    "title": "MediaPipe 3D Face-Tracked Hand-Wipe Skull Reveal (0% AI Tex)",
-                    "technique": "478-point 3D FaceMesh + 21-point HandLandmarker: as Tex drags his real hand down his face, everything ABOVE his hand reveals a 1:1 scale-locked photoreal monochrome skull matching his exact Rembrandt shadow, everything BELOW stays real flesh, and his real hand stays cleanly ON TOP.",
-                    "engine_used": "vfx_foundry:vfx_face_wipe_reveal (MediaPipe 478pt + Studio Bone Plate)",
+                    "title": "Frame-Locked Anatomical Skull Hand-Peel + Snap-Back",
+                    "technique": "Anatomical skull sculpted 1:1 recessed inside Tex's exact half-shadow lighting & head angle, rigidly motion-tracked behind his descending real hand (100% real ear, dreads, jacket, hand ON TOP) before snapping back to flesh.",
+                    "engine_used": "vfx_foundry:frame_locked_skull_peel_v5.1 (snap_back)",
                     "timeline": base_l1,
-                    "prebuilt_video_path": v5_face_wipe,
-                },
+                    "prebuilt_video_path": v51_skull_a,
+                }
+            )
+        if v51_skull_b is not None:
+            skull_specs.append(
+                {
+                    "title": "Frame-Locked Anatomical Skull Hand-Peel (Held Until Cut)",
+                    "technique": "Same 1:1 recessed anatomical half-shadow skull peeled behind Tex's descending hand and held relentlessly until the cut.",
+                    "engine_used": "vfx_foundry:frame_locked_skull_peel_v5.1 (hold_to_cut)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v51_skull_b,
+                }
             )
         sd_skull = run_vfx_showdown_for_set_piece(
             set_piece_id="skull_strobe_141",
-            title="Skull / Zombie Hand-Wipe · 'RIP HIS WHOLE FACE OUT' (1:40.5–1:43.2)",
-            description="Hollywood 3D face-tracked hand-wipe skull reveal keeping Tex's real hand on top & 100% real hood/dreads untouched (0% AI Tex replacement!).",
+            title="Anatomical Skull Hand-Peel · 'RIP HIS WHOLE FACE OUT' (1:40.5–1:43.2)",
+            description="Tex's exact anatomical skull recessed inside his real head & half-shadow lighting, peeled behind his real descending hand (ZERO floating sticker!).",
             start_s=100.5,
             end_s=103.2,
             base_timeline=base_l1,
@@ -729,37 +715,33 @@ def run_l2_vfx_showdowns_and_l3(
         )
         state = ladder_svc.upsert_showdown(state, sd_pip)
 
-        # 6. SHOWDOWN 6: Outro Continuous Camera Tilt Up Into Moonlit London Sky (2:41.5-2:56.0)
-        cp_outro = _materialize_clips_for_window(base_l1, 161500, 176000, storage, cache_dir, uri_cache)
-        outro_specs: list[dict[str, Any]] = [
-            {
-                "title": "Keyframed Seamless Sky Pan Up + Golden @ONLYONETEX Exit Card",
-                "technique": "Full DaVinci keyframed vertical pan (`tl_038` + seamless moonlit skyline `tl_071`) gliding up into the centered golden halation Exit Card.",
-                "engine_used": "occ_keyframed_sky_pan_v4.3",
-                "timeline": base_l1,
-            },
-            {
-                "title": "Replica Sky Pan Baseline",
-                "technique": "Direct keyframed L0 pan-up timing.",
-                "engine_used": "occ_outro_replica",
-                "timeline": tl,
-            },
-        ]
-        if v5_parallax_outro is not None:
-            outro_specs.insert(
-                0,
+        # 6. SHOWDOWN 6: Untouched-Frame-1 Realistic UK Night Sky Outro Tilt-Up (2:41.2-2:51.7 — ZERO NASA, ZERO garbage baselines!)
+        cp_outro = _materialize_clips_for_window(base_l1, 161200, 171700, storage, cache_dir, uri_cache)
+        outro_specs: list[dict[str, Any]] = []
+        if v51_outro_moon is not None:
+            outro_specs.append(
                 {
-                    "title": "2.5D Parallax Starry Sky Camera Tilt-Up + Matted Real Tex (0% AI Tex)",
-                    "technique": "Hollywood 2.5D layered camera rig: 100% real untouched Tex matted cleanly (`RVM ResNet50 + ISNet`) drops out at 1.0x speed while pure starry night sky & glowing full moon (ZERO duplicate city skyline!) glide down at 0.55x parallax with vertical shutter blur into centered `@ONLYONETEX`.",
-                    "engine_used": "vfx_foundry:vfx_parallax_camera_rig (2.5D Real Tex + Starry Sky)",
+                    "title": "Untouched Frame-1 Tilt → Real UK Night Sky + Modest Moon (`moonless_golf` 4K HDRI)",
+                    "technique": "100% untouched Frame 1 bokeh -> organic spring-damped upward camera tilt into real photographed CC0 UK night sky (`moonless_golf`) + subtle 35mm moon + handheld settle into `@ONLYONETEX`.",
+                    "engine_used": "vfx_foundry:untouched_frame1_uk_sky_v5.1 (moon)",
                     "timeline": base_l1,
-                    "prebuilt_video_path": v5_parallax_outro,
-                },
+                    "prebuilt_video_path": v51_outro_moon,
+                }
+            )
+        if v51_outro_pure is not None:
+            outro_specs.append(
+                {
+                    "title": "Untouched Frame-1 Tilt → Pure Moonless Obsidian UK Night Sky",
+                    "technique": "Ultra-restrained French-cinema alternative: 100% untouched Frame 1 tilting organically into pure dark photographed UK night sky & sparse pinpoint stars -> `@ONLYONETEX`.",
+                    "engine_used": "vfx_foundry:untouched_frame1_uk_sky_v5.1 (moonless)",
+                    "timeline": base_l1,
+                    "prebuilt_video_path": v51_outro_pure,
+                }
             )
         sd_outro = run_vfx_showdown_for_set_piece(
             set_piece_id="outro_sky_tilt_242",
-            title="Outro 2.5D Parallax Sky Tilt & Exit Card (2:41.2–2:52.0)",
-            description="True 2.5D parallax upward camera tilt off 100% real matted Tex into pure starry moonlit sky & `@ONLYONETEX` exit card (0% AI Tex replacement!).",
+            title="Outro Untouched-Frame-1 Realistic UK Sky Tilt (2:41.2–2:51.7)",
+            description="Zero Frame-1 bokeh swap + real photographed CC0 UK night sky (`moonless_golf`, NOT NASA Hubble) + organic spring-damped settle.",
             start_s=161.2,
             end_s=171.7,
             base_timeline=base_l1,
@@ -774,6 +756,35 @@ def run_l2_vfx_showdowns_and_l3(
             target_height=target_height,
         )
         state = ladder_svc.upsert_showdown(state, sd_outro)
+
+        # 7. SHOWDOWN 7: 0:18 Hand-Tattoo Cutaway B-Roll Craft Lab (3 Cinema Treatments!)
+        if v51_tat_a or v51_tat_b or v51_tat_c:
+            cp_tat = _materialize_clips_for_window(base_l1, 18500, 20400, storage, cache_dir, uri_cache)
+            tat_specs: list[dict[str, Any]] = []
+            if v51_tat_a:
+                tat_specs.append({"title": "Macro Speed-Ramp Snap + Noir Vignette", "technique": "Exponential snap push into the hand tattoo ink with mid-shot speed ramp & noir vignette.", "engine_used": "vfx_foundry:broll_macro_snap_v5.1", "timeline": base_l1, "prebuilt_video_path": v51_tat_a})
+            if v51_tat_b:
+                tat_specs.append({"title": "35mm Double-Exposure Ink Burn Over Performance", "technique": "Macro hand tattoo blended in 35mm optical double-exposure over Tex's live hooded silhouette.", "engine_used": "vfx_foundry:broll_double_exp_v5.1", "timeline": base_l1, "prebuilt_video_path": v51_tat_b})
+            if v51_tat_c:
+                tat_specs.append({"title": "2.39:1 Anamorphic Letterbox Insert + Silver Flash", "technique": "Brief widescreen 2.39:1 cinema frame insert isolating the tattoo with a crisp silver-halide flash exit.", "engine_used": "vfx_foundry:broll_anamorphic_v5.1", "timeline": base_l1, "prebuilt_video_path": v51_tat_c})
+            sd_tat = run_vfx_showdown_for_set_piece(
+                set_piece_id="tattoo_broll_018",
+                title="Hand-Tattoo B-Roll Craft Lab (0:18.5–0:20.4)",
+                description="3 cinema craft upgrades turning the raw hand-tattoo cutaway into a cohesive high-fashion 35mm B-roll beat.",
+                start_s=18.5,
+                end_s=20.4,
+                base_timeline=base_l1,
+                candidate_specs=tat_specs,
+                clip_local_paths=cp_tat,
+                audio_source_path=ref_local,
+                work_dir=tmp_dir / "sd_tattoo",
+                models_dir=models_dir,
+                settings=settings,
+                storage=storage,
+                gemini=gemini,
+                target_height=target_height,
+            )
+            state = ladder_svc.upsert_showdown(state, sd_tat)
 
         # Update L2 Ladder summary
         sd_avg = round(

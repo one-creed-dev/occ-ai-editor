@@ -52,6 +52,263 @@ def _ensure_mediapipe_model(models_dir: Path, filename: str, storage: StorageBac
     raise FileNotFoundError(f"MediaPipe model '{filename}' not found in {models_dir} or gs://{bucket_brain}/models/")
 
 
+def render_frame_locked_skull_hand_peel(
+    *,
+    input_mp4: Path,
+    matched_skull_frame_path: Path,
+    ref_frame_rel_s: float,
+    output_mp4: Path,
+    window_start_s: float,
+    wipe_start_abs_s: float,
+    wipe_end_abs_s: float,
+    models_dir: Path,
+    storage: StorageBackend | None = None,
+    hold_after_wipe_s: float = 0.55,
+    snap_back: bool = True,
+) -> Path:
+    """v5.1 Hollywood Frame-Locked Anatomical Skull Hand-Peel Reveal:
+    Uses an anatomically recessed skull sculpted 1:1 on Tex's EXACT reference frame (`matched_skull_frame_path`),
+    rigidly motion-tracked to every frame via MediaPipe 478-pt FaceMesh delta (`estimateAffinePartial2D`),
+    and peeled cleanly ONLY inside his face contour ABOVE his MediaPipe-tracked descending real hand
+    (100% real live hood, dreads, ear, jacket, hand ON TOP, and background — ZERO floating sticker look!).
+    """
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+
+    face_model = _ensure_mediapipe_model(models_dir, "face_landmarker.task", storage)
+    hand_model = _ensure_mediapipe_model(models_dir, "hand_landmarker.task", storage)
+
+    cap = cv2.VideoCapture(str(input_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open {input_mp4}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+
+    frames_rgb: list[np.ndarray] = []
+    while True:
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            break
+        frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    cap.release()
+    n_frames = len(frames_rgb)
+    if n_frames == 0:
+        raise RuntimeError(f"No frames in {input_mp4}")
+
+    sk_bgr = cv2.imread(str(matched_skull_frame_path), cv2.IMREAD_COLOR)
+    if sk_bgr is None:
+        raise FileNotFoundError(f"Could not read matched skull frame: {matched_skull_frame_path}")
+    sk_plate = cv2.cvtColor(cv2.resize(sk_bgr, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+    # Track 478-pt face + 21-pt hand on night-lifted frames
+    face_opts = mp_vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=str(face_model)),
+        running_mode=mp_vision.RunningMode.IMAGE,
+        num_faces=1,
+        min_face_detection_confidence=0.22,
+        min_face_presence_confidence=0.22,
+        min_tracking_confidence=0.22,
+    )
+    hand_opts = mp_vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=str(hand_model)),
+        running_mode=mp_vision.RunningMode.IMAGE,
+        num_hands=2,
+        min_hand_detection_confidence=0.20,
+        min_hand_presence_confidence=0.20,
+        min_tracking_confidence=0.20,
+    )
+
+    face_oval_seq: list[np.ndarray | None] = [None] * n_frames
+    hand_pts_seq: list[list[np.ndarray]] = [[] for _ in range(n_frames)]
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+
+    with mp_vision.FaceLandmarker.create_from_options(face_opts) as fl, mp_vision.HandLandmarker.create_from_options(hand_opts) as hl:
+        for fi, rgb in enumerate(frames_rgb):
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            lifted = clahe.apply(np.clip(np.power(gray.astype(np.float32) / 255.0, 0.55) * 255.0, 0, 255).astype(np.uint8))
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(lifted, cv2.COLOR_GRAY2RGB))
+            f_res = fl.detect(mp_img)
+            if f_res.face_landmarks:
+                lms = f_res.face_landmarks[0]
+                face_oval_seq[fi] = np.array([[lms[idx].x * w, lms[idx].y * h] for idx in FACE_OVAL_INDICES], dtype=np.float32)
+            h_res = hl.detect(mp_img)
+            if h_res.hand_landmarks:
+                for hlms in h_res.hand_landmarks:
+                    hand_pts_seq[fi].append(np.array([[p.x * w, p.y * h] for p in hlms], dtype=np.float32))
+
+    # Interpolate face oval smoothly across hand-occluded frames
+    valid_f = [i for i, o in enumerate(face_oval_seq) if o is not None]
+    ref_fi = min(n_frames - 1, max(0, int(round(ref_frame_rel_s * fps))))
+    if not valid_f:
+        raise RuntimeError("FaceLandmarker could not detect face on any frame.")
+    for i in range(n_frames):
+        if face_oval_seq[i] is None:
+            pv = [v for v in valid_f if v < i]
+            nv = [v for v in valid_f if v > i]
+            if pv and nv:
+                p0, p1 = pv[-1], nv[0]
+                u = (i - p0) / float(p1 - p0)
+                face_oval_seq[i] = face_oval_seq[p0] * (1.0 - u) + face_oval_seq[p1] * u  # type: ignore[operator]
+            elif pv:
+                face_oval_seq[i] = face_oval_seq[pv[-1]]
+            else:
+                face_oval_seq[i] = face_oval_seq[nv[0]]
+
+    smooth_oval = [
+        np.mean([face_oval_seq[k] for k in range(max(0, i - 1), min(n_frames, i + 2))], axis=0).astype(np.float32)
+        for i in range(n_frames)
+    ]
+    ref_oval = smooth_oval[ref_fi]
+
+    # Build a generous soft skull-region mask on the reference frame (expanded slightly around forehead/jaw so
+    # the entire recessed cranium & chin blend seamlessly into the real hair/neck shadow with ZERO hard border!)
+    rcx, rcy = float(np.mean(ref_oval[:, 0])), float(np.mean(ref_oval[:, 1]))
+    ref_exp = ref_oval.copy()
+    ref_exp[:, 0] = rcx + (ref_exp[:, 0] - rcx) * 1.24
+    ref_exp[:, 1] = rcy + (ref_exp[:, 1] - rcy) * 1.26
+    ref_face_mask = np.zeros((h, w), dtype=np.float32)
+    cv2.fillPoly(ref_face_mask, [np.round(ref_exp).astype(np.int32)], 1.0)
+    ref_h = float(np.max(ref_oval[:, 1]) - np.min(ref_oval[:, 1]))
+    kf = max(15, int(round(ref_h * 0.22)) | 1)
+    ref_face_soft = cv2.GaussianBlur(ref_face_mask, (kf, kf), ref_h * 0.08)
+
+    tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_peel_noaudio.mp4")
+    enc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.3f}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_vid),
+        ],
+        stdin=subprocess.PIPE,
+    )
+
+    wipe_frontier_norm = 0.0
+    grid_y = np.arange(h, dtype=np.float32)[:, None]
+
+    try:
+        for fi, rgb in enumerate(frames_rgb):
+            abs_t = window_start_s + (fi / fps)
+            bf = rgb.astype(np.float32) / 255.0
+
+            end_limit = (wipe_end_abs_s + hold_after_wipe_s + 0.20) if snap_back else 1e9
+            if wipe_start_abs_s <= abs_t <= end_limit:
+                oval = smooth_oval[fi]
+                y_top = float(np.min(oval[:, 1])) - ref_h * 0.14
+                y_bot = float(np.max(oval[:, 1])) + ref_h * 0.12
+                face_h = max(24.0, y_bot - y_top)
+
+                time_prog = max(0.0, min(1.0, (abs_t - wipe_start_abs_s) / max(0.15, wipe_end_abs_s - wipe_start_abs_s)))
+                hand_prog = None
+                if hand_pts_seq[fi]:
+                    all_hy = np.concatenate([hp[:, 1] for hp in hand_pts_seq[fi]])
+                    hand_top_y = float(np.percentile(all_hy, 25))
+                    hand_prog = max(0.0, min(1.18, (hand_top_y - y_top) / face_h))
+
+                target_prog = max(time_prog, hand_prog) if hand_prog is not None else time_prog
+                wipe_frontier_norm = max(wipe_frontier_norm, min(1.15, target_prog))
+
+                if snap_back and abs_t > wipe_end_abs_s + hold_after_wipe_s:
+                    reveal_s = 1.0 - max(0.0, min(1.0, (abs_t - (wipe_end_abs_s + hold_after_wipe_s)) / 0.20))
+                else:
+                    reveal_s = 1.0
+
+                if reveal_s > 0.01 and wipe_frontier_norm > 0.01:
+                    # Rigid 2D similarity lock (translation + rotation + uniform scale) from ref_oval -> current oval!
+                    M_rig, _ = cv2.estimateAffinePartial2D(ref_oval, oval, method=cv2.LMEDS)
+                    if M_rig is None:
+                        M_rig = np.float32([[1, 0, 0], [0, 1, 0]])
+                    warped_sk = cv2.warpAffine(sk_plate, M_rig, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+                    warped_mask = cv2.warpAffine(ref_face_soft, M_rig, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+
+                    # Cumulative peel frontier trailing behind his descending fingers
+                    y_wipe_px = y_top + wipe_frontier_norm * face_h
+                    above_wipe = np.clip((y_wipe_px - grid_y) / max(10.0, face_h * 0.08), 0.0, 1.0)
+
+                    # Keep Tex's REAL moving hand 100% ON TOP!
+                    hand_mask = np.zeros((h, w), dtype=np.float32)
+                    for hp in hand_pts_seq[fi]:
+                        hull = cv2.convexHull(np.round(hp).astype(np.int32))
+                        cv2.fillConvexPoly(hand_mask, hull, 1.0)
+                        for a_i, b_i in HAND_BONES:
+                            cv2.line(
+                                hand_mask,
+                                tuple(np.round(hp[a_i]).astype(int)),
+                                tuple(np.round(hp[b_i]).astype(int)),
+                                1.0,
+                                thickness=max(12, int(round(face_h * 0.095))),
+                            )
+                    if float(np.max(hand_mask)) > 0.1:
+                        hand_mask = cv2.GaussianBlur(hand_mask, (9, 9), 2.5)
+
+                    eff_a = np.clip(warped_mask * above_wipe * (1.0 - hand_mask * 0.97) * reveal_s, 0.0, 1.0)[..., None]
+                    comp = bf * (1.0 - eff_a) + warped_sk * eff_a
+                    rgb = np.clip(comp * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+            assert enc.stdin is not None
+            enc.stdin.write(rgb.tobytes())
+    finally:
+        if enc.stdin:
+            enc.stdin.close()
+        rc = enc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Frame-Locked Skull Peel FFmpeg encode failed (rc={rc})")
+
+    mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_vid),
+            "-i",
+            str(input_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"Frame-Locked Skull Peel audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
+    return output_mp4
+
+
 def ensure_studio_skull_plate(cache_dir: Path, storage: StorageBackend | None = None, bucket_brain: str = "occ-brain-preferences") -> Path:
     """Return local path to our reusable anatomical monochrome front-facing skull studio plate (auto-pulling from GCS)."""
     vfx_dir = cache_dir / "vfx_assets"

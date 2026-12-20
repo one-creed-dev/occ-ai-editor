@@ -1,24 +1,36 @@
-"""Real Poly Haven CC0 Asset Client (`api.polyhaven.com`) for OCC's 3D Set World Captain.
+"""Real Poly Haven CC0 Asset Client + Vision-Vetted Asset Scout (`nodes/world_3d/polyhaven.py`).
 
-Replaces procedural "college student" Python-cube architecture with:
-- Real 4K/8K photographed 360° HDRI light domes (real churches, medieval abbeys, nocturnal cobblestone alleys)
-- Real 4K photogrammetry-scanned PBR materials (Diffuse, OpenGL Normal, Roughness)
-- Real sculpted 3D hero models (Chandeliers, Brass Candleholders, Gothic Statues) in `.gltf` format ready for Blender 5.3!
+v5.1 Upgrade (Director Mandate):
+- NEVER blindly grab the first API asset ID (which caused bright Afrikaans chapels & living-room chandeliers!).
+- `scout_polyhaven_assets_with_vision(...)` queries `api.polyhaven.com/assets`, downloads candidate thumbnails,
+  builds a labeled visual contact sheet, and runs Gemini Vision to REJECT anything off-brief and select ONLY
+  genuinely dark, moody, on-brief architectural HDRIs, 4K scanned PBR textures, 3D props, and realistic 35mm
+  nocturnal skies (NOT cartoon NASA Hubble galaxies!).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import cv2
+import numpy as np
 import requests
+from pydantic import BaseModel, Field
 
-POLYHAVEN_UA = {"User-Agent": "OCC-AI-Editor/5.0 (One Creed Collective)"}
+POLYHAVEN_UA = {"User-Agent": "OCC-AI-Editor/5.1 (One Creed Collective)"}
+
+
+class _AssetScoutChoiceLLM(BaseModel):
+    selected_asset_id: str = ""
+    rejected_reasons: list[str] = Field(default_factory=list)
+    why_chosen: str = ""
+    mood_fit_score: float = Field(default=7.5, ge=0.0, le=10.0)
 
 
 def _download_cached(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and dest.stat().st_size > 2048:
+    if dest.exists() and dest.stat().st_size > 1024:
         return dest
     resp = requests.get(url, headers=POLYHAVEN_UA, timeout=60, stream=True)
     resp.raise_for_status()
@@ -29,6 +41,153 @@ def _download_cached(url: str, dest: Path) -> Path:
                 fp.write(chunk)
     tmp.replace(dest)
     return dest
+
+
+def search_polyhaven_catalog(
+    *,
+    asset_type: Literal["hdris", "textures", "models"],
+    keywords: list[str],
+    exclude_keywords: list[str] | None = None,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Query live Poly Haven CC0 catalog filtered by semantic tags/names (excluding off-brief tags)."""
+    resp = requests.get(f"https://api.polyhaven.com/assets?t={asset_type}", headers=POLYHAVEN_UA, timeout=25)
+    resp.raise_for_status()
+    data: dict[str, Any] = resp.json()
+    kws = [k.lower() for k in keywords]
+    excl = [e.lower() for e in (exclude_keywords or [])]
+
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+    for asset_id, meta in data.items():
+        if not isinstance(meta, dict):
+            continue
+        haystack = " ".join(
+            [
+                asset_id.lower(),
+                str(meta.get("name") or "").lower(),
+                " ".join(str(t).lower() for t in (meta.get("tags") or [])),
+                " ".join(str(c).lower() for c in (meta.get("categories") or [])),
+            ]
+        )
+        if any(ex in haystack for ex in excl):
+            continue
+        hits = sum(2 if k in asset_id.lower() else 1 for k in kws if k in haystack)
+        if hits > 0:
+            scored.append((hits, asset_id, meta))
+
+    scored.sort(key=lambda t: (t[0], int(t[2].get("download_count") or 0)), reverse=True)
+    out: list[dict[str, Any]] = []
+    for _hits, aid, meta in scored[:limit]:
+        out.append(
+            {
+                "asset_id": aid,
+                "name": str(meta.get("name") or aid),
+                "tags": list(meta.get("tags") or []),
+                "categories": list(meta.get("categories") or []),
+                "thumbnail_url": f"https://cdn.polyhaven.com/asset_img/thumbs/{aid}.png?width=384",
+            }
+        )
+    return out
+
+
+def scout_polyhaven_asset_with_vision(
+    *,
+    asset_type: Literal["hdris", "textures", "models"],
+    brief: str,
+    keywords: list[str],
+    cache_dir: Path,
+    gemini: Any | None = None,
+    exclude_keywords: list[str] | None = None,
+    fallback_id: str = "",
+    max_candidates: int = 9,
+) -> dict[str, Any]:
+    """Real Vision-Vetted Asset Scout:
+    1. Searches live Poly Haven CC0 catalog for matching candidates.
+    2. Downloads every candidate thumbnail and builds a labeled contact sheet.
+    3. Has Gemini Vision visually inspect & REJECT off-brief/cheesy/bright candidates and pick the best match!
+    """
+    cands = search_polyhaven_catalog(
+        asset_type=asset_type,
+        keywords=keywords,
+        exclude_keywords=exclude_keywords,
+        limit=max_candidates,
+    )
+    if not cands:
+        return {"asset_id": fallback_id, "why_chosen": "Fallback (0 catalog hits)", "mood_fit_score": 6.5}
+
+    thumb_dir = cache_dir / "polyhaven" / "scout_thumbs"
+    tiles: list[np.ndarray] = []
+    valid_cands: list[dict[str, Any]] = []
+    for cand in cands:
+        aid = cand["asset_id"]
+        try:
+            tp = _download_cached(cand["thumbnail_url"], thumb_dir / f"{aid}.png")
+            bgr = cv2.imread(str(tp), cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
+            tile = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(tile, (0, 0), (320, 26), (12, 12, 16), -1)
+            cv2.putText(tile, aid[:32], (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (80, 255, 190), 1, cv2.LINE_AA)
+            tiles.append(tile)
+            valid_cands.append(cand)
+        except Exception:
+            continue
+
+    if not valid_cands:
+        return {"asset_id": cands[0]["asset_id"], "why_chosen": "First match (thumbs unavailable)", "mood_fit_score": 7.0}
+
+    cols = 3
+    while len(tiles) % cols != 0:
+        tiles.append(np.zeros((180, 320, 3), dtype=np.uint8))
+    rows = [np.hstack(tiles[i : i + cols]) for i in range(0, len(tiles), cols)]
+    sheet_path = thumb_dir / f"scout_{asset_type}_{abs(hash(brief)) % 100000}.jpg"
+    cv2.imwrite(str(sheet_path), np.vstack(rows), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+
+    if gemini is None:
+        return {
+            "asset_id": valid_cands[0]["asset_id"],
+            "why_chosen": "Top catalog hit (offline)",
+            "mood_fit_score": 7.5,
+            "scout_sheet": str(sheet_path),
+        }
+
+    cand_ids = [c["asset_id"] for c in valid_cands]
+    prompt = (
+        f"You are OCC's 3D Production Design Asset Scout choosing ONE authentic Poly Haven '{asset_type}' asset.\n"
+        f"CREATIVE BRIEF: {brief}\n"
+        f"CANDIDATE IDS SHOWN ON THE CONTACT SHEET: {cand_ids}\n\n"
+        "STRICT REJECTION RULES:\n"
+        "- REJECT bright cheerful daytime scenes, whitewashed chapels, suburban living-room lampshades, or sterile studio rooms when the brief asks for dark/moody/gritty/nocturnal/gothic cinema!\n"
+        "- REJECT cartoon/exaggerated Milky Way nebulae when the brief asks for a subtle realistic UK night sky.\n"
+        "- Pick the SINGLE candidate ID from the list above whose ACTUAL PIXELS best fit the brief.\n"
+        "Return strict JSON matching _AssetScoutChoiceLLM."
+    )
+    try:
+        choice: _AssetScoutChoiceLLM = gemini.generate_structured(
+            capability="visual_critic",
+            prompt=prompt,
+            response_schema=_AssetScoutChoiceLLM,
+            media_paths=[sheet_path],
+            temperature=0.10,
+        )
+        chosen = choice.selected_asset_id.strip()
+        if chosen not in cand_ids:
+            chosen = next((cid for cid in cand_ids if cid in chosen or chosen in cid), valid_cands[0]["asset_id"])
+        return {
+            "asset_id": chosen,
+            "why_chosen": choice.why_chosen,
+            "rejected_reasons": choice.rejected_reasons,
+            "mood_fit_score": round(float(choice.mood_fit_score), 1),
+            "scout_sheet": str(sheet_path),
+            "candidates_reviewed": cand_ids,
+        }
+    except Exception as exc:
+        return {
+            "asset_id": valid_cands[0]["asset_id"],
+            "why_chosen": f"Vision scout fallback ({exc})",
+            "mood_fit_score": 7.0,
+            "scout_sheet": str(sheet_path),
+        }
 
 
 def fetch_polyhaven_hdri(asset_id: str, cache_dir: Path, resolution: str = "4k") -> Path:

@@ -65,7 +65,7 @@ const LEVEL_BADGE_META: Record<
 export function ShowdownLadderPanel({ projectId }: ShowdownLadderPanelProps) {
   const [ladder, setLadder] = useState<DifferentiationLadderData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeLevel, setActiveLevel] = useState<DifferentiationLevelId>("L2_vfx_showdown");
+  const [activeLevel, setActiveLevel] = useState<DifferentiationLevelId>("L0_replica");
   const [activeSetPieceId, setActiveSetPieceId] = useState<string>("");
   const [activeChapterIdx, setActiveChapterIdx] = useState<number>(0);
   const [activeBlenderId, setActiveBlenderId] = useState<string>("");

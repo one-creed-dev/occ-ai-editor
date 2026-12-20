@@ -192,102 +192,139 @@ print("BLENDER_SPLINTERS_OK", start_f, end_f)
 '''
 
 
-def _build_organic_bullet_crater_maps(
+def _build_voronoi_curved_lens_fracture(
     *,
     w: int,
     h: int,
     cx: float,
     cy: float,
     seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build photoreal tempered-glass bullet impact crater + irregular branching hairline fractures + 2D refraction maps!
+    style: str = "laminated_asymmetric_hold",
+    impact_scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build TRUE ASYMMETRIC Voronoi Curved-Lens Glass Fracture Maps (ZERO circular/protractor symmetry!).
 
-    Returns `(crack_specular_01, hole_core_alpha_01, refract_dx, refract_dy)`.
+    Models real laminated/tempered camera lens fracture physics:
+    - Non-uniformly clustered asymmetric Voronoi glass shards warped onto a curved optical lens surface.
+    - Irregular jagged conchoidal bullet-impact void polygon (NOT a glowing white starburst circle!).
+    - Directional streetlight specular catch ONLY on crack edges facing top-right key light + dark thickness shadow edge.
+    - Per-shard 3D tilted Snell's-law refraction normals `(dx_map, dy_map)` + per-shard subtle specular sheen!
+
+    Returns `(crack_bright_01, crack_dark_01, hole_core_01, refract_dx, refract_dy)`.
     """
     rng = np.random.default_rng(seed)
-    crack_luma = np.zeros((h, w), dtype=np.float32)
+    ix, iy = float(cx * w), float(cy * h)
+
+    # Work at half-res for exact vectorized Voronoi distance fields, then refine razor-sharp 1px seams at full res
+    hw, hh = w // 2, h // 2
+    gx_h, gy_h = np.meshgrid(np.arange(hw, dtype=np.float32) * 2.0, np.arange(hh, dtype=np.float32) * 2.0)
+
+    # Slight curved optical lens coordinate warp (non-Euclidean fracture propagation across curved glass!)
+    nx_c = (gx_h - w * 0.5) / (w * 0.5)
+    ny_c = (gy_h - h * 0.5) / (h * 0.5)
+    r2_c = nx_c * nx_c + ny_c * ny_c
+    # Organic low-frequency stress distortion so Voronoi edges curve & zig-zag like real glass fault lines!
+    warp_n = cv2.resize(rng.normal(0.0, 1.0, size=(hh // 14, hw // 14)).astype(np.float32), (hw, hh), interpolation=cv2.INTER_CUBIC)
+    warp_n2 = cv2.resize(rng.normal(0.0, 1.0, size=(hh // 14, hw // 14)).astype(np.float32), (hw, hh), interpolation=cv2.INTER_CUBIC)
+    gx_w = gx_h + nx_c * r2_c * (w * 0.025) + warp_n * (w * 0.011)
+    gy_w = gy_h + ny_c * r2_c * (h * 0.025) + warp_n2 * (h * 0.011)
+
+    # Generate ASYMMETRIC non-uniform Voronoi shard seeds:
+    # Preferred directional stress axis (different per impact!) so fractures NEVER look radially symmetric!
+    stress_axis = float(rng.uniform(0.0, 2.0 * math.pi))
+    n_inner = 22 if style != "hairline_french_restraint" else 12
+    n_mid = 26 if style != "hairline_french_restraint" else 14
+    n_outer = 18 if style != "hairline_french_restraint" else 10
+    pts_x: list[float] = [ix]
+    pts_y: list[float] = [iy]
+
+    # Cluster tiny irregular shards eccentrically near crater
+    for _ in range(n_inner):
+        a = float(rng.uniform(0.0, 2.0 * math.pi))
+        aniso = 1.0 + 0.55 * math.cos(a - stress_axis)  # Strong directional skew!
+        r = float(rng.uniform(10.0, 58.0)) * impact_scale * aniso
+        pts_x.append(ix + math.cos(a) * r)
+        pts_y.append(iy + math.sin(a) * r)
+    # Mid-field irregular polygons
+    for _ in range(n_mid):
+        a = float(rng.uniform(0.0, 2.0 * math.pi))
+        aniso = 1.0 + 0.65 * math.cos(a - stress_axis + 0.4)
+        r = float(rng.uniform(62.0, 225.0)) * impact_scale * aniso
+        pts_x.append(ix + math.cos(a) * r)
+        pts_y.append(iy + math.sin(a) * r)
+    # Large sweeping outer lens plates reaching across the frame
+    for _ in range(n_outer):
+        a = float(rng.uniform(0.0, 2.0 * math.pi))
+        r = float(rng.uniform(210.0, w * 0.62))
+        pts_x.append(ix + math.cos(a) * r)
+        pts_y.append(iy + math.sin(a) * r)
+
+    sx = np.array(pts_x, dtype=np.float32)[:, None, None]  # (K, 1, 1)
+    sy = np.array(pts_y, dtype=np.float32)[:, None, None]
+    d2 = (gx_w[None, :, :] - sx) ** 2 + (gy_w[None, :, :] - sy) ** 2
+    # Nearest & second-nearest Voronoi cells
+    idx_sorted = np.argpartition(d2, 2, axis=0)[:2]
+    nearest_id = idx_sorted[0]
+    second_id = idx_sorted[1]
+    d_near = np.sqrt(np.take_along_axis(d2, nearest_id[None, ...], axis=0)[0])
+    d_sec = np.sqrt(np.take_along_axis(d2, second_id[None, ...], axis=0)[0])
+    edge_dist = np.maximum(0.0, d_sec - d_near)
+
+    # Distance from bullet impact center (with asymmetric directional reach!)
+    dist_imp = np.hypot(gx_h - ix, gy_h - iy)
+    ang_imp = np.arctan2(gy_h - iy, gx_h - ix)
+    reach_aniso = 1.0 + 0.48 * np.cos(ang_imp - stress_axis) + 0.25 * np.sin(2.0 * ang_imp + seed)
+    max_reach = (w * (0.48 if style == "tempered_explosive_splinters" else (0.38 if style == "laminated_asymmetric_hold" else 0.26))) * impact_scale * reach_aniso
+    crack_env = np.clip(1.0 - (dist_imp / np.maximum(40.0, max_reach)) ** 1.35, 0.0, 1.0)
+
+    # Directional lighting on fracture seams: cracks catch harsh top-right streetlight (`light_dir = (+0.75, -0.66)`)!
+    ex = cv2.Sobel(edge_dist, cv2.CV_32F, 1, 0, ksize=3)
+    ey = cv2.Sobel(edge_dist, cv2.CV_32F, 0, 1, ksize=3)
+    enorm = np.hypot(ex, ey) + 1e-5
+    light_catch = np.clip((ex / enorm) * 0.75 + (ey / enorm) * (-0.66), -1.0, 1.0)
+
+    # Razor-thin glass crack edges (thin & sharp — ZERO glowing white bloom!)
+    edge_w = np.where(dist_imp < 65.0 * impact_scale, 2.2, 1.35)
+    seam_mask = np.clip(1.0 - edge_dist / edge_w, 0.0, 1.0) * crack_env
+    # Modulate seam visibility organically so some distant fractures fade into dark hairline glints
+    seam_var = 0.55 + 0.45 * np.sin(nearest_id.astype(np.float32) * 2.7 + second_id.astype(np.float32) * 1.3)
+    crack_bright_h = np.clip(seam_mask * seam_var * (0.42 + 0.58 * np.clip(light_catch + 0.35, 0.0, 1.0)), 0.0, 1.0)
+    crack_dark_h = np.clip(seam_mask * np.clip(-light_catch, 0.0, 1.0) * 0.72, 0.0, 0.75)
+
+    # Irregular jagged conchoidal crushed-glass core polygon (NOT a circular glow!)
     hole_core = np.zeros((h, w), dtype=np.float32)
-    dx_map = np.zeros((h, w), dtype=np.float32)
-    dy_map = np.zeros((h, w), dtype=np.float32)
+    crush_spec = np.zeros((h, w), dtype=np.float32)
+    n_poly = int(rng.integers(7, 11))
+    poly_pts = []
+    outer_pts = []
+    base_r = max(7.0, w * 0.0085 * impact_scale)
+    for k in range(n_poly):
+        a = k * (2.0 * math.pi / n_poly) + float(rng.uniform(-0.22, 0.22))
+        rk = base_r * float(rng.uniform(0.55, 1.45))
+        poly_pts.append([int(round(ix + math.cos(a) * rk)), int(round(iy + math.sin(a) * rk))])
+        rk2 = rk * float(rng.uniform(1.45, 2.25))
+        outer_pts.append([int(round(ix + math.cos(a) * rk2)), int(round(iy + math.sin(a) * rk2))])
+    cv2.fillPoly(hole_core, [np.array(poly_pts, dtype=np.int32)], 1.0)
+    hole_core = cv2.GaussianBlur(hole_core, (3, 3), 0.8)
+    # Crisp jagged crushed-glass rim ONLY right around the jagged chip (no giant fuzzy sun halo!)
+    cv2.polylines(crush_spec, [np.array(poly_pts, dtype=np.int32)], True, 0.85, 2, cv2.LINE_AA)
+    cv2.polylines(crush_spec, [np.array(outer_pts, dtype=np.int32)], True, 0.45, 1, cv2.LINE_AA)
 
-    ix, iy = int(round(cx * w)), int(round(cy * h))
-    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    dist = np.hypot(gx - ix, gy - iy)
-    ang_grid = np.arctan2(gy - iy, gx - ix)
+    # True per-Voronoi-shard 3D rigid-body tilted refraction vectors!
+    k_cells = len(pts_x)
+    cell_dx = rng.uniform(-1.0, 1.0, size=k_cells).astype(np.float32)
+    cell_dy = rng.uniform(-1.0, 1.0, size=k_cells).astype(np.float32)
+    # Stronger refraction near impact, subtle optical shift on big outer plates (keeps face distorted & readable!)
+    refract_env = np.clip(1.0 - (dist_imp / np.maximum(50.0, max_reach * 1.15)) ** 1.1, 0.0, 1.0)
+    dx_h = cell_dx[nearest_id] * refract_env
+    dy_h = cell_dy[nearest_id] * refract_env
 
-    # 1. Realistic bullet entry hole (dark void core r ~ 11px) surrounded by pulverized crushed-white glass frost (r ~ 14..38px)!
-    r_hole = max(8.0, w * 0.011)
-    r_frost = max(24.0, w * 0.036)
-    hole_core = np.clip((r_hole + 2.0 - dist) / 3.0, 0.0, 1.0)
-
-    # Irregular crushed-glass frost texture around the hole
-    noise_hi = rng.uniform(0.0, 1.0, size=(h // 2, w // 2)).astype(np.float32)
-    noise_hi = cv2.resize(noise_hi, (w, h), interpolation=cv2.INTER_LINEAR)
-    frost_ring = np.exp(-((dist - r_hole * 1.45) / (r_frost * 0.65)) ** 2) * (0.48 + 0.52 * noise_hi)
-    # Angular jaggedness around crater
-    ang_j = 0.72 + 0.28 * np.sin(ang_grid * 13.0 + seed) * np.cos(ang_grid * 7.0 - seed)
-    crack_luma = np.clip(crack_luma + frost_ring * ang_j * 1.15, 0.0, 1.0)
-
-    # 2. Organic jagged branching fracture rays (varying length & opacity falloff — ZERO uniform wireframe boxes!)
-    n_primary = 15
-    primary_angles = sorted([k * (2.0 * math.pi / n_primary) + float(rng.uniform(-0.18, 0.18)) for k in range(n_primary)])
-    max_rad = w * 0.34
-
-    # Assign smooth per-wedge optical refraction normals so real Tex's pixels physically split across each crack!
-    wedge_id = np.zeros((h, w), dtype=np.int32)
-    for k, a in enumerate(primary_angles):
-        a_next = primary_angles[(k + 1) % n_primary]
-        if k < n_primary - 1:
-            in_w = (ang_grid >= a - math.pi) & (ang_grid < a_next - math.pi)
-        else:
-            in_w = (ang_grid >= a - math.pi) | (ang_grid < primary_angles[0] - math.pi)
-        wedge_id[in_w] = k
-    wedge_dx = rng.uniform(-1.0, 1.0, size=n_primary).astype(np.float32)
-    wedge_dy = rng.uniform(-1.0, 1.0, size=n_primary).astype(np.float32)
-    rad_falloff = np.exp(-((dist / (w * 0.22)) ** 1.6)) * (dist > r_hole * 0.8)
-    dx_map = wedge_dx[wedge_id] * rad_falloff
-    dy_map = wedge_dy[wedge_id] * rad_falloff
-
-    # Trace jagged random-walk hairline cracks outward from bullet hole with realistic distance fade
-    for a0 in primary_angles:
-        ray_len = float(rng.uniform(0.32, 1.05)) * max_rad
-        steps = int(max(12, ray_len / 14.0))
-        px_cur, py_cur = float(ix + math.cos(a0) * r_hole * 0.8), float(iy + math.sin(a0) * r_hole * 0.8)
-        cur_a = a0
-        for st_i in range(steps):
-            frac = st_i / float(steps)
-            step_l = ray_len / float(steps)
-            cur_a += float(rng.uniform(-0.14, 0.14))
-            nx_p = px_cur + math.cos(cur_a) * step_l
-            ny_p = py_cur + math.sin(cur_a) * step_l
-            # Intensity fades smoothly from crisp bright glass near crater -> subtle hairline glint further out!
-            bright = float(0.88 * math.exp(-frac * 1.85) * rng.uniform(0.65, 1.0))
-            thick = 2 if frac < 0.22 else 1
-            cv2.line(crack_luma, (int(round(px_cur)), int(round(py_cur))), (int(round(nx_p)), int(round(ny_p))), bright, thick, cv2.LINE_AA)
-            # Occasional delicate secondary branch fracture
-            if 0.18 < frac < 0.65 and rng.random() < 0.24:
-                ba = cur_a + float(rng.choice([-1, 1]) * rng.uniform(0.38, 0.78))
-                blen = float(rng.uniform(18.0, 68.0)) * (1.0 - frac)
-                bx2 = nx_p + math.cos(ba) * blen
-                by2 = ny_p + math.sin(ba) * blen
-                cv2.line(crack_luma, (int(round(nx_p)), int(round(ny_p))), (int(round(bx2)), int(round(by2))), bright * 0.65, 1, cv2.LINE_AA)
-            px_cur, py_cur = nx_p, ny_p
-
-    # 3. Delicate concentric partial tension arcs near the crater (ONLY partial arcs, never closed neon rings!)
-    for r_arc in (r_frost * 0.95, r_frost * 1.65, r_frost * 2.45):
-        for k in range(n_primary):
-            if rng.random() > 0.55:
-                continue
-            a0 = primary_angles[k]
-            a1 = primary_angles[(k + 1) % n_primary]
-            if a1 < a0:
-                a1 += 2.0 * math.pi
-            p0 = (int(round(ix + math.cos(a0) * r_arc * rng.uniform(0.92, 1.08))), int(round(iy + math.sin(a0) * r_arc * rng.uniform(0.92, 1.08))))
-            p1 = (int(round(ix + math.cos(a1) * r_arc * rng.uniform(0.92, 1.08))), int(round(iy + math.sin(a1) * r_arc * rng.uniform(0.92, 1.08))))
-            arc_b = float(0.62 * math.exp(-r_arc / (w * 0.16)))
-            cv2.line(crack_luma, p0, p1, arc_b, 1, cv2.LINE_AA)
-
-    return np.clip(crack_luma, 0.0, 1.0), hole_core, dx_map, dy_map
+    # Upsample cleanly to full video resolution
+    crack_bright = np.clip(cv2.resize(crack_bright_h, (w, h), interpolation=cv2.INTER_LINEAR) + crush_spec * 0.72, 0.0, 1.0)
+    crack_dark = cv2.resize(crack_dark_h, (w, h), interpolation=cv2.INTER_LINEAR)
+    dx_map = cv2.resize(dx_h, (w, h), interpolation=cv2.INTER_LINEAR)
+    dy_map = cv2.resize(dy_h, (w, h), interpolation=cv2.INTER_LINEAR)
+    return crack_bright, crack_dark, hole_core, dx_map, dy_map
 
 
 def render_3d_refractive_lens_shatter(
@@ -297,9 +334,11 @@ def render_3d_refractive_lens_shatter(
     window_start_s: float,
     impacts: list[dict[str, Any]],
     samples: int = 14,
-    refraction_strength_px: float = 15.0,
+    refraction_strength_px: float = 16.0,
+    style: str = "laminated_asymmetric_hold",
+    hold_until_end: bool = True,
 ) -> Path:
-    """Render Hollywood photoreal tempered-glass bullet shatter + real optical refraction + Blender 3D flying splinters."""
+    """Render Hollywood asymmetric Voronoi curved-lens glass shatter + Snell refraction + Blender 3D splinters!"""
     blender_bin = _find_blender()
     cap = cv2.VideoCapture(str(input_mp4))
     if not cap.isOpened():
@@ -314,9 +353,12 @@ def render_3d_refractive_lens_shatter(
     for idx, imp in enumerate(impacts):
         f_num = max(1, min(n_frames, int(round((float(imp["abs_t_s"]) - window_start_s) * fps)) + 1))
         ix, iy = float(imp.get("x", 0.5)), float(imp.get("y", 0.45))
-        seed = 207 + idx * 53
+        imp_sc = float(imp.get("scale", [1.05, 0.82, 0.94][idx % 3]))
+        seed = 311 + idx * 97 + (17 if style == "tempered_explosive_splinters" else (41 if style == "hairline_french_restraint" else 0))
         bl_impacts.append({"frame": f_num, "x": ix, "y": iy, "seed": seed})
-        crater_maps.append((f_num, ix, iy, *_build_organic_bullet_crater_maps(w=w, h=h, cx=ix, cy=iy, seed=seed)))
+        crater_maps.append(
+            (f_num, ix, iy, *_build_voronoi_curved_lens_fracture(w=w, h=h, cx=ix, cy=iy, seed=seed, style=style, impact_scale=imp_sc))
+        )
 
     first_imp_f = min(im["frame"] for im in bl_impacts)
     grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
@@ -395,50 +437,56 @@ def render_3d_refractive_lens_shatter(
                 bf0 = rgb.astype(np.float32) / 255.0
                 yellow_mask = np.clip(((bf0[..., 0] + bf0[..., 1]) * 0.5 - bf0[..., 2] - 0.25) * 4.0, 0.0, 1.0)
 
-                # Accumulate physical impact recoil + optical refraction + photoreal craters across all fired shots
+                # Accumulate physical impact recoil + asymmetric Voronoi refraction + conchoidal cracks across all fired shots
                 recoil_env = 0.0
-                acc_crack = np.zeros((h, w), dtype=np.float32)
+                acc_crack_b = np.zeros((h, w), dtype=np.float32)
+                acc_crack_d = np.zeros((h, w), dtype=np.float32)
                 acc_hole = np.zeros((h, w), dtype=np.float32)
                 acc_dx = np.zeros((h, w), dtype=np.float32)
                 acc_dy = np.zeros((h, w), dtype=np.float32)
                 flash_field = np.zeros((h, w), dtype=np.float32)
 
-                for im_f, ix, iy, c_luma, h_core, dx_m, dy_m in crater_maps:
+                for im_f, ix, iy, c_bright, c_dark, h_core, dx_m, dy_m in crater_maps:
                     df = f_num - im_f
                     if df < 0:
                         continue
-                    # Micro-recoil & 2-frame directional white impact glint on exact gunshot frame
+                    if not hold_until_end and df > int(fps * 1.15):
+                        fade_k = max(0.0, 1.0 - (df - int(fps * 1.15)) / max(1.0, fps * 0.25))
+                    else:
+                        fade_k = 1.0
+                    # Micro-recoil & 2-frame directional impact glint on exact gunshot frame
                     if df <= 4:
                         ev = float(np.exp(-df * 0.72))
                         recoil_env = max(recoil_env, ev)
                         if df <= 2:
-                            r_rad = np.hypot(grid_x - ix * w, grid_y - iy * h) / (w * 0.22)
-                            flash_field = np.maximum(flash_field, np.exp(-r_rad * r_rad * 2.4) * (0.58 * ev))
-                    # Fracture radiates outward across 2 frames (~80ms) for physical high-speed glass propagation!
-                    grow = min(1.0, (df + 1) / 2.2)
-                    acc_crack = np.maximum(acc_crack, c_luma * grow)
-                    acc_hole = np.maximum(acc_hole, h_core)
+                            r_rad = np.hypot(grid_x - ix * w, grid_y - iy * h) / (w * 0.20)
+                            flash_field = np.maximum(flash_field, np.exp(-r_rad * r_rad * 2.8) * (0.48 * ev))
+                    # Fracture propagates outward rapidly across 2 frames (~80ms)
+                    grow = min(1.0, (df + 1) / 2.2) * fade_k
+                    acc_crack_b = np.maximum(acc_crack_b, c_bright * grow)
+                    acc_crack_d = np.maximum(acc_crack_d, c_dark * grow)
+                    acc_hole = np.maximum(acc_hole, h_core * fade_k)
                     acc_dx += dx_m * grow
                     acc_dy += dy_m * grow
 
                 # 1. Subtle physical camera shockwave jolt (100% real untouched Tex!)
                 if recoil_env > 0.03:
-                    sc = 1.0 + 0.036 * recoil_env
-                    jolt_y = int(round(-8.0 * recoil_env))
+                    sc = 1.0 + 0.032 * recoil_env
+                    jolt_y = int(round(-7.0 * recoil_env))
                     cx0, cy0 = w * 0.5, h * 0.5
                     M = np.float32([[sc, 0.0, cx0 * (1.0 - sc)], [0.0, sc, cy0 * (1.0 - sc) + jolt_y]])
                     rgb = cv2.warpAffine(rgb, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-                # 2. REAL Optical Pixel Refraction bending Tex's pixels across cracked glass wedges!
+                # 2. REAL Per-Voronoi-Shard Snell Optical Refraction bending Tex's real face across fractured glass plates!
                 map_x = np.clip(grid_x + acc_dx * refraction_strength_px, 0, w - 1)
                 map_y = np.clip(grid_y + acc_dy * refraction_strength_px, 0, h - 1)
                 refracted = cv2.remap(rgb, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 comp_f = refracted.astype(np.float32) / 255.0
 
-                # 3. Dark bullet void core + crisp specular crushed-glass frost & branching hairline fractures!
-                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.92)
-                crack_glow = cv2.GaussianBlur(acc_crack, (0, 0), sigmaX=2.2)
-                glass_spec = np.clip(acc_crack * 0.92 + crack_glow * 0.22, 0.0, 1.0)[..., None]
+                # 3. Conchoidal jagged bullet void + real glass thickness dark-edge shadow + razor-sharp directional specular glints!
+                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.90)
+                comp_f = comp_f * (1.0 - acc_crack_d[..., None] * 0.65)
+                glass_spec = np.clip(acc_crack_b * 0.84, 0.0, 1.0)[..., None]
                 comp_f = 1.0 - (1.0 - comp_f) * (1.0 - glass_spec)
 
                 # 4. Composite Blender 5.3 Cycles 3D Fresnel flying glass splinters ON TOP (shallow cinema DOF!)

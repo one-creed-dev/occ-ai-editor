@@ -354,7 +354,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-400">
-                v5.0 · 10-Node Hollywood Layer Stack · VFX Captain · Poly Haven 4K PBR/HDRI · OCC Brain v{brain?.profile.version ?? 1}
+                v5.1 · 10-Node Hollywood Layer Stack · Blind Artistic Critic · Vision-Vetted Poly Haven · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -428,7 +428,7 @@ export default function StudioPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-28 text-zinc-400 gap-2 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v5.0...
+            <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> Loading OCC Studio v5.1...
           </div>
         ) : tab === "studio" ? (
           <div className="space-y-6">

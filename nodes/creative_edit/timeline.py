@@ -103,6 +103,7 @@ class TimelineClip(BaseModel):
     owner_node: DagNodeId = "creative_edit"
     grade_black_floor_override: float | None = None
     grade_gamma_override: float | None = None
+    corner_crush_corners: list[str] = Field(default_factory=list)  # Per-shot Colorist delta: e.g. ["bottom_right"]
     replaced_by_set_uri: str | None = None
     source_tc_offset_ms: int = 0
     fade_in_ms: int = Field(default=0, ge=0)
@@ -428,6 +429,7 @@ def import_fcpxml_to_occ_timeline(
                         blend_mode = "multiply"
 
                 # Parse generic FCPXML <timeMap> for reverse playback (e.g. ping-pong police clip) & speed ramps!
+                # Evaluates exact mapped source timecode at clip_start_tc per FCPXML 1.10 spec!
                 speed_factor = 1.0
                 is_reversed = False
                 tmap = node.find("timeMap")
@@ -441,11 +443,21 @@ def import_fcpxml_to_occ_timeline(
                         dv_m = tpts[-1][1] - tpts[0][1]
                         if dt_m > 0:
                             spd_v = dv_m / float(dt_m)
+                            u0 = (clip_start_tc - tpts[0][0]) / float(dt_m)
+                            mapped_tc = int(round(tpts[0][1] + u0 * dv_m))
                             if spd_v < -0.05:
                                 is_reversed = True
                                 speed_factor = max(-16.0, min(-0.05, spd_v))
+                                if asset_start_ms > 0 and mapped_tc >= asset_start_ms:
+                                    clip_start_tc = mapped_tc
+                                    src_in_ms = max(0, mapped_tc - asset_start_ms)
+                                elif mapped_tc >= 0:
+                                    src_in_ms = mapped_tc
                             elif 0.05 <= spd_v <= 16.0:
                                 speed_factor = spd_v
+                                if asset_start_ms > 0 and mapped_tc >= asset_start_ms:
+                                    clip_start_tc = mapped_tc
+                                    src_in_ms = max(0, mapped_tc - asset_start_ms)
 
                 # Smart first-principles matte detection for known visual motifs (zero invented clips!)
                 matte_mode: MatteMode = "none"
@@ -905,9 +917,6 @@ def _apply_crop_and_transform(
         ca, sa = float(np.cos(rad)), float(np.sin(rad))
         a00, a01 = ca * sx, -sa * sy
         a10, a11 = sa * sx, ca * sy
-        # Generic off-screen crop sanitizer: if a large static FCPXML position + trim-rect pushes >94% of the crop off-canvas,
-        # clamp dx softly into the visible edge so B-roll panels never silently vanish into black!
-        pre_cov = float(np.mean(mask > 0.5))
         M = np.float32(
             [
                 [a00, a01, cx - (a00 * cx + a01 * cy) + dx],
@@ -917,24 +926,6 @@ def _apply_crop_and_transform(
         mask_w = cv2.warpAffine(
             mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
         )
-        if pre_cov > 0.08 and not clip.keyframes_pos and float(np.mean(mask_w > 0.5)) < 0.04:
-            # Find horizontal bounding box of pre-transform mask and anchor cleanly inside canvas edge
-            cols = np.where(np.any(mask > 0.5, axis=0))[0]
-            if cols.size > 0:
-                bw = float(cols[-1] - cols[0] + 1) * sx
-                if dx > 0:
-                    dx = (target_w - bw * 0.5) - (float(cols.mean()) * sx + cx * (1.0 - sx))
-                elif dx < 0:
-                    dx = (bw * 0.5) - (float(cols.mean()) * sx + cx * (1.0 - sx))
-                M = np.float32(
-                    [
-                        [a00, a01, cx - (a00 * cx + a01 * cy) + dx],
-                        [a10, a11, cy - (a10 * cx + a11 * cy) + dy],
-                    ]
-                )
-                mask_w = cv2.warpAffine(
-                    mask, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
-                )
         rgb = cv2.warpAffine(
             rgb, M, (target_w, target_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
         )
@@ -1202,6 +1193,161 @@ def auto_detect_reference_polarity(
     return inverted_uids
 
 
+def auto_detect_reference_blend_modes(
+    timeline: OCCTimeline,
+    reference_video_path: Path,
+    clip_local_paths: dict[str, Path],
+) -> list[str]:
+    """Generic Editor Captain reference check: detect top-lane clips whose DaVinci `Screen` composite mode
+    was stripped on FCPXML export (causing opaque black to bury lower B-roll tracks!).
+    Tests whether `screen` compositing matches the reference frame better than `normal` — ZERO hardcoded clip UIDs!
+    """
+    if not reference_video_path.exists():
+        return []
+    ref_cap = cv2.VideoCapture(str(reference_video_path))
+    if not ref_cap.isOpened():
+        return []
+    switched: list[str] = []
+    try:
+        for i, top_c in enumerate(timeline.clips):
+            if not top_c.enabled or top_c.is_still or top_c.lane < 6 or top_c.blend_mode != "normal":
+                continue
+            mid_ms = (top_c.timeline_start_ms + top_c.timeline_end_ms) // 2
+            # Only inspect when another active B-roll layer sits underneath `top_c` at `mid_ms`
+            under = [
+                u for u in timeline.clips
+                if u.enabled and u.clip_uid != top_c.clip_uid and 4 <= u.lane < top_c.lane
+                and u.timeline_start_ms <= mid_ms < u.timeline_end_ms
+                and clip_local_paths.get(u.clip_uid)
+            ]
+            p_top = clip_local_paths.get(top_c.clip_uid)
+            if not under or not p_top or not p_top.exists():
+                continue
+            ref_cap.set(cv2.CAP_PROP_POS_MSEC, float(mid_ms))
+            ok_r, bgr_r = ref_cap.read()
+            if not ok_r or bgr_r is None:
+                continue
+            gr_ref = cv2.cvtColor(cv2.resize(bgr_r, (320, 180)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+
+            def _sample_transformed(c_item: TimelineClip, t_probe: int = mid_ms) -> tuple[np.ndarray, np.ndarray] | None:
+                lp = clip_local_paths.get(c_item.clip_uid)
+                if not lp or not lp.exists():
+                    return None
+                cap_i = cv2.VideoCapture(str(lp))
+                rel_i = t_probe - c_item.timeline_start_ms
+                s_ms = max(0, c_item.source_in_ms - int(rel_i * abs(c_item.speed_factor))) if c_item.is_reversed else (c_item.source_in_ms + int(rel_i * c_item.speed_factor))
+                cap_i.set(cv2.CAP_PROP_POS_MSEC, float(s_ms))
+                ok_i, bgr_i = cap_i.read()
+                cap_i.release()
+                if not ok_i or bgr_i is None:
+                    return None
+                rgb_i = cv2.cvtColor(bgr_i, cv2.COLOR_BGR2RGB)
+                tr_rgb, tr_m = _apply_crop_and_transform(rgb_i, c_item, 320, 180, 0.5, rel_i)
+                g_u8 = apply_bw_cinema_grade(tr_rgb, is_slog3=False, film_grain=0.0)
+                return (g_u8[..., 0].astype(np.float32) / 255.0), tr_m
+
+            # Sample 3 timestamps (25%, 50%, 75%) across the clip for rock-solid robustness!
+            c_norms: list[float] = []
+            c_scrs: list[float] = []
+            dur_t = max(200, top_c.timeline_end_ms - top_c.timeline_start_ms)
+            for frac in (0.25, 0.50, 0.75):
+                t_p = top_c.timeline_start_ms + int(round(dur_t * frac))
+                ref_cap.set(cv2.CAP_PROP_POS_MSEC, float(t_p))
+                ok_r, bgr_r = ref_cap.read()
+                if not ok_r or bgr_r is None:
+                    continue
+                gr_ref = cv2.cvtColor(cv2.resize(bgr_r, (320, 180)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                bg_g = np.zeros((180, 320), dtype=np.float32)
+                for u in sorted(under, key=lambda x: x.lane):
+                    if not (u.timeline_start_ms <= t_p < u.timeline_end_ms):
+                        continue
+                    res_u = _sample_transformed(u, t_p)
+                    if res_u is None:
+                        continue
+                    ug, um = res_u
+                    bg_g = bg_g * (1.0 - um) + ug * um
+                res_t = _sample_transformed(top_c, t_p)
+                if res_t is None:
+                    continue
+                tg, tm = res_t
+                if float(np.mean(tm > 0.5)) < 0.35:
+                    continue
+                comp_norm = bg_g * (1.0 - tm) + tg * tm
+                comp_scr = bg_g * (1.0 - tm) + (1.0 - (1.0 - bg_g) * (1.0 - tg)) * tm
+                if float(np.std(comp_norm)) < 0.015 or float(np.std(comp_scr)) < 0.015 or float(np.std(gr_ref)) < 0.015:
+                    continue
+                c_norms.append(float(np.corrcoef(comp_norm.ravel(), gr_ref.ravel())[0, 1]))
+                c_scrs.append(float(np.corrcoef(comp_scr.ravel(), gr_ref.ravel())[0, 1]))
+
+            if c_norms and (
+                (float(np.mean(c_scrs)) > float(np.mean(c_norms)) + 0.08)
+                or (max(c_scrs) > 0.78 and any((cs - cn) > 0.14 for cs, cn in zip(c_scrs, c_norms, strict=False)))
+            ):
+                timeline.clips[i] = top_c.model_copy(update={"blend_mode": "screen"})
+                switched.append(top_c.clip_uid)
+    finally:
+        ref_cap.release()
+    return switched
+
+
+def auto_detect_reference_corner_flares(
+    timeline: OCCTimeline,
+    reference_video_path: Path,
+    clip_local_paths: dict[str, Path],
+) -> list[tuple[str, list[str]]]:
+    """Colorist Captain per-shot Reference-Delta check (NOT a global OCC Brain rule!):
+    Compares the 4 outer 10% corners of each raw clip against the reference render.
+    ONLY when the raw clip has a bright corner artifact (p90 > ref_p90 + 0.16) that the reference graded
+    down to clean black (ref_p90 < 0.09) does the Colorist record a soft feathered corner-crush for THAT clip.
+    Natural lens flares with no reference mismatch stay 100% untouched!
+    """
+    if not reference_video_path.exists():
+        return []
+    ref_cap = cv2.VideoCapture(str(reference_video_path))
+    if not ref_cap.isOpened():
+        return []
+    flagged: list[tuple[str, list[str]]] = []
+    try:
+        for i, c in enumerate(timeline.clips):
+            if not c.enabled or c.is_still or c.lane > 3:
+                continue
+            p = clip_local_paths.get(c.clip_uid)
+            if not p or not p.exists():
+                continue
+            mid_tl_ms = (c.timeline_start_ms + c.timeline_end_ms) // 2
+            ref_cap.set(cv2.CAP_PROP_POS_MSEC, float(mid_tl_ms))
+            ok_r, bgr_r = ref_cap.read()
+            if not ok_r or bgr_r is None:
+                continue
+            cap_c = cv2.VideoCapture(str(p))
+            mid_src_ms = c.source_in_ms + int(round((c.timeline_end_ms - c.timeline_start_ms) * 0.5))
+            cap_c.set(cv2.CAP_PROP_POS_MSEC, float(max(0, mid_src_ms)))
+            ok_c, bgr_c = cap_c.read()
+            cap_c.release()
+            if not ok_c or bgr_c is None:
+                continue
+            gr = cv2.cvtColor(cv2.resize(bgr_r, (320, 180)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+            gc = cv2.cvtColor(cv2.resize(bgr_c, (320, 180)), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+            corners = {
+                "top_left": (slice(0, 22), slice(0, 36)),
+                "top_right": (slice(0, 22), slice(284, 320)),
+                "bottom_left": (slice(158, 180), slice(0, 36)),
+                "bottom_right": (slice(158, 180), slice(284, 320)),
+            }
+            hit_corners: list[str] = []
+            for cname, (sy, sx) in corners.items():
+                ref_p92 = float(np.percentile(gr[sy, sx], 92))
+                raw_p92 = float(np.percentile(gc[sy, sx], 92))
+                if ref_p92 < 0.09 and (raw_p92 - ref_p92) > 0.16:
+                    hit_corners.append(cname)
+            if hit_corners:
+                timeline.clips[i] = c.model_copy(update={"corner_crush_corners": hit_corners})
+                flagged.append((c.clip_uid, hit_corners))
+    finally:
+        ref_cap.release()
+    return flagged
+
+
 def render_timeline_segment(
     *,
     timeline: OCCTimeline,
@@ -1218,6 +1364,7 @@ def render_timeline_segment(
     target_height: int = 720,
     grade_mode: TimelineGradeMode | None = None,
     title_style_tier: TitleStyleTier | None = None,
+    render_titles: bool = True,
 ) -> Path:
     """Render an exact `[start_ms, end_ms]` slice of `OCCTimeline` from first-principles raw GCS media."""
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -1301,9 +1448,9 @@ def render_timeline_segment(
         cap, cfps, ctot = entry
         rel_ms = max(0, t_ms - c.timeline_start_ms)
         base_in = true_in_ms.get(c.clip_uid, c.source_in_ms)
-        clip_dur_ms = max(1, c.timeline_end_ms - c.timeline_start_ms)
         if c.is_reversed or c.speed_factor < 0:
-            src_ms = base_in + int(round(max(0, clip_dur_ms - rel_ms) * abs(c.speed_factor)))
+            # base_in is already mapped to the reversed start timecode by the FCPXML <timeMap> parser -> count DOWN!
+            src_ms = max(0, base_in - int(round(rel_ms * abs(c.speed_factor))))
         else:
             src_ms = base_in + int(round(rel_ms * c.speed_factor))
         f_idx = min(ctot - 1, max(0, int(round((src_ms / 1000.0) * cfps))))
@@ -1544,6 +1691,18 @@ def render_timeline_segment(
                 else:
                     layer_u8 = layer_raw_u8
                 layer_f = layer_u8.astype(np.float32) / 255.0
+                if c.corner_crush_corners:
+                    # Per-shot Colorist Captain feathered corner-flare crush (ONLY on corners flagged by reference delta!)
+                    hh, ww = layer_f.shape[:2]
+                    rx = max(24, int(round(ww * 0.13)))
+                    ry = max(18, int(round(hh * 0.14)))
+                    yy_g, xx_g = np.ogrid[:hh, :ww]
+                    for cc in c.corner_crush_corners:
+                        cx0 = 0 if "left" in cc else ww - 1
+                        cy0 = 0 if "top" in cc else hh - 1
+                        d2 = ((xx_g - cx0) / float(rx)) ** 2 + ((yy_g - cy0) / float(ry)) ** 2
+                        vig = np.clip((d2 - 0.18) / 0.82, 0.0, 1.0).astype(np.float32)
+                        layer_f = layer_f * vig[..., None]
 
                 if eff_matte == "rvm_person" and c.clip_uid in rvm_alpha_maps and f_i in rvm_alpha_maps[c.clip_uid]:
                     a = rvm_alpha_maps[c.clip_uid][f_i] * crop_mask * op
@@ -1615,10 +1774,11 @@ def render_timeline_segment(
                         prog = (t_ms - (mid - half_w)) / float(2 * half_w)
                         frame_u8 = apply_whip_pan_blur_frame(frame_u8, float(np.sin(np.pi * prog)))
 
-            # Render signature OCC yellow titles ON TOP (preserving crisp vibrant yellow over B&W!)
-            for tt in seg_titles:
-                if tt.timeline_start_ms <= t_ms < tt.timeline_end_ms:
-                    frame_u8 = _draw_title_overlay(frame_u8, tt, t_ms=t_ms, style_tier=eff_title_tier)
+            # Render signature OCC yellow titles ON TOP (STRICT DAG SEPARATION: skip when render_titles=False for VFX passes!)
+            if render_titles:
+                for tt in seg_titles:
+                    if tt.timeline_start_ms <= t_ms < tt.timeline_end_ms:
+                        frame_u8 = _draw_title_overlay(frame_u8, tt, t_ms=t_ms, style_tier=eff_title_tier)
 
             assert enc.stdin is not None
             enc.stdin.write(frame_u8.tobytes())
@@ -1673,6 +1833,111 @@ def render_timeline_segment(
             raise RuntimeError(f"Audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
     else:
         tmp_vid.replace(output_mp4)
+    return output_mp4
+
+
+def apply_timeline_titles_to_video(
+    *,
+    timeline: OCCTimeline,
+    input_mp4: Path,
+    output_mp4: Path,
+    start_ms: int = 0,
+    title_style_tier: TitleStyleTier | None = None,
+) -> Path:
+    """STRICT DAG SEPARATION (Node 8 Captions Captain): Burn ALL timeline subtitles/titles ONCE
+    over the final VFX-spliced, unified-grade master so fonts NEVER shift mid-shot!
+    """
+    eff_tier = title_style_tier or timeline.title_style_tier
+    cap = cv2.VideoCapture(str(input_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open {input_mp4}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or timeline.fps or 24.0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    active_titles = [tt for tt in timeline.titles if tt.enabled]
+
+    tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_titled_noaudio.mp4")
+    enc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.3f}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_vid),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    fi = 0
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            t_ms = start_ms + int(round((fi / fps) * 1000.0))
+            for tt in active_titles:
+                if tt.timeline_start_ms <= t_ms < tt.timeline_end_ms:
+                    rgb = _draw_title_overlay(rgb, tt, t_ms=t_ms, style_tier=eff_tier)
+            assert enc.stdin is not None
+            enc.stdin.write(rgb.tobytes())
+            fi += 1
+    finally:
+        cap.release()
+        if enc.stdin:
+            enc.stdin.close()
+        rc = enc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Unified Captions burn failed (rc={rc})")
+
+    mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_vid),
+            "-i",
+            str(input_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"Unified Captions audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
     return output_mp4
 
 

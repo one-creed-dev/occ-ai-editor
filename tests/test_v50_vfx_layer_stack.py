@@ -51,16 +51,16 @@ def test_generic_fcpxml_timemap_reverse_parser():
 <fcpxml version="1.10">
   <resources>
     <format id="r0" frameDuration="1/24s" width="1920" height="1080"/>
-    <asset id="r1" name="C0571.MP4" src="file:///tmp/C0571.MP4" start="0s" duration="30s" hasVideo="1"/>
+    <asset id="r1" name="C0571.MP4" src="file:///tmp/C0571.MP4" start="10s" duration="10s" hasVideo="1"/>
   </resources>
   <library><event><project name="ReverseTest">
     <sequence format="r0" duration="10s">
       <spine>
-        <clip name="C0571.MP4" offset="0s" start="10s" duration="5s">
-          <video ref="r1" offset="0s" start="0s" duration="30s"/>
+        <clip name="C0571.MP4" offset="0s" start="13s" duration="2s">
+          <video ref="r1" offset="10s" start="10s" duration="10s"/>
           <timeMap>
-            <timept time="0s" value="20s" interp="linear"/>
-            <timept time="5s" value="15s" interp="linear"/>
+            <timept time="10s" value="20s" interp="linear"/>
+            <timept time="20s" value="10s" interp="linear"/>
           </timeMap>
         </clip>
       </spine>
@@ -71,6 +71,8 @@ def test_generic_fcpxml_timemap_reverse_parser():
     assert len(tl.clips) == 1
     assert tl.clips[0].is_reversed is True
     assert abs(tl.clips[0].speed_factor - (-1.0)) < 0.05
+    # Exact <timeMap> evaluation: start=13s maps to value=17s -> source_in_ms = 17s - asset_start(10s) = 7000ms!
+    assert abs(tl.clips[0].source_in_ms - 7000) <= 50
 
 
 def test_generic_auto_detect_reference_polarity(tmp_path):

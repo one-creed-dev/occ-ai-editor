@@ -50,10 +50,17 @@ MAIN_EDIT_CHAPTERS: list[dict[str, Any]] = [
 
 
 class _CandidateCriticLLM(BaseModel):
-    score: float = Field(default=8.2, ge=0.0, le=10.0)
+    """Dual-Track Critic Schema:
+    - Track A (`score`, `defects_found`, `summary`): Strictly BLIND Artistic Director judgment of final pixels ONLY.
+    - Track B (`tech_post_mortem`): Separate internal engineering note for the Node Captain's next iteration (NEVER inflates Track A!).
+    """
+
+    score: float = Field(default=6.0, ge=0.0, le=10.0)
+    defects_found: list[str] = Field(default_factory=list)
     summary: str = ""
     best_strength: str = ""
     remaining_weakness: str = ""
+    tech_post_mortem: str = ""
 
 
 class LadderService:
@@ -734,18 +741,24 @@ def critique_vfx_candidate(
     offline: bool = False,
 ) -> _CandidateCriticLLM:
     if offline or gemini is None:
-        return _CandidateCriticLLM(score=8.7, summary=f"Offline evaluation for {candidate_title}.")
-    prompt = f"""You are OCC's Senior Music Video VFX & Finishing Director ranking a candidate for '{set_piece_title}'.
-Candidate: '{candidate_title}'
-Technique: {technique}
+        return _CandidateCriticLLM(score=7.5, summary=f"Offline evaluation for {candidate_title}.")
+    # TRACK A (BLIND ARTISTIC DIRECTOR): NEVER expose buzzwords/engine names ("MediaPipe", "Blender 5.3", "478-pt")
+    # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels ruthlessly!
+    prompt = f"""You are a ruthless Hollywood & French-Cinema Artistic Director conducting a BLIND pixel-only audit for: '{set_piece_title}'.
+You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.
 
-SACRED OCC BRAIN LAW: Real camera footage of Tex is sacred — 0% AI face/subject replacement. Hollywood transparent-layer VFX (3D refractive glass, face-tracked skull wipes with real hand on top, 2.5D parallax rigs, pixel-locked matte-grids with razor-straight gutters) that preserve 100% real Tex MUST be rewarded over flat overlays or synthetic mutations.
-Watch the attached full MP4 clip AND inspect the frame sheet honestly (UK underground rap cinema — 35mm monochrome noir, elusive high-fashion restraint, ZERO corny stock-plugin look).
-Score 0–10 on:
-1. Visual craft & seamless layered compositing (zero black boxes, zero accidental seams, zero AI subject distortion).
-2. Impact & musical feel (does it elevate the director's original concept into something genuinely Hollywood-grade?).
-3. Cohesion with monochrome 35mm cinema noir.
-Return strict JSON matching _CandidateCriticLLM."""
+MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
+1. Floating / pasted / Snapchat-filter look (e.g. a skull or overlay hovering in front of a face instead of physically integrated under skin/lighting): HARD CAP <= 5.0.
+2. Obvious symmetrical CGI / radial protractor spiderwebs / cheap stock overlay / cheesy flash: HARD CAP <= 6.0.
+3. Sudden Frame-1 background swap or bokeh jump BEFORE camera motion begins: HARD CAP <= 5.5.
+4. Blank / empty dead seconds where action or B-roll disappears unintentionally: HARD CAP <= 5.0.
+5. Accidental AI face/identity morphing of the real performer: HARD CAP <= 2.0.
+6. Color grade jump or random subtitle font change mid-shot: DEDUCT -1.5.
+7. 8.5–9.5 is reserved STRICTLY for cinema shots where a 40-year veteran film editor genuinely couldn't tell how it was faked.
+
+OUTPUT TWO SEPARATE TRACKS IN JSON:
+- Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Pure brutal artistic verdict on whether this looks truly Hollywood/French-cinema or amateur.
+- Track B (`tech_post_mortem`): Concrete technical diagnosis of what visual mechanism failed or succeeded so the Node Captain can upgrade its process next iteration (NEVER let Track B inflate `score`!)."""
     media = [sheet_path] if (sheet_path and sheet_path.exists()) else None
     try:
         return gemini.generate_structured(
@@ -754,7 +767,7 @@ Return strict JSON matching _CandidateCriticLLM."""
             response_schema=_CandidateCriticLLM,
             media_paths=media,
             gcs_media_uris=[video_gcs_uri],
-            temperature=0.15,
+            temperature=0.10,
         )
     except Exception as exc:
         if media:
@@ -764,11 +777,11 @@ Return strict JSON matching _CandidateCriticLLM."""
                     prompt=prompt + f" (Fallback sheet-only: {exc})",
                     response_schema=_CandidateCriticLLM,
                     media_paths=media,
-                    temperature=0.15,
+                    temperature=0.10,
                 )
             except Exception:
                 pass
-        return _CandidateCriticLLM(score=8.0, summary=f"Fallback critique ({exc}).")
+        return _CandidateCriticLLM(score=6.0, summary=f"Fallback critique ({exc}).")
 
 
 def run_vfx_showdown_for_set_piece(
@@ -871,17 +884,24 @@ def run_vfx_showdown_for_set_piece(
                 set_piece_id=set_piece_id,
                 title=str(spec["title"]),
                 technique=str(spec["technique"]),
-                engine_used=str(spec.get("engine_used") or "occ_optical_vfx_v4.2"),
+                engine_used=str(spec.get("engine_used") or "occ_optical_vfx_v5.1"),
                 video_uri=vid_uri,
                 contact_sheet_uri=sheet_uri,
                 critic_score=round(float(crit.score), 1),
-                critic_summary=crit.summary or str(spec["technique"]),
+                critic_summary=(
+                    f"{crit.summary}"
+                    + (f" | Internal Captain Note: {crit.tech_post_mortem}" if crit.tech_post_mortem else "")
+                ).strip()
+                or str(spec["technique"]),
                 params=dict(spec.get("apply_params") or {}),
             )
         )
 
     results.sort(key=lambda r: r.critic_score, reverse=True)
-    top3 = results[:3]
+    # QUALITY FLOOR GATE (v5.1): Drop catastrophically broken/AI-mutated contenders (< 2.5/10),
+    # while surfacing up to 3 serious craft variations with their honest ruthless Blind Artistic Critic scores!
+    passing = [r for r in results if r.critic_score >= 2.5]
+    top3 = passing[:3] if passing else results[:1]
     for r in top3:
         r.selected_for_top3 = True
     if top3:

@@ -723,6 +723,66 @@ export interface OCCTimelineData {
   updated_at: string;
 }
 
+export interface LineageStageArtifact {
+  stage_id: "stg_raw_assembly" | "int_vfx_foundry" | "int_color_di" | "mart_captions_qc";
+  node_owner: string;
+  title: string;
+  upstream_stage?: string | null;
+  status: "passed" | "retried" | "failed";
+  frame_uri?: string | null;
+  frame_url?: string | null;
+  video_uri?: string | null;
+  video_url?: string | null;
+  duration_s: number;
+  contract_assertions: string[];
+  metrics: Record<string, unknown>;
+  handoff_note: string;
+}
+
+export interface CriticIterationAttempt {
+  attempt: number;
+  blind_artistic_score: number;
+  defects_found: string[];
+  artistic_verdict: string;
+  tech_post_mortem: string;
+  captain_adjustment_applied: string;
+  frame_uri?: string | null;
+  frame_url?: string | null;
+  video_uri?: string | null;
+  video_url?: string | null;
+}
+
+export interface ShotLineageRun {
+  shot_id: string;
+  project_id: string;
+  label: string;
+  window_start_s: number;
+  window_end_s: number;
+  updated_at: string;
+  stages: LineageStageArtifact[];
+  critic_loop: CriticIterationAttempt[];
+  final_score: number;
+  final_video_uri?: string | null;
+  final_video_url?: string | null;
+  proof_strip_uri?: string | null;
+  proof_strip_url?: string | null;
+}
+
+export interface MacroDagLayer {
+  layer_id: string;
+  title: string;
+  dbt_kind: "source" | "staging" | "intermediate" | "mart";
+  nodes: { id: string; label: string; role: string }[];
+}
+
+export interface ProjectLineageResponse {
+  project_id: string;
+  architecture_version: string;
+  updated_at: string;
+  runs: ShotLineageRun[];
+  macro_dag_layers: MacroDagLayer[];
+}
+
 export interface ProcessImprovementProposal {
   proposal_id: string;
   from_node: DagNodeId;
@@ -1494,6 +1554,8 @@ export const api = {
     ),
   getVfxFoundry: (projectId: string) =>
     apiFetch<VfxFoundryResponse>(`/api/projects/${encodeURIComponent(projectId)}/vfx-foundry`),
+  getLineage: (projectId: string) =>
+    apiFetch<ProjectLineageResponse>(`/api/projects/${encodeURIComponent(projectId)}/lineage`),
   dispatchLadderCloud: (
     projectId: string,
     payload: { mode: "overnight_chapters" | "full_master" | "vfx_showdown"; target_height?: number }

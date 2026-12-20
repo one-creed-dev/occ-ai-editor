@@ -2198,6 +2198,72 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         props = get_orch().brain.list_process_proposals(status=status, limit=50)
         return {"proposals": [p.model_dump(mode="json") for p in props]}
 
+    @app.get("/api/projects/{project_id}/lineage")
+    def get_project_lineage(project_id: str) -> dict[str, Any]:
+        """Return the real materialized 4-stage dbt-style video layer lineage & closed Blind Critic loops."""
+        from core.layer_pipeline import load_project_lineage
+
+        orch = get_orch()
+        store = load_project_lineage(project_id, cfg, orch.storage)
+        data = store.model_dump(mode="json")
+        for run in data.get("runs", []):
+            run["final_video_url"] = uri_to_media_url(run.get("final_video_uri"))
+            run["proof_strip_url"] = uri_to_media_url(run.get("proof_strip_uri"))
+            for stg in run.get("stages", []):
+                stg["frame_url"] = uri_to_media_url(stg.get("frame_uri"))
+                stg["video_url"] = uri_to_media_url(stg.get("video_uri"))
+            for att in run.get("critic_loop", []):
+                att["frame_url"] = uri_to_media_url(att.get("frame_uri"))
+                att["video_url"] = uri_to_media_url(att.get("video_uri"))
+
+        data["macro_dag_layers"] = [
+            {
+                "layer_id": "sources",
+                "title": "Source Models (Raw Inputs)",
+                "dbt_kind": "source",
+                "nodes": [
+                    {"id": "song_intel", "label": "0. Song Intel", "role": "Beats, lyrics, ad-lib guards & vocal energy"},
+                    {"id": "sync_audio", "label": "1. Sync Audio", "role": "Master audio & sample-locked take offsets"},
+                    {"id": "catalog_takes", "label": "2. Footage Catalog", "role": "78/78 raw 4K GCS clips & semantic tags"},
+                ],
+            },
+            {
+                "layer_id": "stg_raw_assembly",
+                "title": "Stage 1 · stg_raw_assembly",
+                "dbt_kind": "staging",
+                "nodes": [
+                    {"id": "creative_edit", "label": "5. Creative Edit Assembly", "role": "Exact FCPXML cuts/timeMaps · grade_mode='none' · render_titles=False"},
+                ],
+            },
+            {
+                "layer_id": "int_vfx_foundry",
+                "title": "Stage 2 · int_vfx_foundry",
+                "dbt_kind": "intermediate",
+                "nodes": [
+                    {"id": "set_background", "label": "3. 3D World & Matte", "role": "Real 3D Blender PBR sets & green-screen matting"},
+                    {"id": "vfx_foundry", "label": "6. VFX Foundry", "role": "In-line VFX strictly on ungraded Stage 1 frames · ZERO premature LUT"},
+                ],
+            },
+            {
+                "layer_id": "int_color_di",
+                "title": "Stage 3 · int_color_di",
+                "dbt_kind": "intermediate",
+                "nodes": [
+                    {"id": "color_grade", "label": "7. Colorist Captain (DI)", "role": "Per-shot auto-exposure, highlight rolloff & #000000 black-floor lock AFTER VFX"},
+                ],
+            },
+            {
+                "layer_id": "mart_captions_qc",
+                "title": "Stage 4 · mart_captions_qc",
+                "dbt_kind": "mart",
+                "nodes": [
+                    {"id": "captions", "label": "8. Unified Captions", "role": "Single-pass Freedom Charter / cinema editorial typography"},
+                    {"id": "final_composite", "label": "9. Blind Critic Gate", "role": "Ruthless defect-first audit · loops back to Stage 2/3 when score < 7.0"},
+                ],
+            },
+        ]
+        return data
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

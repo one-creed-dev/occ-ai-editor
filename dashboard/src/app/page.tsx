@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Layers, Brain, GitBranch, Plus, Sparkles, Loader2, X, Download, Scissors, ArrowRight } from "lucide-react";
+import { Clapperboard, Layers, Brain, GitBranch, Network, Plus, Sparkles, Loader2, X, Download, Scissors, ArrowRight } from "lucide-react";
 import {
   api,
   BrainSummary,
@@ -22,10 +22,11 @@ import { NodeCaptainHub, NodeWorkspaceId } from "@/components/NodeCaptainHub";
 import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
 import { ShowdownLadderPanel } from "@/components/ShowdownLadderPanel";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
+import { PipelineLineageTab } from "@/components/PipelineLineageTab";
 import { BrainTab } from "@/components/BrainTab";
 
 export default function StudioPage() {
-  const [tab, setTab] = useState<"studio" | "nodes" | "evidence" | "brain">("studio");
+  const [tab, setTab] = useState<"studio" | "lineage" | "nodes" | "evidence" | "brain">("studio");
   const [studioView, setStudioView] = useState<"ladder" | "timeline" | "single_take">("ladder");
   const [activeNodeWorkspace, setActiveNodeWorkspace] = useState<NodeWorkspaceId>("creative_edit");
   const [loading, setLoading] = useState(true);
@@ -354,7 +355,7 @@ export default function StudioPage() {
                 One Creed Collective — AI Video Editor
               </h1>
               <p className="text-xs text-zinc-400">
-                v5.1 · 10-Node Hollywood Layer Stack · Blind Artistic Critic · Vision-Vetted Poly Haven · OCC Brain v{brain?.profile.version ?? 1}
+                v5.2 · Real 4-Stage dbt Video Layer DAG · Closed Blind Critic Loop · Real 3D Blender Arch · OCC Brain v{brain?.profile.version ?? 1}
               </p>
             </div>
           </div>
@@ -362,6 +363,7 @@ export default function StudioPage() {
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1">
             {[
               { id: "studio", label: "Review Studio", icon: Clapperboard },
+              { id: "lineage", label: "Pipeline Lineage", icon: Network },
               { id: "nodes", label: "Node Workspaces (10)", icon: Layers },
               { id: "evidence", label: "DAG & Evidence", icon: GitBranch },
               { id: "brain", label: "OCC Brain", icon: Brain },
@@ -372,7 +374,7 @@ export default function StudioPage() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id as "studio" | "nodes" | "evidence" | "brain")}
+                  onClick={() => setTab(item.id as "studio" | "lineage" | "nodes" | "evidence" | "brain")}
                   className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     active
                       ? "bg-amber-400 text-zinc-950 font-semibold"
@@ -717,6 +719,13 @@ export default function StudioPage() {
               </div>
             )}
           </div>
+        ) : tab === "lineage" ? (
+          <PipelineLineageTab
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={selectProject}
+            onOpenNodeWorkspace={openNodeWorkspace}
+          />
         ) : tab === "evidence" ? (
           <DagEvidenceTab
             projects={projects}

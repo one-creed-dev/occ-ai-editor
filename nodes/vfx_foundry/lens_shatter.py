@@ -109,7 +109,7 @@ for name, loc, rot, energy, size in [
     lo.rotation_euler = rot
     scene.collection.objects.link(lo)
 
-# Photoreal Fresnel tempered glass shard BSDF (ZERO fake emission — glints ONLY where 3D angle catches light!)
+# Photoreal transparent Fresnel glass splinter BSDF (transparent interior + razor-sharp glossy beveled edge glints — ZERO opaque white blocks!)
 glass_mat = bpy.data.materials.new("RealGlassSplinter")
 glass_mat.use_nodes = True
 nt = glass_mat.node_tree
@@ -118,10 +118,10 @@ out_n = nt.nodes.new("ShaderNodeOutputMaterial")
 mix_sh = nt.nodes.new("ShaderNodeMixShader")
 trans_sh = nt.nodes.new("ShaderNodeBsdfTransparent")
 gloss_sh = nt.nodes.new("ShaderNodeBsdfGlossy")
-gloss_sh.inputs["Roughness"].default_value = 0.06
-gloss_sh.inputs["Color"].default_value = (0.95, 0.97, 1.0, 1.0)
+gloss_sh.inputs["Roughness"].default_value = 0.04
+gloss_sh.inputs["Color"].default_value = (0.94, 0.97, 1.0, 1.0)
 lw = nt.nodes.new("ShaderNodeLayerWeight")
-lw.inputs["Blend"].default_value = 0.42
+lw.inputs["Blend"].default_value = 0.36
 nt.links.new(lw.outputs["Fresnel"], mix_sh.inputs["Fac"])
 nt.links.new(trans_sh.outputs["BSDF"], mix_sh.inputs[1])
 nt.links.new(gloss_sh.outputs["BSDF"], mix_sh.inputs[2])
@@ -131,25 +131,24 @@ splinters = []
 for imp in impacts:
     rng = random.Random(int(imp.get("seed", 42)))
     imp_f = int(imp["frame"])
-    # Perspective projection at Z=0 (cam at Z=2.8, lens=50mm, sensor=36mm -> half_w = 2.8 * 18 / 50 = 1.008)
     half_w = 1.008
     half_h = half_w * aspect
     ix = (float(imp["x"]) - 0.5) * 2.0 * half_w
     iy = (0.5 - float(imp["y"])) * 2.0 * half_h
 
-    # 34 jagged tiny tempered glass splinters & fine shards bursting outward from each bullet impact!
-    for k in range(34):
+    # 44 delicate sharp tempered glass shards & micro-splinters catching streetlight glints in real 3D shallow DOF!
+    for k in range(44):
         mesh = bpy.data.meshes.new(f"Spl_{imp_f}_{k}")
         bm = bmesh.new()
-        sz = rng.uniform(0.012, 0.055) if k < 24 else rng.uniform(0.005, 0.014)
+        sz = rng.uniform(0.014, 0.046) if k < 22 else rng.uniform(0.005, 0.016)
         n_v = rng.choice([3, 4])
         ang0 = rng.uniform(0, 6.28)
         pts = []
         for vi in range(n_v):
-            a = ang0 + vi * (2.0 * math.pi / n_v) + rng.uniform(-0.35, 0.35)
+            a = ang0 + vi * (2.0 * math.pi / n_v) + rng.uniform(-0.36, 0.36)
             rad = sz * rng.uniform(0.45, 1.35)
             pts.append((math.cos(a) * rad, math.sin(a) * rad))
-        th = rng.uniform(0.004, 0.012)
+        th = rng.uniform(0.004, 0.011)
         vt = [bm.verts.new((px, py, th * 0.5)) for px, py in pts]
         vb = [bm.verts.new((px, py, -th * 0.5)) for px, py in pts]
         bm.faces.new(vt)
@@ -166,9 +165,9 @@ for imp in impacts:
         scene.collection.objects.link(obj)
 
         a_dir = rng.uniform(0, 2.0 * math.pi)
-        r_spd = rng.uniform(0.35, 1.85)
+        r_spd = rng.uniform(0.32, 1.95)
         vel = Vector((math.cos(a_dir) * r_spd, math.sin(a_dir) * r_spd + rng.uniform(0.05, 0.35), rng.uniform(0.85, 2.95)))
-        avel = Euler((rng.uniform(-11.0, 11.0), rng.uniform(-11.0, 11.0), rng.uniform(-9.0, 9.0)))
+        avel = Euler((rng.uniform(-12.0, 12.0), rng.uniform(-12.0, 12.0), rng.uniform(-9.0, 9.0)))
         splinters.append((obj, imp_f, Vector((ix, iy, 0.0)), vel, avel))
 
 for f in range(start_f, end_f + 1):
@@ -489,22 +488,29 @@ def render_3d_refractive_lens_shatter(
                     M = np.float32([[sc, 0.0, cx0 * (1.0 - sc)], [0.0, sc, cy0 * (1.0 - sc) + jolt_y]])
                     rgb = cv2.warpAffine(rgb, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-                # 2. REAL Per-Voronoi-Shard Snell Optical Refraction bending Tex's real face across fractured glass plates!
+                # 2. REAL Per-Voronoi-Shard Double-Wall Thick-Glass Optical Refraction (displaces front & back glass faces slightly!)
                 map_x = np.clip(grid_x + acc_dx * refraction_strength_px, 0, w - 1)
                 map_y = np.clip(grid_y + acc_dy * refraction_strength_px, 0, h - 1)
-                refracted = cv2.remap(rgb, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                comp_f = refracted.astype(np.float32) / 255.0
+                refracted_front = cv2.remap(rgb, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                # Subtle internal glass-thickness ghost refraction (offset by 3px along shard normal — real thick safety glass!)
+                map_x2 = np.clip(grid_x + acc_dx * (refraction_strength_px * 0.72 + 2.5), 0, w - 1)
+                map_y2 = np.clip(grid_y + acc_dy * (refraction_strength_px * 0.72 + 2.5), 0, h - 1)
+                refracted_back = cv2.remap(rgb, map_x2, map_y2, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                comp_f = (refracted_front.astype(np.float32) * 0.84 + refracted_back.astype(np.float32) * 0.16) / 255.0
 
-                # 3. PHYSICALLY SCENE-LIT GLASS FRACTURE: Cracks catch specular light proportional to LOCAL SCENE LUMINANCE!
-                #    Over pitch-black night shadow, glass cracks stay dark & subtle; over lit face/hood/streetlight, they glint sharply!
-                scene_luma = cv2.GaussianBlur(comp_f.mean(axis=-1), (51, 51), 16.0)
-                light_mod = np.clip(0.16 + scene_luma * 2.25, 0.16, 1.0)
-                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.92)
-                comp_f = comp_f * (1.0 - acc_crack_d[..., None] * 0.72)
-                glass_spec = np.clip(acc_crack_b * light_mod * 0.78, 0.0, 0.88)[..., None]
-                comp_f = 1.0 - (1.0 - comp_f) * (1.0 - glass_spec)
+                # 3. PHYSICALLY SCENE-LIT DOUBLE-WALL GLASS THICKNESS:
+                #    Bright specular bevel on front seam + offset dark glass thickness edge (2px shift) modulated by live scene luma!
+                scene_luma = cv2.GaussianBlur(comp_f.mean(axis=-1), (45, 45), 14.0)
+                light_mod = np.clip(0.18 + scene_luma * 2.15, 0.18, 1.0)
+                # Offset dark thickness shadow by (2px, 2px) so glass seams have genuine 3D material thickness!
+                thick_shadow = np.roll(np.roll(acc_crack_b, 2, axis=0), 2, axis=1)
+                comp_f = comp_f * (1.0 - acc_hole[..., None] * 0.88)
+                comp_f = comp_f * (1.0 - np.clip(acc_crack_d * 0.65 + thick_shadow * 0.45, 0.0, 0.82)[..., None])
+                # Impact glint concentrates strictly along fractured glass bevel edges (ZERO flat 2D radial circle glow!)
+                bevel_flash = np.clip(acc_crack_b * (light_mod * 0.82 + flash_field * 1.45), 0.0, 0.94)[..., None]
+                comp_f = 1.0 - (1.0 - comp_f) * (1.0 - bevel_flash)
 
-                # 4. Composite Blender 5.3 Cycles 3D Fresnel flying glass splinters ON TOP (shallow cinema DOF!)
+                # 4. Composite Blender 5.3 Cycles 3D VOLUMETRIC beveled glass chunks ON TOP (with drop shadow + Fresnel glints!)
                 if has_splinters:
                     sp_png = pass_dir / f"splint_{f_num:04d}.png"
                     if sp_png.exists():
@@ -513,11 +519,8 @@ def render_3d_refractive_lens_shatter(
                             s_bgra = cv2.resize(s_bgra, (w, h), interpolation=cv2.INTER_LINEAR)
                             s_rgb = cv2.cvtColor(s_bgra[..., :3], cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
                             s_a = (s_bgra[..., 3].astype(np.float32) / 255.0)[..., None]
-                            screened = 1.0 - (1.0 - comp_f) * (1.0 - np.clip(s_rgb * 1.4, 0.0, 1.0))
-                            comp_f = comp_f * (1.0 - s_a * 0.85) + screened * (s_a * 0.85)
-
-                # 5. Brief 2-frame directional white impact flare lighting Tex's hood
-                comp_f = np.clip(comp_f + flash_field[..., None], 0.0, 1.0)
+                            # Subtle dark silhouette thickness + crisp Fresnel highlight on 3D tumbling shards!
+                            comp_f = comp_f * (1.0 - s_a * 0.35) + np.clip(s_rgb * 1.35, 0.0, 1.0) * (s_a * 0.92)
 
                 # Preserve yellow subtitles cleanly on top
                 ym3 = yellow_mask[..., None]

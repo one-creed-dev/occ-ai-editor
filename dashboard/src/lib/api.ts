@@ -742,6 +742,7 @@ export interface LineageStageArtifact {
 export interface CriticIterationAttempt {
   attempt: number;
   blind_artistic_score: number;
+  kept_as_contender?: boolean;
   defects_found: string[];
   artistic_verdict: string;
   tech_post_mortem: string;
@@ -763,6 +764,7 @@ export interface ShotLineageRun {
   critic_loop: CriticIterationAttempt[];
   final_score: number;
   best_attempt?: number;
+  kept_attempts?: number[];
   score_trajectory?: number[];
   plateau_reason?: string;
   final_video_uri?: string | null;
@@ -1560,6 +1562,11 @@ export const api = {
     apiFetch<VfxFoundryResponse>(`/api/projects/${encodeURIComponent(projectId)}/vfx-foundry`),
   getLineage: (projectId: string) =>
     apiFetch<ProjectLineageResponse>(`/api/projects/${encodeURIComponent(projectId)}/lineage`),
+  selectLineagePass: (projectId: string, shotId: string, attempt: number) =>
+    apiFetch<ProjectLineageResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/lineage/${encodeURIComponent(shotId)}/select-pass`,
+      { method: "POST", body: JSON.stringify({ attempt }) }
+    ),
   dispatchLadderCloud: (
     projectId: string,
     payload: { mode: "overnight_chapters" | "full_master" | "vfx_showdown"; target_height?: number }

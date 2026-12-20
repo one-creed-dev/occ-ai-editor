@@ -2344,15 +2344,40 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                     }
                 ]
 
+        # Smart Hero Priority Ordering: Full Master -> Hero VFX -> 3D World -> Other Shots (never random tattoo default!)
+        _order_rank = {
+            "full_301_master": 0,
+            "full_30s_reel": 0,
+            "proof_110_bullet_shatter": 1,
+            "proof_141_skull_peel": 2,
+            "proof_l4_tube_station": 3,
+            "proof_242_outro_sky": 4,
+            "proof_021_matte_grid": 5,
+            "proof_018_tattoo": 6,
+        }
+        data["runs"] = sorted(
+            data.get("runs", []),
+            key=lambda r: (_order_rank.get(str(r.get("shot_id") or ""), 50), str(r.get("shot_id") or "")),
+        )
+
         for run in data.get("runs", []):
             run["final_video_url"] = uri_to_media_url(run.get("final_video_uri"))
             run["proof_strip_url"] = uri_to_media_url(run.get("proof_strip_uri"))
             for stg in run.get("stages", []):
                 stg["frame_url"] = uri_to_media_url(stg.get("frame_uri"))
                 stg["video_url"] = uri_to_media_url(stg.get("video_uri"))
-            for att in run.get("critic_loop", []):
+            # Ensure kept_as_contender is populated cleanly for legacy runs too
+            atts = run.get("critic_loop", [])
+            best_sc = max((float(a.get("blind_artistic_score") or 0.0) for a in atts), default=0.0)
+            best_att = int(run.get("best_attempt") or 1)
+            keep_floor = max(4.5, best_sc - 1.5) if best_sc >= 5.0 else max(0.0, best_sc - 0.5)
+            for att in atts:
                 att["frame_url"] = uri_to_media_url(att.get("frame_uri"))
                 att["video_url"] = uri_to_media_url(att.get("video_uri"))
+                if "kept_as_contender" not in att:
+                    att["kept_as_contender"] = (int(att.get("attempt") or 0) == best_att) or (
+                        float(att.get("blind_artistic_score") or 0.0) >= keep_floor
+                    )
 
         data["macro_dag_layers"] = [
             {
@@ -2400,6 +2425,27 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             },
         ]
         return data
+
+    @app.post("/api/projects/{project_id}/lineage/{shot_id}/select-pass")
+    def select_lineage_pass(project_id: str, shot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Allow the Director to promote ANY non-trash kept contender pass as the active pass for a shot."""
+        from core.layer_pipeline import load_project_lineage, save_shot_lineage_run
+
+        attempt_num = int(body.get("attempt") or 1)
+        orch = get_orch()
+        store = load_project_lineage(project_id, cfg, orch.storage)
+        run = next((r for r in store.runs if r.shot_id == shot_id), None)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found in lineage.")
+        chosen = next((a for a in run.critic_loop if a.attempt == attempt_num), None)
+        if chosen is None:
+            raise HTTPException(status_code=404, detail=f"Pass #{attempt_num} not found.")
+        run.best_attempt = chosen.attempt
+        run.final_score = chosen.blind_artistic_score
+        if chosen.video_uri:
+            run.final_video_uri = chosen.video_uri
+        save_shot_lineage_run(run, cfg, orch.storage)
+        return get_project_lineage(project_id)
 
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:

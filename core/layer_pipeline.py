@@ -66,6 +66,7 @@ class CriticIterationAttempt(BaseModel):
 
     attempt: int
     blind_artistic_score: float
+    kept_as_contender: bool = True
     defects_found: list[str] = Field(default_factory=list)
     artistic_verdict: str = ""
     tech_post_mortem: str = ""
@@ -87,6 +88,7 @@ class ShotLineageRun(BaseModel):
     critic_loop: list[CriticIterationAttempt] = Field(default_factory=list)
     final_score: float = 0.0
     best_attempt: int = 1
+    kept_attempts: list[int] = Field(default_factory=list)
     score_trajectory: list[float] = Field(default_factory=list)
     plateau_reason: str = ""
     final_video_uri: str | None = None
@@ -346,6 +348,7 @@ def run_strict_4stage_shot_pipeline(
     plateau_patience: int = 2,
     vfx_params_init: dict[str, Any] | None = None,
     captain_mutate_fn: Callable[[int, str, dict[str, Any], dict[str, Any]], str] | None = None,
+    critic_sample_window_rel: tuple[float, float] | None = None,
     artifact_proof_dir: Path | None = None,
 ) -> ShotLineageRun:
     """Execute the REAL 4-Layer Production Pipeline on a shot, emitting inspectable artifacts at EVERY layer
@@ -440,9 +443,15 @@ def run_strict_4stage_shot_pipeline(
         cv2.imwrite(str(s4_jpg), cv2.cvtColor(s4_probe, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
         # Build 4-frame temporal contact sheet for Blind Critic video + sheet audit
+        # If `critic_sample_window_rel` is provided (e.g. single-clip 1:41 peel), sample strictly inside that effect span!
         sh_tiles = []
-        for frac in (0.15, 0.42, 0.68, 0.88):
-            fi = min(len(s4_frames) - 1, int(round(frac * (len(s4_frames) - 1))))
+        if critic_sample_window_rel is not None:
+            w0_f = max(0, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[0] * fps))))
+            w1_f = max(w0_f + 1, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[1] * fps))))
+            sample_indices = [int(round(w0_f + frac * (w1_f - w0_f))) for frac in (0.12, 0.38, 0.65, 0.90)]
+        else:
+            sample_indices = [min(len(s4_frames) - 1, int(round(frac * (len(s4_frames) - 1)))) for frac in (0.15, 0.42, 0.68, 0.88)]
+        for fi in sample_indices:
             sh_tiles.append(cv2.resize(cv2.cvtColor(s4_frames[fi], cv2.COLOR_RGB2BGR), (400, 225)))
         crit_sheet = work_dir / f"stage4_crit_sheet_p{attempt}.jpg"
         cv2.imwrite(str(crit_sheet), np.vstack([np.hstack(sh_tiles[:2]), np.hstack(sh_tiles[2:])]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
@@ -590,7 +599,16 @@ def run_strict_4stage_shot_pipeline(
         (artifact_proof_dir / f"v60_layer_{shot_id}.jpg").write_bytes(strip_jpg.read_bytes())
 
     assert stage2 is not None and stage3 is not None and stage4 is not None and best_final_mp4 is not None
+    # Keep ALL non-trash contenders (drop only genuine dogshit well below the best pass!) — never throw away a 9.0 because 9.4 exists!
+    keep_floor = max(4.5, best_score - 1.5) if best_score >= 5.0 else max(0.0, best_score - 0.5)
+    kept_attempts: list[int] = []
+    for att in critic_attempts:
+        att.kept_as_contender = (att.attempt == best_attempt) or (att.blind_artistic_score >= keep_floor)
+        if att.kept_as_contender:
+            kept_attempts.append(att.attempt)
+
     stage4.metrics["total_passes"] = len(critic_attempts)
+    stage4.metrics["kept_contenders"] = len(kept_attempts)
     stage4.metrics["plateau_reason"] = plateau_reason
 
     run = ShotLineageRun(
@@ -603,6 +621,7 @@ def run_strict_4stage_shot_pipeline(
         critic_loop=critic_attempts,
         final_score=best_score,
         best_attempt=best_attempt,
+        kept_attempts=kept_attempts,
         score_trajectory=score_trajectory,
         plateau_reason=plateau_reason,
         final_video_uri=best_final_uri,

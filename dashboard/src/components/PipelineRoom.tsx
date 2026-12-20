@@ -97,6 +97,20 @@ export function PipelineRoom({
   const [playingStageId, setPlayingStageId] = useState<string | null>(null);
   const [showProofStrip, setShowProofStrip] = useState(true);
   const [showAdvancedReceipts, setShowAdvancedReceipts] = useState(false);
+  const [showFilteredPasses, setShowFilteredPasses] = useState(false);
+  const [selectingPass, setSelectingPass] = useState<number | null>(null);
+
+  const handleSelectPass = async (shotId: string, attempt: number) => {
+    setSelectingPass(attempt);
+    try {
+      const updated = await api.selectLineagePass(pid, shotId, attempt);
+      setData(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not select pass");
+    } finally {
+      setSelectingPass(null);
+    }
+  };
 
   const pid = selectedProjectId || "little_history_reel_3";
 
@@ -215,7 +229,7 @@ export function PipelineRoom({
           <RotateCcw className="h-3.5 w-3.5 text-amber-400 shrink-0" />
           <span>
             <strong>Tend-Towards-10 Critic Loop:</strong> After Layer 4 finishes, our Blind Critic scores the pixels without seeing prompts.
-            If score &lt; 8.5, concrete defects loop back to Layers 2 &amp; 3 for up to 5 passes, stopping on plateau and locking the highest-scoring pass.
+            Concrete defects loop back to Layers 2 &amp; 3 for up to 5 passes — filtering out only weak/broken passes while keeping every strong contender selectable for you.
           </span>
         </div>
       </section>
@@ -467,40 +481,75 @@ export function PipelineRoom({
                 )}
               </section>
 
-              {/* 3. BLIND CRITIC TEND-TOWARDS-10 PASS LOG */}
+              {/* 3. BLIND CRITIC TEND-TOWARDS-10 PASS LOG (Keeps ALL strong contenders, hides dogshit in collapsed toggle!) */}
               <section className="rounded-2xl border border-zinc-800 bg-zinc-900/45 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <ShieldAlert className="h-4 w-4 text-amber-400" />
                     <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-200">
-                      Blind Critic Tend-Towards-10 Log ({activeRun.critic_loop.length}{" "}
-                      {activeRun.critic_loop.length === 1 ? "Pass" : "Passes"})
+                      Kept Contenders &amp; Critic Passes (
+                      {activeRun.critic_loop.filter((a) => a.kept_as_contender !== false).length} kept /{" "}
+                      {activeRun.critic_loop.length} total)
                     </h3>
                   </div>
-                  <span className="text-[11px] text-zinc-400">
-                    Critic sees only the rendered pixels — defects loop back into Captain adjustments until score clears or plateaus.
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-zinc-400">
+                      Weak passes filtered automatically — pick any kept contender below as active.
+                    </span>
+                    {activeRun.critic_loop.some((a) => a.kept_as_contender === false) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowFilteredPasses((v) => !v)}
+                        className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
+                      >
+                        {showFilteredPasses ? "Hide" : "Show"} Filtered Out (
+                        {activeRun.critic_loop.filter((a) => a.kept_as_contender === false).length})
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                  {activeRun.critic_loop.map((att) => {
-                    const isBest = (activeRun.best_attempt || 1) === att.attempt;
-                    return (
-                      <div
-                        key={att.attempt}
-                        className={`rounded-xl border bg-zinc-950/90 overflow-hidden flex flex-col ${
-                          isBest ? "border-amber-400/50" : "border-zinc-800"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5">
-                          <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-zinc-100">
-                            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                            Pass #{att.attempt} {isBest && <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] text-amber-300">LOCKED WINNER</span>}
-                          </span>
-                          <span className={`rounded-lg border px-2.5 py-0.5 font-mono text-xs font-bold ${scoreBadge(att.blind_artistic_score)}`}>
-                            {att.blind_artistic_score.toFixed(1)}/10
-                          </span>
-                        </div>
+                  {activeRun.critic_loop
+                    .filter((att) => showFilteredPasses || att.kept_as_contender !== false)
+                    .map((att) => {
+                      const isActive = (activeRun.best_attempt || 1) === att.attempt;
+                      const isKept = att.kept_as_contender !== false;
+                      return (
+                        <div
+                          key={att.attempt}
+                          className={`rounded-xl border bg-zinc-950/90 overflow-hidden flex flex-col ${
+                            isActive ? "border-amber-400/60" : isKept ? "border-emerald-500/30" : "border-zinc-800 opacity-70"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-zinc-100">
+                              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                              Pass #{att.attempt}
+                              {isActive ? (
+                                <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] text-amber-300">ACTIVE</span>
+                              ) : isKept ? (
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">CONTENDER</span>
+                              ) : (
+                                <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">FILTERED</span>
+                              )}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              {!isActive && (
+                                <button
+                                  type="button"
+                                  disabled={selectingPass !== null}
+                                  onClick={() => void handleSelectPass(activeRun.shot_id, att.attempt)}
+                                  className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-400/20 disabled:opacity-40"
+                                >
+                                  {selectingPass === att.attempt ? "Selecting..." : "Use This Pass"}
+                                </button>
+                              )}
+                              <span className={`rounded-lg border px-2.5 py-0.5 font-mono text-xs font-bold ${scoreBadge(att.blind_artistic_score)}`}>
+                                {att.blind_artistic_score.toFixed(1)}/10
+                              </span>
+                            </div>
+                          </div>
 
                         {att.video_url ? (
                           <video

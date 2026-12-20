@@ -191,13 +191,15 @@ def _write_video_with_audio(
         raise RuntimeError(f"FFmpeg encode failed (rc={rc})")
 
     if audio_source_mp4 and audio_source_mp4.exists():
+        # CRITICAL 0-GAP FIX: NEVER let `-shortest` truncate video frames when an audio slice is slightly shorter!
+        # Use `apad` on the audio stream + `-t dur_s` so the output MP4 ALWAYS preserves 100% of `len(frames_rgb)`!
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_v)]
         if audio_start_s > 0.001:
-            cmd += ["-ss", f"{audio_start_s:.3f}", "-t", f"{dur_s:.3f}"]
+            cmd += ["-ss", f"{audio_start_s:.3f}", "-t", f"{dur_s + 0.15:.3f}"]
         cmd += [
             "-i", str(audio_source_mp4),
             "-map", "0:v:0", "-map", "1:a:0?",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
+            "-c:v", "copy", "-af", "apad", "-c:a", "aac", "-b:a", "192k", "-t", f"{dur_s:.4f}", "-movflags", "+faststart",
             str(output_mp4),
         ]
         mux = subprocess.run(cmd, capture_output=True, check=False)
@@ -278,6 +280,7 @@ def colorist_auto_exposure_bw_di(
         s_p92 = float(np.median([np.percentile(g, 92) for g in g_samps]))
         s_std = float(np.median([np.std(fr) for fr in samp]))
         s_u8_p05 = float(np.median([np.percentile(fr, 5) for fr in samp]))
+        s_u8_p05_bot = float(np.median([np.percentile(fr[h // 2 :, :], 5) for fr in samp]))
         locked_overexposed = (s_p50 > 0.38) or (s_p92 > 0.72)
         if locked_overexposed:
             locked_black_cut = max(0.06, min(0.24, s_p05 * 0.85))
@@ -288,7 +291,7 @@ def colorist_auto_exposure_bw_di(
             pulled_m = np.power(norm_m, locked_gamma)
             locked_gain = min(0.92, target_p92 / max(0.18, float(np.percentile(pulled_m, 92))))
         else:
-            locked_looks_slog = (s_std < 46.0) and (s_u8_p05 > 16.0)
+            locked_looks_slog = (s_std < 48.0) and (max(s_u8_p05, s_u8_p05_bot) > 16.0)
             locked_dark_rec709 = (not locked_looks_slog) and (s_p50 < 0.16)
 
     for fr in frames_rgb:

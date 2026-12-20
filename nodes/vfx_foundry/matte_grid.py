@@ -33,14 +33,14 @@ class MatteGridPanel:
 
 
 def _compute_panel_rect(
-    slot: str, w: int, h: int, gutter_px: int = 6, right_split_ratio: float = 0.36
+    slot: str, w: int, h: int, gutter_px: int = 6, right_split_ratio: float = 0.36, top_split_ratio: float = 0.46
 ) -> tuple[int, int, int, int]:
     """Return exact integer `(x0, y0, x1, y1)` pixel coordinates with razor-straight black matte gutters."""
     g = max(0, int(gutter_px))
     if slot in ("right_tall", "left_bottom", "left_top"):
-        # Right column spans exact right_split_ratio of canvas; Left column stacks Top (36%) & Bottom (64%) cleanly!
+        # Right column spans exact right_split_ratio of canvas; Left column stacks Top (46%) & Bottom (54%) cleanly!
         split_x = int(round(w * (1.0 - right_split_ratio)))
-        split_y = int(round(h * 0.36))
+        split_y = int(round(h * top_split_ratio))
         if slot == "right_tall":
             return (split_x + g // 2, 0, w, h)
         if slot == "left_top":
@@ -76,6 +76,7 @@ def render_matte_grid_split(
     fps: float = 24.0,
     gutter_px: int = 6,
     right_split_ratio: float = 0.37,
+    top_split_ratio: float = 0.46,
     grade_bw: bool = True,
     preserve_base_until_filled: bool = True,
     balance_panel_exposures: bool = True,
@@ -93,7 +94,9 @@ def render_matte_grid_split(
             continue
         cfps = float(cap.get(cv2.CAP_PROP_FPS) or fps)
         ctot = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
-        rect = _compute_panel_rect(p.slot, w, h, gutter_px=gutter_px, right_split_ratio=right_split_ratio)
+        rect = _compute_panel_rect(
+            p.slot, w, h, gutter_px=gutter_px, right_split_ratio=right_split_ratio, top_split_ratio=top_split_ratio
+        )
         caps.append((p, cap, cfps, ctot, rect))
 
     base_cap = cv2.VideoCapture(str(base_video_path)) if (base_video_path and base_video_path.exists()) else None

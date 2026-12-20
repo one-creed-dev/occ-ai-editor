@@ -353,6 +353,35 @@ def build_l1_cinema_polish_timeline(tl: OCCTimeline) -> OCCTimeline:
     return polished
 
 
+def build_clean_native_occ_timeline(tl: OCCTimeline) -> OCCTimeline:
+    """Create a 100% clean Native OCC Master Timeline (`occ_master_v1`) from raw 4K camera clips ONLY.
+
+    Stops patching on top of the imported DaVinci timeline:
+    - Quarantines / strips ALL 13 imported legacy `Runway_Kling` & `Runway_Gemini` overlay clips
+      (bullet holes `tl_047/055/061/069/073/075/076/077`, old skull PNGs `tl_062..065`, old outro sky `tl_071`)
+      so zero legacy DaVinci junk can EVER leak into `L1`!
+    - Keeps ONLY real 4K camera clips (`C0xxx.MP4`) + verified OCC Intro set (`tl_040/tl_005/tl_058` using the
+      verified seamless sky plate & `"READY OR NOT"` title) + clean `tl_067` matte pedestal & `tl_041` single zoom.
+    - Raw DaVinci XML remains strictly archived for `L0 Replica` historical comparison.
+    """
+    native = build_l1_cinema_polish_timeline(tl)
+    native.name = "OCC Native Master v1 (Clean 4K Camera Timeline)"
+    # Physically remove all legacy Runway_Kling bullet overlays, old skull PNGs, 4th PiP panel & old outro sky PNG!
+    quarantined_uids = {
+        "tl_047", "tl_055", "tl_061", "tl_069", "tl_073", "tl_075", "tl_076", "tl_077",  # 8 old Kling bullet overlays
+        "tl_062", "tl_063", "tl_064", "tl_065",  # 4 old Gemini skull PNG flashes
+        "tl_068",  # 4th PiP panel dropped for clean 3-panel beat grid
+        "tl_071",  # Old Runway_Gemini outro sky PNG (replaced cleanly by native proof_242_outro_sky!)
+    }
+    native.clips = [
+        c for c in native.clips
+        if c.clip_uid not in quarantined_uids and "runway_kling" not in (c.filename or "").lower()
+    ]
+    # Remove legacy outro transition tied to deleted tl_071 so clean native outro owns 161.9s..190s!
+    native.transitions = [tr for tr in native.transitions if tr.transition_uid != "tr_002"]
+    return native
+
+
 def build_l3_kinetic_rhythm_timeline(tl: OCCTimeline) -> OCCTimeline:
     """Create the L3 Kinetic Rhythm timeline from L1: beat-locked zoom pushes, editorial PiP frames & kinetic glow."""
     kin = build_l1_cinema_polish_timeline(tl)

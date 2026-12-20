@@ -2445,6 +2445,20 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         if chosen.video_uri:
             run.final_video_uri = chosen.video_uri
         save_shot_lineage_run(run, cfg, orch.storage)
+        # Fast ~12s splice-only promotion straight into L1 Full 3:01 Master so Alex sees his pick live!
+        if shot_id != "full_301_master" and bool(body.get("promote_to_master", True)):
+            try:
+                from core.full_master_4layer import fast_resplice_shot_into_master
+
+                fast_resplice_shot_into_master(
+                    project_id=project_id,
+                    shot_id=shot_id,
+                    attempt=chosen.attempt,
+                    settings=cfg,
+                    storage=orch.storage,
+                )
+            except Exception as exc:
+                print(f"[select_lineage_pass] Fast master resplice skipped: {exc}", flush=True)
         return get_project_lineage(project_id)
 
     @app.get("/api/captains/roster")

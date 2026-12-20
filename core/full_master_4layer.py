@@ -32,7 +32,7 @@ from core.layer_pipeline import (
     save_shot_lineage_run,
 )
 from core.storage import StorageBackend, build_storage
-from nodes.creative_edit.showdown import LadderService, build_l1_cinema_polish_timeline
+from nodes.creative_edit.showdown import LadderService, build_clean_native_occ_timeline
 from nodes.creative_edit.timeline import (
     TimelineService,
     apply_timeline_titles_to_video,
@@ -54,13 +54,19 @@ def _stream_splice_layer2_ungraded(
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
     n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-    # Pre-open splice video readers sorted by start time
-    active_splices: list[tuple[int, int, cv2.VideoCapture, str]] = []
+    # Pre-open splice video readers sorted by start time + track exact 0-gap frame counts & last valid frame!
+    active_splices: list[dict[str, Any]] = []
     for s_t, e_t, p in sorted(splices, key=lambda x: x[0]):
         if p.exists():
             sc = cv2.VideoCapture(str(p))
             if sc.isOpened():
-                active_splices.append((int(round(s_t * fps)), int(round(e_t * fps)), sc, p.name))
+                i0 = int(round(s_t * fps))
+                i1 = int(round(e_t * fps))
+                have_f = int(sc.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                active_splices.append({
+                    "i0": i0, "i1": i1, "cap": sc, "name": p.name,
+                    "need": max(0, i1 - i0), "have": have_f, "last": None, "held": 0,
+                })
 
     tmp_v = output_mp4.with_name(f"{output_mp4.stem}_noaud.mp4")
     enc = subprocess.Popen(
@@ -82,32 +88,39 @@ def _stream_splice_layer2_ungraded(
             if not ok or bgr is None:
                 break
             out_bgr = bgr
-            for i0, i1, scap, _nm in active_splices:
-                if i0 <= idx < i1:
-                    ok_s, sbgr = scap.read()
+            for sp in active_splices:
+                if sp["i0"] <= idx < sp["i1"]:
+                    ok_s, sbgr = sp["cap"].read()
                     if ok_s and sbgr is not None:
                         if sbgr.shape[1] != w or sbgr.shape[0] != h:
                             sbgr = cv2.resize(sbgr, (w, h), interpolation=cv2.INTER_AREA)
+                        sp["last"] = sbgr
                         out_bgr = sbgr
+                        spliced_frames += 1
+                    elif sp["last"] is not None:
+                        # 0-GAP PROTECTION: NEVER fall back to unfixed Layer 1 inside an active splice window!
+                        out_bgr = sp["last"]
+                        sp["held"] += 1
                         spliced_frames += 1
                     break
             enc.stdin.write(cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB).tobytes())
             idx += 1
     finally:
         cap.release()
-        for _, _, scap, _ in active_splices:
-            scap.release()
+        for sp in active_splices:
+            sp["cap"].release()
         enc.stdin.close()
         rc = enc.wait()
         if rc != 0:
             raise RuntimeError(f"Layer 2 splice FFmpeg failed (rc={rc})")
 
+    dur_s = (idx or n_total) / max(1.0, fps)
     mux = subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(tmp_v), "-i", str(audio_source_mp4),
             "-map", "0:v:0", "-map", "1:a:0?",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
+            "-c:v", "copy", "-af", "apad", "-c:a", "aac", "-b:a", "192k", "-t", f"{dur_s:.4f}", "-movflags", "+faststart",
             str(output_mp4),
         ],
         capture_output=True,
@@ -116,10 +129,13 @@ def _stream_splice_layer2_ungraded(
     tmp_v.unlink(missing_ok=True)
     if mux.returncode != 0:
         raise RuntimeError(f"Layer 2 audio mux failed: {mux.stderr.decode('utf-8', errors='replace')}")
+    splice_gaps = {sp["name"]: max(0, sp["need"] - sp["have"]) for sp in active_splices if sp["need"] > sp["have"]}
     return output_mp4, {
         "total_frames": idx or n_total,
         "vfx_windows_spliced": len(active_splices),
         "vfx_frames_spliced": spliced_frames,
+        "splice_frame_gaps": splice_gaps,
+        "held_tail_frames": sum(sp["held"] for sp in active_splices),
         "color_touched": False,
     }
 
@@ -241,16 +257,18 @@ def run_full_301_master_4layer_rebake(
     settings: OCCSettings,
     storage: StorageBackend | None = None,
     artifact_proof_dir: Path | None = None,
-    min_splice_score: float = 6.5,
+    min_splice_score: float = 0.0,
+    promote_active_winners: bool = True,
     reuse_layer1_mp4: Path | None = None,
 ) -> ShotLineageRun:
-    """Re-bake the COMPLETE 3:01 master strictly through Layers 1 -> 2 -> 3 -> 4 and publish to Studio & Pipeline.
+    """Re-bake the COMPLETE 3:01 master strictly from our Clean Native OCC Master Timeline (`occ_master_v1`).
 
-    Permanent OCC Brain Rules enforced here:
-    - Always start from `build_l1_cinema_polish_timeline(tl)` and honor `c.replaced_by_set_uri` so approved intro/outro/set
-      upgrades NEVER revert on re-bake.
-    - Hard Regression Gate (`min_splice_score >= 6.5`): NEVER auto-splice failing VFX shots into the master.
-    - Scene-Aware Colorist DI (`lock_sky_seam_floor=False`, `vignette_strength=0.0`): NEVER black-crush real night backgrounds.
+    Permanent OCC Architecture:
+    - Stops patching on top of the imported DaVinci timeline: builds from `build_clean_native_occ_timeline(tl)`
+      with ZERO imported `Runway_Kling` / `Runway_Gemini` overlay clips anywhere in `L1`.
+    - Auto-promotes the active/winning verified node pass for every hero moment into `L1` (`promote_active_winners=True`)
+      while keeping honest Blind Critic scores visible and selectable contenders 1 click away!
+    - 0-Gap Frame-Locked Layer 2 splicing + Shot-Locked Layer 3 Colorist DI + All-Department Screening Room.
     """
     storage = storage or build_storage(settings)
     tl_svc = TimelineService(settings, storage)
@@ -264,26 +282,13 @@ def run_full_301_master_4layer_rebake(
     work.mkdir(parents=True, exist_ok=True)
     ref_p = storage.materialize_uri(tl.reference_video_uri, cache)
 
-    # Start from L1 Cinema Polish timeline so approved intro transitions, seamless horizon sky,
-    # feathered smoke boxes & Tier-2 mattes are NEVER silently reverted!
-    tl_clean = build_l1_cinema_polish_timeline(tl)
-
-    # Only disable legacy overlays when the replacement VFX actually PASSED the Hard Regression Gate (`>= min_splice_score`),
-    # so we NEVER leave an empty hole!
-    shatter_run = runs_by_id.get("proof_110_bullet_shatter")
-    skull_run = runs_by_id.get("proof_141_skull_peel")
-    grid_run = runs_by_id.get("proof_021_matte_grid")
-    shatter_passes = bool(shatter_run and float(shatter_run.final_score or 0.0) >= min_splice_score)
-    skull_passes = bool(skull_run and float(skull_run.final_score or 0.0) >= min_splice_score)
-    grid_passes = bool(grid_run and float(grid_run.final_score or 0.0) >= min_splice_score)
-
-    for c in tl_clean.clips:
-        if shatter_passes and "Runway_Kling" in (c.filename or ""):
-            c.enabled = False
-        if skull_passes and c.clip_uid in ("tl_062", "tl_063", "tl_064", "tl_065"):
-            c.enabled = False
-        if grid_passes and c.clip_uid == "tl_068":
-            c.enabled = False
+    # Clean Native OCC Master Timeline (raw 4K camera clips ONLY — ZERO legacy Runway_Kling / Runway_Gemini overlays!)
+    tl_clean = build_clean_native_occ_timeline(tl)
+    storage.put_json(
+        tl_clean.model_dump(mode="json"),
+        settings.bucket_proxies,
+        f"creative_edit/{project_id}/timeline_native_occ_v1.json",
+    )
 
     # Materialize ALL enabled clips — ALWAYS prioritizing `c.replaced_by_set_uri` over raw legacy PNGs!
     cpaths = {
@@ -336,17 +341,25 @@ def run_full_301_master_4layer_rebake(
         run = runs_by_id.get(shot_id)
         if not run:
             continue
-        if float(run.final_score or 0.0) < min_splice_score:
+        if not promote_active_winners and float(run.final_score or 0.0) < min_splice_score:
             held_back.append(f"{shot_id} ({run.final_score}/10 < {min_splice_score})")
             print(f"  [Layer 2 GATE BLOCKED] {shot_id}: {run.final_score}/10 < {min_splice_score} — protecting master!", flush=True)
             continue
         stg2 = next((st for st in run.stages if st.stage_id == "int_vfx_foundry"), None)
-        if stg2 and stg2.video_uri:
-            loc = storage.materialize_uri(stg2.video_uri, fresh_splice_dir)
+        # Honor the Director's active `best_attempt` pass (`stage2_vfx_p{best_attempt}.mp4`) if available!
+        stg2_uri = stg2.video_uri if stg2 else None
+        if stg2_uri and run.best_attempt:
+            cand_uri = stg2_uri.rsplit("/", 1)[0] + f"/stage2_vfx_p{run.best_attempt}.mp4"
+            if cand_uri != stg2_uri:
+                bkt, key = storage.parse_gcs_uri(cand_uri)
+                if storage.exists(bkt, key):
+                    stg2_uri = cand_uri
+        if stg2_uri:
+            loc = storage.materialize_uri(stg2_uri, fresh_splice_dir)
             if loc.exists():
                 splices.append((run.window_start_s, run.window_end_s, loc))
                 spliced_meta.append((shot_id, run.window_start_s, run.window_end_s))
-                print(f"  [Layer 2 splice PASS] {shot_id} ({run.final_score}/10): {run.window_start_s:.2f}s-{run.window_end_s:.2f}s <- {loc.name}", flush=True)
+                print(f"  [Layer 2 AUTO-PROMOTED] {shot_id} (Pass #{run.best_attempt}, {run.final_score}/10): {run.window_start_s:.2f}s-{run.window_end_s:.2f}s <- {loc.name}", flush=True)
 
     s2_mp4 = work / "full_301_layer2_vfx_ungraded.mp4"
     s2_mp4, l2_metrics = _stream_splice_layer2_ungraded(
@@ -488,32 +501,49 @@ def run_full_301_master_4layer_rebake(
                 "-> Unified Per-Frame Auto-Exposure Colorist DI -> Single-Pass 142 Captions + Master Audio."
             )
 
-    # Sync ALL non-trash kept contenders per set-piece into L2 Showdowns (so Alex sees every good option, NOT just 1!)
+    # Sync ALL non-trash kept contenders per set-piece into L2 Showdowns (including 0:38 Homeless & 0:44 Police!)
     if ladder.vfx_showdowns and ladder.vfx_showdowns[0].top3:
         CandCls = type(ladder.vfx_showdowns[0].top3[0])
+        ShowdownCls = type(ladder.vfx_showdowns[0])
         sp_map = [
-            ("bullet_shatter_110", "proof_110_bullet_shatter", "1:10 Double-Wall Fresnel Shatter"),
-            ("skull_strobe_141", "proof_141_skull_peel", "1:41 Veo 3.1 Hand-Wipe Skull Peel"),
-            ("tattoo_broll_018", "proof_018_tattoo", "0:18 Per-Frame Ink DI"),
-            ("pip_collages_split", "proof_021_matte_grid", "0:21 Continuous 3-Panel Matte-Grid"),
-            ("outro_sky_tilt_242", "proof_242_outro_sky", "2:42 Zero-Seam UK Crescent Sky"),
+            ("bullet_shatter_110", "proof_110_bullet_shatter", "1:10 Polar-Wedge Ballistic Glass Shatter", "70.3s - 78.5s"),
+            ("skull_strobe_141", "proof_141_skull_peel", "1:41 Clinical 3D Cycles Skull Peel", "101.3s - 102.5s"),
+            ("tattoo_broll_018", "proof_018_tattoo", "0:18 Single-Curve Hand-Tattoo Cutaway", "19.3s - 20.0s"),
+            ("pip_collages_split", "proof_021_matte_grid", "0:21 Beat-Synced 3-Panel Matte Grid", "21.9s - 23.1s"),
+            ("homeless_split_038", "proof_038_homeless_split", "0:38 Left-Zone 2-Panel Homeless Split", "38.4s - 39.8s"),
+            ("police_split_044", "proof_044_police_split", "0:44 Symmetrical 50/50 Police Split", "43.9s - 45.3s"),
+            ("outro_sky_tilt_242", "proof_242_outro_sky", "2:42 Pure Feathered Starfield Outro", "161.9s - 180.0s"),
         ]
+        existing_sp_ids = {sp.set_piece_id for sp in ladder.vfx_showdowns}
+        for sp_id, shot_id, base_title, win_lbl in sp_map:
+            if sp_id not in existing_sp_ids and shot_id in runs_by_id:
+                r_sp = runs_by_id[shot_id]
+                ladder.vfx_showdowns.append(
+                    ShowdownCls(
+                        set_piece_id=sp_id,
+                        title=base_title,
+                        window_label=win_lbl,
+                        window_start_s=r_sp.window_start_s,
+                        window_end_s=r_sp.window_end_s,
+                        top3=[],
+                    )
+                )
         for sp in ladder.vfx_showdowns:
-            for sp_id, shot_id, base_title in sp_map:
+            for sp_id, shot_id, base_title, _win_lbl in sp_map:
                 if sp.set_piece_id == sp_id and shot_id in runs_by_id:
                     r = runs_by_id[shot_id]
                     kept = [a for a in r.critic_loop if a.kept_as_contender] or r.critic_loop[:3]
                     kept_sorted = sorted(kept, key=lambda a: (a.attempt != r.best_attempt, -a.blind_artistic_score))
                     new_top3 = []
                     for att in kept_sorted[:3]:
-                        cid = f"v61_{shot_id}_p{att.attempt}"
+                        cid = f"v71_{shot_id}_p{att.attempt}"
                         new_top3.append(
                             CandCls(
                                 candidate_id=cid,
                                 set_piece_id=sp.set_piece_id,
                                 title=f"{base_title} · Pass #{att.attempt}" + (" (Active)" if att.attempt == r.best_attempt else " (Contender)"),
                                 technique=att.captain_adjustment_applied or "4-Layer Verified Production Pipeline",
-                                engine_used="occ_v61_4layer_contenders",
+                                engine_used="occ_v71_native_master",
                                 video_uri=att.video_uri or r.final_video_uri,
                                 contact_sheet_uri=att.frame_uri or r.proof_strip_uri,
                                 critic_score=att.blind_artistic_score,
@@ -623,3 +653,47 @@ def run_full_301_master_4layer_rebake(
     )
     save_shot_lineage_run(master_run, settings, storage)
     return master_run
+
+
+def fast_resplice_shot_into_master(
+    *,
+    project_id: str,
+    shot_id: str,
+    attempt: int,
+    settings: OCCSettings,
+    storage: StorageBackend | None = None,
+) -> str | None:
+    """Fast ~12-second Splice-Only Re-Export: swaps one newly selected pass directly into `full_301_layer4_final_master.mp4`
+    without re-rendering the entire 3:01 film!
+    """
+    storage = storage or build_storage(settings)
+    store = load_project_lineage(project_id, settings, storage)
+    master_run = next((r for r in store.runs if r.shot_id == "full_301_master"), None)
+    shot_run = next((r for r in store.runs if r.shot_id == shot_id), None)
+    if not master_run or not master_run.final_video_uri or not shot_run:
+        return None
+    chosen = next((a for a in shot_run.critic_loop if a.attempt == attempt), None)
+    if not chosen or not chosen.video_uri:
+        return None
+
+    work = Path("/tmp/occ_fast_resplice")
+    work.mkdir(parents=True, exist_ok=True)
+    master_loc = storage.materialize_uri(master_run.final_video_uri, work)
+    shot_loc = storage.materialize_uri(chosen.video_uri, work)
+    out_mp4 = work / f"full_301_respliced_{shot_id}_p{attempt}.mp4"
+    _stream_splice_layer2_ungraded(
+        stage1_raw_mp4=master_loc,
+        splices=[(shot_run.window_start_s, shot_run.window_end_s, shot_loc)],
+        output_mp4=out_mp4,
+        audio_source_mp4=master_loc,
+    )
+    gcs_key = f"creative_edit/{project_id}/lineage/full_301_master/full_301_layer4_final_master.mp4"
+    new_uri = storage.upload_file(out_mp4, settings.bucket_proxies, gcs_key)
+    # Keep Studio L1/L2 synced immediately
+    lsvc = LadderService(settings, storage)
+    ladder = lsvc.load(project_id)
+    for lv in ladder.levels:
+        if lv.level in ("L1_cinema_polish", "L2_vfx_showdown"):
+            lv.full_video_uri = new_uri
+    lsvc.save(ladder)
+    return new_uri

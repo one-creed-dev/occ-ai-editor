@@ -775,60 +775,82 @@ world.use_nodes = True
 world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
 world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
 
-# Import 97,880-vertex real photogrammetry human skull and bake exact centered front-facing geometry into mesh vertices!
+# Import clinical anatomical human skull (multi-part CraniumUpper + MandibleLower, or single-mesh fallback)
 bpy.ops.import_scene.gltf(filepath=glb_path)
 meshes = [o for o in bpy.data.objects if o.type == "MESH"]
 if not meshes:
-    raise RuntimeError("No mesh found in ScatteringSkull.glb")
-sk = meshes[0]
-# Detach from any glTF parent wrapper and zero all transforms so we own exact vertex coordinates
-sk.parent = None
-sk.location = (0.0, 0.0, 0.0)
-sk.rotation_mode = "XYZ"
-sk.rotation_euler = (math.radians(-90.0), 0.0, 0.0)
-sk.scale = (1.0, 1.0, 1.0)
-bpy.context.view_layer.update()
-# Bake world rotation directly into vertices and recenter bounding box strictly at (0, 0, 0)!
-mw = sk.matrix_world.copy()
-verts_w = [mw @ v.co for v in sk.data.vertices]
-xs = [v.x for v in verts_w]
-ys = [v.y for v in verts_w]
-zs = [v.z for v in verts_w]
+    raise RuntimeError(f"No mesh found in {glb_path}")
+
+# Bake exact centered front-facing (+Z front, +Y up) geometry into all imported skull meshes
+all_verts_w = []
+baked_per_obj = []
+rot_fix = Euler((math.radians(-90.0), 0.0, 0.0), "XYZ").to_matrix().to_4x4()
+for m_obj in meshes:
+    mw_full = rot_fix @ m_obj.matrix_world.copy()
+    vw_list = [mw_full @ v.co for v in m_obj.data.vertices]
+    baked_per_obj.append((m_obj, vw_list))
+    all_verts_w.extend(vw_list)
+
+xs = [v.x for v in all_verts_w]
+ys = [v.y for v in all_verts_w]
+zs = [v.z for v in all_verts_w]
 cx_m = 0.5 * (min(xs) + max(xs))
 cy_m = 0.5 * (min(ys) + max(ys))
 cz_m = 0.5 * (min(zs) + max(zs))
 skull_native_h = max(1e-4, max(ys) - min(ys))
-for v, vw in zip(sk.data.vertices, verts_w):
-    v.co = Vector((vw.x - cx_m, vw.y - cy_m, vw.z - cz_m))
-sk.data.update()
-sk.location = (0.0, 0.0, 0.0)
-sk.rotation_euler = (0.0, 0.0, 0.0)
-sk.scale = (1.0, 1.0, 1.0)
-pivot = sk
 
-# Save base vertex coordinates + precompute anatomical mandible jaw-articulation weights!
-# Hinge at TMJ joint behind cheekbones `(0.0, -0.020*H, -0.042*H)` so lower jaw opens smoothly in sync with Tex rapping!
-base_cos = [v.co.copy() for v in sk.data.vertices]
+pivot = bpy.data.objects.new("SkullPivot", None)
+scene.collection.objects.link(pivot)
+pivot.location = (0.0, 0.0, 0.0)
+pivot.rotation_mode = "XYZ"
+
+mandible_obj = None
+jaw_hinge_pt = Vector((0.0, -0.025 * skull_native_h, -0.065 * skull_native_h))
+jaw_pivot = bpy.data.objects.new("JawHingePivot", None)
+scene.collection.objects.link(jaw_pivot)
+jaw_pivot.parent = pivot
+jaw_pivot.location = jaw_hinge_pt
+
+for m_obj, vw_list in baked_per_obj:
+    m_obj.parent = None
+    is_mandible = "mandible" in m_obj.name.lower()
+    for v, vw in zip(m_obj.data.vertices, vw_list):
+        centered = Vector((vw.x - cx_m, vw.y - cy_m, vw.z - cz_m))
+        v.co = (centered - jaw_hinge_pt) if is_mandible else centered
+    m_obj.data.update()
+    for p in m_obj.data.polygons:
+        p.use_smooth = True
+    m_obj.location = (0.0, 0.0, 0.0)
+    m_obj.rotation_euler = (0.0, 0.0, 0.0)
+    m_obj.scale = (1.0, 1.0, 1.0)
+    if is_mandible:
+        m_obj.parent = jaw_pivot
+        mandible_obj = m_obj
+    else:
+        m_obj.parent = pivot
+
+# Fallback soft-vertex jaw weights ONLY for legacy single-mesh skulls (when no separate MandibleLower exists)
+sk = meshes[0]
+base_cos = [v.co.copy() for v in sk.data.vertices] if mandible_obj is None else []
 jaw_hinge = Vector((0.0, -0.022 * skull_native_h, -0.040 * skull_native_h))
 jaw_weights = []
-for co in base_cos:
-    # Lower jaw & chin live strictly below mouth split (`y < -0.17 * H`) and forward of hinge
-    if co.y < -0.165 * skull_native_h and co.z > -0.08 * skull_native_h:
-        # Smooth ramp from upper-lip hinge zone down into solid lower mandible
-        wy = min(1.0, max(0.0, (-0.165 * skull_native_h - co.y) / (0.075 * skull_native_h)))
-        wz = min(1.0, max(0.0, (co.z - (-0.08 * skull_native_h)) / (0.12 * skull_native_h)))
-        jaw_weights.append(wy * wy * (3.0 - 2.0 * wy) * wz)
-    else:
-        jaw_weights.append(0.0)
+if mandible_obj is None:
+    for co in base_cos:
+        if co.y < -0.165 * skull_native_h and co.z > -0.08 * skull_native_h:
+            wy = min(1.0, max(0.0, (-0.165 * skull_native_h - co.y) / (0.075 * skull_native_h)))
+            wz = min(1.0, max(0.0, (co.z - (-0.08 * skull_native_h)) / (0.12 * skull_native_h)))
+            jaw_weights.append(wy * wy * (3.0 - 2.0 * wy) * wz)
+        else:
+            jaw_weights.append(0.0)
 
-# Add solid matte-obsidian inner cranial cavity core inside the skull so eye sockets, nasal cavity,
-# open rapping mouth, and zygomatic hollows are 100% deep anatomical shadow (ZERO bright skin poking through!).
+# Add solid matte-obsidian inner cranial cavity core DEEP inside the cranium so it NEVER bulges through
+# the real Z-Anatomy eye sockets, while blocking any bright skin/mouth gaps behind the teeth & nasal cavity!
 bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=1.0, location=(0.0, 0.0, 0.0))
 core_obj = bpy.context.active_object
 core_obj.name = "InnerCavityCore"
 core_obj.parent = pivot
-core_obj.location = (0.0, 0.02 * skull_native_h, -0.10 * skull_native_h)
-core_obj.scale = (0.31 * skull_native_h, 0.36 * skull_native_h, 0.34 * skull_native_h)
+core_obj.location = (0.0, 0.01 * skull_native_h, -0.17 * skull_native_h)
+core_obj.scale = (0.24 * skull_native_h, 0.28 * skull_native_h, 0.25 * skull_native_h)
 core_mat = bpy.data.materials.new("ObsidianCavity")
 core_mat.use_nodes = True
 core_bsdf = core_mat.node_tree.nodes.get("Principled BSDF")
@@ -923,8 +945,9 @@ else:
 
 nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
 
-sk.data.materials.clear()
-sk.data.materials.append(bone_mat)
+for m_obj in meshes:
+    m_obj.data.materials.clear()
+    m_obj.data.materials.append(bone_mat)
 
 # EXACT Rembrandt directional side key light matching Tex's real nocturnal footage!
 # Point key light directly at the skull center (0, 0, 0) from camera-right/front-right (`+X, +Z`)!
@@ -959,7 +982,9 @@ for i, p in enumerate(poses):
     world_h = float(p["scale"]) * (2.0 * half_h)
     sc = world_h / skull_native_h
     pivot.location = (wx, wy, 0.0)
-    pivot.scale = (sc, sc, sc)
+    # Slight anatomical width match (1.14x X) so Z-Anatomy clinical cranium & mandible fill Tex's cheek/jaw silhouette!
+    x_mult = 1.14 if mandible_obj is not None else 1.0
+    pivot.scale = (sc * x_mult, sc, sc)
     pivot.rotation_euler = (float(p["pitch"]), float(p["yaw"]), float(p["roll"]))
     pivot.keyframe_insert(data_path="location", frame=i)
     pivot.keyframe_insert(data_path="scale", frame=i)
@@ -969,12 +994,14 @@ for i in range(n_frames):
     scene.frame_set(i)
     # Articulate the 3D skull mandible jaw per frame in sync with Tex's vocal rapping!
     jaw_rad = math.radians(float(poses[i].get("jaw_deg", 0.0)))
-    if abs(jaw_rad) > 0.002:
+    if mandible_obj is not None:
+        # True rigid TMJ hinge rotation on clinical separate MandibleLower + 14 lower teeth!
+        jaw_pivot.rotation_euler = (jaw_rad, 0.0, 0.0)
+    elif abs(jaw_rad) > 0.002:
         ca, sa = math.cos(jaw_rad), math.sin(jaw_rad)
         for v, bco, jw in zip(sk.data.vertices, base_cos, jaw_weights):
             if jw > 0.001:
                 rel = bco - jaw_hinge
-                # Rotate around X axis (positive tilts chin downward/open!)
                 ny = rel.y * ca - rel.z * sa
                 nz = rel.y * sa + rel.z * ca
                 rot_co = jaw_hinge + Vector((rel.x, ny, nz))
@@ -991,17 +1018,19 @@ print("CYCLES_3D_SKULL_DONE", n_frames)
 
 def _ensure_skull_glb(models_dir: Path, storage: StorageBackend | None, bucket_brain: str = "occ-brain-preferences") -> Path:
     models_dir.mkdir(parents=True, exist_ok=True)
-    local_p = models_dir / "ScatteringSkull.glb"
-    if local_p.exists() and local_p.stat().st_size > 1_000_000:
-        return local_p
-    if storage is not None:
-        try:
-            p = storage.materialize_uri(f"gs://{bucket_brain}/models/ScatteringSkull.glb", models_dir.parent)
-            if p.exists() and p.stat().st_size > 1_000_000:
-                return p
-        except Exception:
-            pass
-    raise FileNotFoundError(f"ScatteringSkull.glb not found in {models_dir} or gs://{bucket_brain}/models/")
+    # Prioritize the 154,148-polygon Z-Anatomy Clinical Medical Skull (22 named cranial bones + 28 teeth + hinged mandible)!
+    for fname in ("z_anatomy_clinical_skull.glb", "ScatteringSkull.glb"):
+        local_p = models_dir / fname
+        if local_p.exists() and local_p.stat().st_size > 1_000_000:
+            return local_p
+        if storage is not None:
+            try:
+                p = storage.materialize_uri(f"gs://{bucket_brain}/models/{fname}", models_dir.parent)
+                if p.exists() and p.stat().st_size > 1_000_000:
+                    return p
+            except Exception:
+                pass
+    raise FileNotFoundError(f"No clinical skull GLB found in {models_dir} or gs://{bucket_brain}/models/")
 
 
 def render_cycles_3d_tracked_skull_hand_peel(
@@ -1276,8 +1305,8 @@ def render_cycles_3d_tracked_skull_hand_peel(
                 bf_luma = 0.299 * bf[..., 0] + 0.587 * bf[..., 1] + 0.114 * bf[..., 2]
                 if float(np.sum(sk_a > 0.20)) > 50:
                     sk_luma = 0.299 * sk_rgb[..., 0] + 0.587 * sk_rgb[..., 1] + 0.114 * sk_rgb[..., 2]
-                    # Match real camera shallow-DOF softness so 3D skull never looks artificially sharper than the lens!
-                    sk_luma = cv2.GaussianBlur(sk_luma, (3, 3), 0.85)
+                    # Match real camera shallow-DOF optical MTF softness so 3D skull shares identical focus plane!
+                    sk_luma = cv2.GaussianBlur(sk_luma, (5, 5), 1.25)
                     sk_p95 = max(0.08, float(np.percentile(sk_luma[sk_a > 0.20], 95)))
                     sk_rel = np.clip(sk_luma / sk_p95, 0.0, 1.15)
 
@@ -1287,10 +1316,10 @@ def render_cycles_3d_tracked_skull_hand_peel(
                     lf_hi = max(0.12, float(np.percentile(real_light_field[sk_a > 0.20], 92)))
                     # Blend 3D Cycles shading (eye sockets/teeth/bone AO) with Tex's REAL spatial shadow-to-key field!
                     spatial_mod = np.clip(real_light_field / lf_hi, 0.14, 1.12)
-                    # Anchor bone highlight strictly below Tex's real cheek highlight (0.86x -> natural recessed bone, never chalk!)
-                    target_hi = float(np.clip(float(tr["face_luma_p90"]) * 0.88, 0.22, 0.68))  # type: ignore[arg-type]
-                    target_lo = float(np.clip(float(tr["face_luma_p15"]) * 0.65, 0.008, 0.10))  # type: ignore[arg-type]
-                    bone_shaded = np.power(sk_rel, 1.18) * (0.42 + 0.58 * spatial_mod)
+                    # Anchor bone highlight cleanly to Tex's real cheek highlight (0.94x so 28 teeth & cheekbones read!)
+                    target_hi = float(np.clip(float(tr["face_luma_p90"]) * 0.94, 0.24, 0.72))  # type: ignore[arg-type]
+                    target_lo = float(np.clip(float(tr["face_luma_p15"]) * 0.55, 0.006, 0.08))  # type: ignore[arg-type]
+                    bone_shaded = np.power(sk_rel, 1.02) * (0.46 + 0.54 * spatial_mod)
                     sk_matched_luma = np.clip(target_lo + bone_shaded * (target_hi - target_lo), 0.0, 0.85)
                     cam_mean = np.mean(bf[sk_a > 0.20], axis=0)
                     cam_tint = np.clip(cam_mean / max(0.05, float(np.mean(cam_mean))), 0.84, 1.16)
@@ -1338,10 +1367,32 @@ def render_cycles_3d_tracked_skull_hand_peel(
                 inner_soft = cv2.GaussianBlur(inner_core, (25, 25), 8.0)
                 bleed = float(np.clip(subdermal_skin_bleed, 0.0, 0.45))
                 bone_a = np.clip(bone_a_raw * (1.0 - bleed * (1.0 - inner_soft * 0.65)), 0.0, 1.0)[..., None]
+                # REAL LIVE HAND-CAST SHADOW ONTO THE 3D BONE!
+                # Tex's real moving hand sits ~5cm in front of his face and blocks the directional streetlight,
+                # casting a soft penumbra shadow across the 3D bone behind his fingers!
+                hand_cast_shadow = np.zeros((h, w), dtype=np.float32)
+                if float(np.max(hand_protect)) > 0.05:
+                    sh_dx = -detected_key_side * 22.0
+                    sh_dy = 14.0
+                    M_sh = np.float32([[1.0, 0.0, sh_dx], [0.0, 1.0, sh_dy]])
+                    shifted_h = cv2.warpAffine(hand_protect, M_sh, (w, h), borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+                    hand_cast_shadow = cv2.GaussianBlur(shifted_h, (29, 29), 9.0) * (1.0 - hand_protect)
+
                 # Bleed subtle real camera sensor micro-grit into the bone so it shares identical lens texture!
                 bf_hp = (bf_luma - cv2.GaussianBlur(bf_luma, (7, 7), 1.8))[..., None]
-                sk_organic = np.clip(sk_matched + bf_hp * 0.35, 0.0, 1.0)
-                base_recessed = bf * (1.0 - (rim_shadow * wipe_eff * hollow_edge_shadow * 0.45 + zyg_shadow * 0.85)[..., None])
+                sk_organic = np.clip((sk_matched * (1.0 - hand_cast_shadow[..., None] * 0.68)) + bf_hp * 0.45, 0.0, 1.0)
+                # Eliminate ANY bright human cheek/jaw flesh sticking out behind the narrower anatomical skull!
+                # Inside Tex's face oval (`face_soft`), wherever the skull silhouette ends (`1 - sk_a_soft`),
+                # smoothly pull residual skin into deep nocturnal hood/neck shadow (`* 0.14`) so ZERO human chin peeks out!
+                cheek_excess = np.clip(face_soft * (1.0 - sk_a_soft), 0.0, 1.0) * wipe_eff
+                base_recessed = bf * (
+                    1.0
+                    - np.clip(
+                        rim_shadow * wipe_eff * hollow_edge_shadow * 0.45 + zyg_shadow * 0.85 + cheek_excess * 0.86,
+                        0.0,
+                        0.92,
+                    )[..., None]
+                )
                 comp = base_recessed * (1.0 - bone_a) + sk_organic * bone_a
                 comp = comp * (1.0 - (crease_mask * peel_crease_darkness * (1.0 - hand_protect))[..., None])
                 comp = comp * (1.0 - hand_protect[..., None]) + bf * hand_protect[..., None]

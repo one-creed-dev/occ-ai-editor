@@ -83,7 +83,10 @@ def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
         "p10": round(float(np.percentile(g, 10)), 4),
         "p25": round(float(np.percentile(g, 25)), 4),
         "p50": round(float(np.percentile(g, 50)), 4),
+        "p75": round(float(np.percentile(g, 75)), 4),
+        "p85": round(float(np.percentile(g, 85)), 4),
         "p90": round(float(np.percentile(g, 90)), 4),
+        "p95": round(float(np.percentile(g, 95)), 4),
         "p98": round(float(np.percentile(g, 98)), 4),
         "grain_std": round(float(np.std(hp)), 4),
     }
@@ -473,9 +476,10 @@ class NodeCaptainRuntime:
             "Look directly at the 24fps IN-CONTEXT VIDEO CLIP (if attached — showing 1.5s INCOMING PRE-CUT right into your SHOT) "
             "AND the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
             "- ENTRY CONTINUITY LAW (NON-NEGOTIABLE): Compare Panel 1 (INCOMING) directly against Panel 2 (your entry shot) "
-            "AND compare INCOMING SCOPES `p98` vs YOUR ENTRY FRAME-0 SCOPES `p98`! "
-            "If the actor/subject dims or jumps at the cut (e.g., `entry_f0 p98` dropped significantly below `incoming p98`), "
-            "that is an AUTOMATIC FAIL — boost `gain` or ease `midtone_gamma` so the performer's face matches Panel 1 within ±0.03!\n"
+            "AND compare INCOMING SCOPES (`p75`, `p85`, `p90`, `p95`, `p98`) vs YOUR ENTRY FRAME-0 SCOPES! "
+            "Do NOT match ONLY `p98` highlights while crushing `p75/p85/p90` shadows (jackets, hair, eye sockets) to pure digital black! "
+            "If the performer's face, jacket, or shadow rolloff dims/crushes OR jumps at the cut, that is an AUTOMATIC FAIL — "
+            "balance `black_floor`, `shadow_toe`, `midtone_gamma`, and `gain` together so BOTH shadows (`p75/p85/p90`) AND highlights (`p98`) match Panel 1 smoothly!\n"
             "- Does the rest of your shot (Panels 3–5) ALSO live in the EXACT SAME WORLD as Panel 1 and the Film Palette?\n"
             "- CONVERGENCE RULE (CRITICAL): If an earlier pass was too dark/crushed and another pass was too grey/milky, "
             "BISECT cleanly halfway between those exact parameter sets instead of overshooting!\n"

@@ -18,12 +18,12 @@ spec:
       template:
         spec:
           serviceAccountName: occ-editor-runtime@occ-ai-517417.iam.gserviceaccount.com
-          timeoutSeconds: 1800
-          maxRetries: 1
+          timeoutSeconds: 3600
+          maxRetries: 0
           nodeSelector:
             run.googleapis.com/accelerator: nvidia-l4
           containers:
-            - image: europe-west4-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest
+            - image: europe-west2-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest
               resources:
                 limits:
                   cpu: "4"

@@ -1,0 +1,16 @@
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      [
+        "build",
+        "-f",
+        "Dockerfile.gpu-worker",
+        "-t",
+        "europe-west2-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest",
+        ".",
+      ]
+images:
+  - "europe-west2-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest"
+options:
+  machineType: "E2_HIGHCPU_8"
+timeout: "1800s"

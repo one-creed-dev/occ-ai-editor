@@ -1,11 +1,14 @@
-# OCC AI Video Editor — GCP Cloud Run GPU Worker (NVIDIA L4 / CUDA)
-# Offloads heavy RVM matting, Headless Blender 3D Cinema Set rendering,
-# Resolve-grade DI encoding, and 1080p mastering off Alex's local laptop.
+# OCC AI Video Editor — GCP Cloud Run NVIDIA L4 GPU Autonomous Captain Worker
+# Offloads Headless Blender Cycles (OPTIX/CUDA), FFmpeg, and 5-Layer Autonomous Captain loops
+# completely off the Director's local laptop (0% local CPU/GPU load).
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
     OCC_EXECUTION_MODE=cloud \
+    OCC_STORAGE_MODE=gcs \
+    OCC_WORKSPACE_DIR=/tmp/occ_workspace \
     OCC_BLENDER_BIN=/usr/local/blender/blender
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11-venv \
     python3-pip \
     ffmpeg \
-    git \
+    fonts-dejavu-core \
     curl \
     xz-utils \
     libgl1 \
@@ -27,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libegl1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Headless Blender (Linux x86_64) for GPU-accelerated 3D set rendering
+# Install Headless Blender 4.3.2 (Linux x86_64 with NVIDIA OptiX/CUDA Cycles support)
 ARG BLENDER_VERSION=4.3.2
 RUN curl -fsSL "https://download.blender.org/release/Blender4.3/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
       -o /tmp/blender.tar.xz \
@@ -36,12 +39,25 @@ RUN curl -fsSL "https://download.blender.org/release/Blender4.3/blender-${BLENDE
     && rm -f /tmp/blender.tar.xz
 
 WORKDIR /app
-COPY requirements.txt /app/requirements.txt
 RUN python3.11 -m pip install --no-cache-dir --upgrade pip \
-    && python3.11 -m pip install --no-cache-dir -r /app/requirements.txt
+    && python3.11 -m pip install --no-cache-dir \
+       "pydantic>=2.7,<3.0" \
+       "pydantic-settings>=2.2,<3.0" \
+       "python-dotenv>=1.0" \
+       "numpy>=1.26" \
+       "scipy>=1.11" \
+       "pillow>=10.0" \
+       "opencv-python-headless>=4.10" \
+       "rapidfuzz>=3.6" \
+       "fastapi>=0.111" \
+       "uvicorn[standard]>=0.30" \
+       "google-genai>=1.0.0" \
+       "google-cloud-storage>=2.16" \
+       "google-cloud-firestore>=2.16"
 
-COPY . /app
+COPY core /app/core
+COPY nodes /app/nodes
+COPY pipeline /app/pipeline
+COPY assets /app/assets
 
-# Default entrypoint runs a single DAG composition / render job via env vars
-# (or override command to run uvicorn pipeline.api:app on Cloud Run Service).
-ENTRYPOINT ["python3.11", "-m", "pipeline.cloud_worker"]
+ENTRYPOINT ["python3.11", "-m", "nodes.vfx_foundry.cloud_captain_worker"]

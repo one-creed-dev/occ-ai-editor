@@ -11,7 +11,6 @@ __pycache__/
 dashboard/
 docs/
 tests/
-assets/
 *.mp4
 *.mov
 *.mxf
@@ -22,4 +21,3 @@ assets/
 *.jpeg
 *.png
 *.cube
-*.ttf

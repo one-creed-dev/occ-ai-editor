@@ -135,6 +135,10 @@ def run_3d_world_captain_layer2(
     max_previz_passes: int = 4,
     previz_duration_s: float = 4.8,
     target_bar: float = 8.0,
+    upstream_l5_feedback: str = "",
+    seed_script_source: str | None = None,
+    seed_params: dict[str, Any] | None = None,
+    reference_defect_image: Path | None = None,
 ) -> tuple[list[np.ndarray], dict[str, Any], list[dict[str, Any]], Path]:
     """Run the TRUE autonomous 3D World Captain: Think -> Patch Blender Script -> Fast Pre-Viz -> Watch .mp4 -> Final HD Render."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +164,7 @@ def run_3d_world_captain_layer2(
     default_plate_key = plate_keys[0]
     asset_sheet = _build_asset_catalog_sheet(available_sky_plates, work_dir / "available_sky_plates_sheet.jpg")
 
-    cur_script = _blender_3d_sky_tilt_script()
+    cur_script = seed_script_source or _blender_3d_sky_tilt_script()
     cur_params: dict[str, Any] = {
         "sky_plate_key": default_plate_key,
         "tilt_start_s": 0.35,
@@ -172,21 +176,31 @@ def run_3d_world_captain_layer2(
         "cloud_mist_strength": 0.24,
         "shutter_blur": 0.55,
         "use_3d_moon": False,
+        **(seed_params or {}),
     }
 
     brain_brief = captain.load_node_brain_brief()
 
-    # --- STEP 1: CAPTAIN INITIAL PLAN (Reads Director Brief + Asset Sheet + Film Palette + Blender Scene Source!) ---
+    # --- STEP 1: CAPTAIN INITIAL PLAN (Reads Director Brief + Layer 5 Feedback + Asset Sheet + Blender Scene Source!) ---
     if gemini is not None and not settings.offline_no_llm:
         plan_media: list[Path] = []
         if context.film_palette_strip_path and context.film_palette_strip_path.exists():
             plan_media.append(context.film_palette_strip_path)
         if asset_sheet and asset_sheet.exists():
             plan_media.append(asset_sheet)
+        if reference_defect_image and reference_defect_image.exists():
+            plan_media.append(reference_defect_image)
+        l5_block = (
+            f"\nLAYER 5 VIDEO-WATCHING BLIND CRITIC FEEDBACK FROM PREVIOUS OUTER PASS (ITERATE DIRECTLY ON THIS!):\n"
+            f"{upstream_l5_feedback}\n"
+            if upstream_l5_feedback
+            else ""
+        )
         plan_prompt = (
             f"You are the **3D World & Cinema Camera Captain** (`3d_set_world`) for One Creed Collective.\n"
             f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
-            f"DIRECTOR BRIEF (YOUR PRIMARY MISSION — SOLVE EVERY POINT HONESTLY!):\n{director_brief}\n\n"
+            f"DIRECTOR BRIEF (YOUR PRIMARY MISSION — SOLVE EVERY POINT HONESTLY!):\n{director_brief}\n"
+            f"{l5_block}\n"
             f"LYRIC / BEAT CUE: {context.lyric_context}\n"
             f"INCOMING NEIGHBOR SCOPES: {json.dumps(context.incoming_stats)}\n\n"
             f"{brain_brief}\n\n"

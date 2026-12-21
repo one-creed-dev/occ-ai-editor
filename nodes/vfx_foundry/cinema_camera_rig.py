@@ -29,10 +29,13 @@ import cv2
 
 
 def _find_blender() -> str:
-    for cand in ("/Applications/Blender.app/Contents/MacOS/Blender", "blender"):
-        if Path(cand).exists() or shutil.which(cand):
+    import os
+
+    env_bin = os.environ.get("OCC_BLENDER_BIN")
+    for cand in (env_bin, "/usr/local/blender/blender", "/Applications/Blender.app/Contents/MacOS/Blender", "blender"):
+        if cand and (Path(cand).exists() or shutil.which(cand)):
             return cand
-    raise RuntimeError("Blender 5.3 binary not found for 3D Cinema Camera Rig")
+    raise RuntimeError("Blender binary not found for 3D Cinema Camera Rig")
 
 
 def _blender_3d_sky_tilt_script() -> str:
@@ -78,12 +81,23 @@ else:
     scene.cycles.device = "CPU"
     try:
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        prefs.compute_device_type = "METAL"
-        prefs.get_devices()
-        for d in prefs.devices:
-            if d.type == "METAL":
-                d.use = True
-                scene.cycles.device = "GPU"
+        for dev_type in ("OPTIX", "CUDA", "METAL"):
+            try:
+                prefs.compute_device_type = dev_type
+                prefs.get_devices()
+                found_gpu = False
+                for d in prefs.devices:
+                    if d.type == dev_type:
+                        d.use = True
+                        found_gpu = True
+                    else:
+                        d.use = False
+                if found_gpu:
+                    scene.cycles.device = "GPU"
+                    print(f"[CYCLES_DEVICE] Active GPU backend: {dev_type}", flush=True)
+                    break
+            except Exception:
+                continue
     except Exception:
         pass
     scene.cycles.samples = samples

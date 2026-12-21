@@ -21,6 +21,7 @@ Every node across Layers 1–4 is an autonomous specialist Captain (`core/node_c
 
 ## 3. Non-Negotiable Production & Engineering Constraints
 - **Zero AI Talent Morph:** Never use generative AI on Tex's face/body unless explicitly authorized for a specific shot.
+- **Cloud-First Compute (Never Lag the Laptop):** NEVER run multi-pass Blender Cycles renders or heavy FFmpeg encoding locally on Alex's MacBook when the Cloud Run L4 GPU worker (`occ-ai-gpu-worker`) is available — dispatch jobs to GCP Cloud Run GPU so the laptop stays 100% cool and responsive.
 - **Preserve Contenders:** Never overwrite `Studio → L2` contenders into a single card when iterating; keep top distinct versions selectable side-by-side.
 - **GitHub Auth:** Always commit as `one-creed-dev <312503822+one-creed-dev@users.noreply.github.com>`, switch `gh auth switch --user one-creed-dev` ONLY for `git push`, and immediately run `gh auth switch --user alex-besque && gh auth status`.
 - **GCP CLI:** Always pass `--account=96apowell@gmail.com --project=occ-ai-517417`.

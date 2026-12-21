@@ -484,10 +484,24 @@ def run_strict_4stage_shot_pipeline(
     best_s3_img = s1_frames[probe_idx]
     best_s4_img = s1_frames[probe_idx]
 
+    last_s2_frames: list[np.ndarray] | None = None
+    last_vfx_metrics: dict[str, Any] = {}
+
     for attempt in range(1, max_critic_passes + 1):
         # LAYER 2: VFX & 3D strictly on Layer 1 raw frames (ZERO color grade, ZERO captions!)
+        # Pass Layer 5's exact video critique & routing into vfx_params so Layer 2 iterates cumulatively (ZERO amnesia)!
         t2 = time.time()
-        s2_frames, vfx_metrics = stage2_vfx_fn(s1_frames, fps, vfx_params)
+        vfx_params["outer_attempt"] = attempt
+        vfx_params["l5_critic_feedback"] = last_l5_feedback
+        vfx_params["l5_route"] = last_l5_route
+        if attempt > 1 and last_l5_route == "layer3_color_captain" and last_s2_frames is not None:
+            # Strict color-only routing: keep verified Layer 2 frames and re-run Layer 3 -> Layer 4 -> Layer 5!
+            s2_frames = last_s2_frames
+            vfx_metrics = dict(last_vfx_metrics)
+        else:
+            s2_frames, vfx_metrics = stage2_vfx_fn(s1_frames, fps, vfx_params)
+            last_s2_frames = s2_frames
+            last_vfx_metrics = dict(vfx_metrics)
         s2_jpg = work_dir / f"stage2_vfx_p{attempt}.jpg"
         cv2.imwrite(str(s2_jpg), cv2.cvtColor(s2_frames[min(probe_idx, len(s2_frames) - 1)], cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         s2_frame_uri = storage.upload_file(s2_jpg, settings.bucket_proxies, f"{gcs_prefix}/stage2_vfx_p{attempt}.jpg")
@@ -507,7 +521,7 @@ def run_strict_4stage_shot_pipeline(
                 settings=settings,
                 storage=storage,
                 gemini=gemini,
-                upstream_feedback=last_l5_feedback if last_l5_route in ("layer3_color_captain", "both") else "",
+                upstream_feedback=last_l5_feedback if (attempt > 1 and last_l5_feedback) else "",
                 max_internal_passes=colorist_internal_passes,
                 default_params=color_params if color_params else None,
             )

@@ -28,7 +28,7 @@ from core.schemas import BrainRule, ColorGradeSpec, DagNodeId, FootageCatalogIte
 from core.set_generator import BYPASS_SET_ID
 from core.versioning import StageName
 from effects.registry import EffectsLibraryService
-from nodes.base_take.qc import build_broll_handoff_markers
+from nodes.base_take.base_take_qc import build_broll_handoff_markers
 from nodes.captains_council import get_captains_roster, run_captains_review_session
 from nodes.catalog_manager import CatalogManagerAgent
 from nodes.creative_edit import CREATIVE_EDIT_STYLES, STARTER_TOOL_CATALOG, CreativeEditCaptain
@@ -2437,7 +2437,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     @app.get("/api/studio/constitution-and-departments")
     def get_studio_constitution_and_departments() -> dict[str, Any]:
-        """Return the Global Studio Constitution + live Captain-authored Department Profiles."""
+        """Return the Global Studio Constitution + live Captain Profiles + latest Captains' Standup."""
         from core.constitution import (
             STUDIO_CONSTITUTION,
             DepartmentProfileStore,
@@ -2447,8 +2447,10 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         orch = get_orch()
         store = DepartmentProfileStore(cfg, orch.storage)
         profiles = store.load_all()
+        standup = store.load_standup()
         return {
             "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
+            "standup": standup.model_dump(mode="json") if standup else None,
             "departments": [
                 {
                     **p.model_dump(mode="json"),
@@ -2483,13 +2485,85 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
                 "profile": {**prof.model_dump(mode="json"), "tech_check_due": needs_weekly_tech_check(prof)},
             }
-        res = run_full_studio_audit(settings=cfg, storage=orch.storage, gemini=gem, clean_legacy_first=False)
+        res = run_full_studio_audit(
+            settings=cfg,
+            storage=orch.storage,
+            gemini=gem,
+            clean_legacy_first=False,
+            run_standup_after=True,
+        )
         return {
             "audited_count": res["audited_count"],
             "errors": res["errors"],
             "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
+            "standup": res.get("standup"),
             "departments": res["profiles"],
         }
+
+    @app.post("/api/studio/standup")
+    def trigger_captains_standup() -> dict[str, Any]:
+        """Lane A: Run an automated Captain <-> Captain Standup resolving peer handoff requests."""
+        from core.department_audit import run_captains_standup
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        rep = run_captains_standup(settings=cfg, storage=orch.storage, gemini=GeminiRouter(cfg))
+        return rep.model_dump(mode="json")
+
+    @app.post("/api/studio/departments/{node_id}/feedback/{item_id}/decide")
+    def decide_captain_feedback_item(node_id: str, item_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Lane B: Director clicks Approve -> Work Order / Park / Push Back on a Captain's feedback item."""
+        from core.department_audit import decide_director_feedback
+
+        orch = get_orch()
+        try:
+            prof = decide_director_feedback(
+                node_id=node_id,
+                item_id=item_id,
+                status=str(body.get("status") or ""),
+                director_note=str(body.get("director_note") or ""),
+                settings=cfg,
+                storage=orch.storage,
+            )
+            return {"profile": prof.model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/studio/departments/{node_id}/instruct")
+    def send_captain_direct_instruction(node_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Lane B: Director sends a direct instruction or clarification straight to a Captain."""
+        from core.department_audit import send_direct_instruction_to_captain
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        try:
+            prof, reply = send_direct_instruction_to_captain(
+                node_id=node_id,
+                instruction=str(body.get("instruction") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            return {"reply": reply, "profile": prof.model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/studio/departments/{node_id}/execute-work-orders")
+    def execute_department_work_orders(node_id: str) -> dict[str, Any]:
+        """Have this Captain autonomously execute its Director-Approved Work Orders on its owned files."""
+        from core.department_audit import execute_captain_work_orders
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        try:
+            return execute_captain_work_orders(
+                node_id=node_id,
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/lineage/{shot_id}/select-pass")
     def select_lineage_pass(project_id: str, shot_id: str, body: dict[str, Any]) -> dict[str, Any]:

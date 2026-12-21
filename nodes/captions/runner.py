@@ -15,7 +15,7 @@ from core.schemas import (
     SongManifest,
 )
 from nodes.base import NodeToolRegistry, RegisteredTool, run_operational_node_with_qc
-from nodes.captions.qc import evaluate_captions_node
+from nodes.captions.captions_qc import evaluate_captions_node
 from pipeline.stage6_captions_audio import (
     CAPTION_STYLES,
     build_caption_events,

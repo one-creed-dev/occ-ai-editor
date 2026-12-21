@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core.gemini_client import GeminiRouter
 from core.schemas import CrossNodeConstraint, NodeQCReceipt, StageSnapshot
-from nodes.final_composite.qc import evaluate_cross_node_coherence
+from nodes.final_composite.blind_critic_qc import evaluate_cross_node_coherence
 from pipeline.stage6_captions_audio import Stage6CaptionsAudioService
 
 

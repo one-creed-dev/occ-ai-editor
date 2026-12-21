@@ -16,7 +16,7 @@ from core.schemas import (
     StageSnapshot,
     ToolSwitchRecord,
 )
-from nodes.color_grade.qc import TIER1_TOOL, critique_color_candidates
+from nodes.color_grade.color_di_qc import TIER1_TOOL, critique_color_candidates
 from pipeline.stage5_color_grade import Stage5ColorGradeService
 
 

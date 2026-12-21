@@ -1,17 +1,17 @@
-"""Autonomous Studio-Wide Department Audit & Weekly Tech Check (`core/department_audit.py`).
+"""Autonomous Studio-Wide Department Audit, Captains' Standup & Work Order Engine (`core/department_audit.py`).
 
-Lets EVERY Captain (and the In-Context Blind Critic) inspect its own real department files,
-prune legacy rule clutter, run its 7-day tech & technique landscape check, and author its own
-clean `DepartmentProfile` (`gs://occ-brain-preferences/departments/<node_id>/profile.json`).
-
-The Architect NEVER writes a Captain's capabilities manifest for them — each Captain inspects
-its own department code and authors its own tools, capabilities, principles, run debrief,
-and honest feedback for the Director.
+Implements the Two-Lane Feedback Loop:
+  - Lane A (`run_captains_standup`): Peer Captain <-> Captain technical handoffs resolved directly between
+    Captains into Agreed Handoff Contracts without bothering the Director.
+  - Lane B (`decide_director_feedback`, `send_direct_instruction_to_captain`, `execute_captain_work_orders`):
+    Strictly Director-level decisions (Approve -> Work Order / Park / Push Back + Direct Notes) executed
+    autonomously by the responsible Captain on its own exclusively owned department files.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,15 +26,20 @@ from core.constitution import (
     DepartmentProfile,
     DepartmentProfileStore,
     DepartmentToolItem,
+    DirectorFeedbackItem,
+    PeerHandoffRequest,
+    StudioStandupReport,
     format_constitution_for_prompt,
     needs_weekly_tech_check,
 )
 from core.gemini_client import GeminiRouter
+from core.schemas import DagNodeId
 from core.storage import StorageBackend
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+VALID_NODE_IDS = {r["node_id"] for r in STUDIO_CAPTAIN_ROSTER}
 
-# Exact rule-hygiene cleanup approved by the Director (keeps clean core rules, strips legacy/shot-specific clutter)
+# Exact rule-hygiene cleanup approved by the Director
 RULES_KEEP_IDS_BY_NODE: dict[str, set[str] | None] = {
     "creative_edit": {
         "seed_edit_genai_brief_only",
@@ -44,23 +49,20 @@ RULES_KEEP_IDS_BY_NODE: dict[str, set[str] | None] = {
         "rule_creative_edit_cd0a0091",
         "seed_creative_exact_reference_windows",
     },
-    "vfx_foundry": None,  # Keep all 3 core rules
-    "captions": {
-        "seed_captions_zero_overlap",
-        "rule_captions_exclude_adlibs",
-    },
-    "catalog_manager": None,  # Keep all 2 core rules
-    "base_take": None,  # Keep all 3 for now (Captain will internalize)
-    "final_composite": None,  # Keep all 2 core rules
-    "color_grade": set(),  # Prune all 8 overly-specific legacy rules; Captain owns general craft
-    "3d_set_world": set(),  # Prune legacy Gothic/forehead/5s patches; Captain owns general craft
-    "sync_audio": set(),  # Prune hardcoded faster-whisper / monotonic jargon
-    "set_matte": set(),  # Prune hardcoded 720x1280 9:16 leftover
+    "vfx_foundry": None,
+    "captions": {"seed_captions_zero_overlap", "rule_captions_exclude_adlibs"},
+    "catalog_manager": None,
+    "base_take": None,
+    "final_composite": None,
+    "color_grade": set(),
+    "3d_set_world": set(),
+    "sync_audio": set(),
+    "set_matte": set(),
 }
 
 
 def scan_department_code_inventory(dept_paths: list[str]) -> str:
-    """Read-only AST summary of the Python modules currently sitting in a Captain's department."""
+    """Read-only AST summary of the Python modules exclusively owned by a Captain."""
     lines: list[str] = []
     files: list[Path] = []
     for rel in dept_paths:
@@ -91,8 +93,6 @@ def scan_department_code_inventory(dept_paths: list[str]) -> str:
 def cleanup_legacy_rules_and_veo_tools(settings: OCCSettings, storage: StorageBackend) -> dict[str, Any]:
     """Prune Director-approved legacy rules from OCCBrain and archive the old Veo night-sky forged script."""
     report: dict[str, Any] = {"rules_pruned": {}, "forged_tools_archived": []}
-
-    # 1. Clean legacy OCCBrain rules per department
     for node_id, keep_ids in RULES_KEEP_IDS_BY_NODE.items():
         if keep_ids is None:
             continue
@@ -102,18 +102,15 @@ def cleanup_legacy_rules_and_veo_tools(settings: OCCSettings, storage: StorageBa
         raw = storage.get_json(settings.bucket_brain, key)
         if isinstance(raw, list):
             kept = [r for r in raw if isinstance(r, dict) and r.get("rule_id") in keep_ids]
-            pruned_n = len(raw) - len(kept)
             storage.put_json(kept, settings.bucket_brain, key)
-            report["rules_pruned"][node_id] = {"kept": len(kept), "pruned": pruned_n}
+            report["rules_pruned"][node_id] = {"kept": len(kept), "pruned": len(raw) - len(kept)}
         elif isinstance(raw, dict) and isinstance(raw.get("rules"), list):
             old_rules = raw["rules"]
             kept = [r for r in old_rules if isinstance(r, dict) and r.get("rule_id") in keep_ids]
-            pruned_n = len(old_rules) - len(kept)
             raw["rules"] = kept
             storage.put_json(raw, settings.bucket_brain, key)
-            report["rules_pruned"][node_id] = {"kept": len(kept), "pruned": pruned_n}
+            report["rules_pruned"][node_id] = {"kept": len(kept), "pruned": len(old_rules) - len(kept)}
 
-    # 2. Archive/remove old Veo night-sky script from 3d_set_world forged tool registry
     reg_key = "forged_tools/3d_set_world/registry.json"
     if storage.exists(settings.bucket_brain, reg_key):
         reg = storage.get_json(settings.bucket_brain, reg_key)
@@ -122,17 +119,6 @@ def cleanup_legacy_rules_and_veo_tools(settings: OCCSettings, storage: StorageBa
             if len(kept_tools) != len(reg):
                 storage.put_json(kept_tools, settings.bucket_brain, reg_key)
                 report["forged_tools_archived"].append("3d_set_world/generate_living_night_sky_video.py")
-    local_reg = REPO_ROOT / "nodes" / "forged_tools" / "3d_set_world" / "registry.json"
-    if local_reg.exists():
-        try:
-            reg_l = json.loads(local_reg.read_text(encoding="utf-8"))
-            if isinstance(reg_l, list):
-                local_reg.write_text(
-                    json.dumps([t for t in reg_l if t.get("tool_name") != "generate_living_night_sky_video"], indent=2),
-                    encoding="utf-8",
-                )
-        except Exception:
-            pass
     return report
 
 
@@ -147,6 +133,18 @@ def _extract_json(raw: str) -> dict[str, Any]:
         return {}
 
 
+def _short_id(prefix: str, text: str) -> str:
+    return f"{prefix}_{hashlib.sha256(text.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _peer_roster_summary(self_node: str) -> str:
+    return "\n".join(
+        f"  - `{r['node_id']}` ({r['captain_title']}): {r['mission']}"
+        for r in STUDIO_CAPTAIN_ROSTER
+        if r["node_id"] != self_node
+    )
+
+
 def audit_single_department(
     *,
     roster_entry: dict[str, Any],
@@ -155,14 +153,15 @@ def audit_single_department(
     gemini: GeminiRouter,
     latest_project_summary: str = "",
 ) -> DepartmentProfile:
-    """Have one Captain autonomously inspect its own department, run its weekly tech check, and author its profile."""
-    node_id = roster_entry["node_id"]
+    """Have one Captain audit its strictly owned files and emit clean Lane A (peer) + Lane B (Director) feedback."""
+    node_id: DagNodeId = roster_entry["node_id"]
     captain_title = roster_entry["captain_title"]
     today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    store = DepartmentProfileStore(settings, storage)
+    existing = store.load(node_id)
 
     code_inv = scan_department_code_inventory(roster_entry.get("dept_dirs") or [])
 
-    # Load cleaned OCCBrain rules & ops_memory for this department
     rules_txt = "(None — clean slate; author your own domain craft principles!)"
     r_key = f"nodes/{node_id}/rules.json"
     if storage.exists(settings.bucket_brain, r_key):
@@ -171,58 +170,47 @@ def audit_single_department(
         if r_list:
             rules_txt = "\n".join(f"  - {r.get('directive', '')}" for r in r_list if isinstance(r, dict))
 
-    ops_txt = "(No ops memory logged yet.)"
-    o_key = f"nodes/{node_id}/ops_memory.json"
-    if storage.exists(settings.bucket_brain, o_key):
-        try:
-            ops_txt = json.dumps(storage.get_json(settings.bucket_brain, o_key))[:1400]
-        except Exception:
-            pass
+    existing_direct = list(existing.direct_instructions_from_director) if existing else []
+    preserved_orders = (
+        [f for f in existing.director_feedback if f.status in ("approved", "parked", "pushed_back", "completed")]
+        if existing
+        else []
+    )
+    direct_txt = "\n".join(f"  - {d}" for d in existing_direct) if existing_direct else "(None yet)"
 
     prompt = (
         f"You are the **{captain_title}** (`{node_id}`) at One Creed Collective Studio.\n"
         f"TODAY'S DATE: {today_iso}\n"
-        f"YOUR MISSION: {roster_entry['mission']}\n\n"
+        f"YOUR EXCLUSIVE MISSION: {roster_entry['mission']}\n"
+        f"STRICTLY OUT OF YOUR SCOPE (ZERO OVERLAP — NEVER CLAIM OR REVIEW THESE!): {roster_entry.get('out_of_scope', '')}\n\n"
         f"{format_constitution_for_prompt()}\n\n"
-        "You are taking full ownership of your department right now. The Architect is stepping out of production — "
-        "YOU are the domain expert in charge of your tools, your techniques, your craft standards, and your honest "
-        "communication with the Director (Alex).\n\n"
-        f"EXISTING CODE / SCRIPTS CURRENTLY IN YOUR DEPARTMENT FOLDER:\n{code_inv}\n\n"
-        f"REMAINING DEPARTMENT RULES KEPT AFTER CLEANUP:\n{rules_txt}\n\n"
-        f"RECENT OPS MEMORY IN YOUR DEPARTMENT:\n{ops_txt}\n\n"
-        f"LATEST STUDIO PROJECT CONTEXT:\n{latest_project_summary or 'Active project: little_history_reel_3 (3:01 monochrome music video).'}\n\n"
-        "STRICT GROUND-TRUTH HONESTY RULE: ONLY report tools, formats, or capabilities as `active` if they literally "
-        "exist in your code inventory above. NEVER claim you already built 3D volumetric clouds, 32-bit EXRs, or any "
-        "upgrade if it is NOT in the code inventory above — instead, mark the current tool `needs_upgrade` and state "
-        "honestly what is missing today!\n\n"
-        "CONDUCT YOUR DEPARTMENT AUDIT & INITIAL WEEKLY TECH CHECK NOW:\n"
-        "1. **Tools & Capabilities (`tools_and_capabilities`)**: Inspect the actual files in your department AND the "
-        "best Hollywood 2024+ real-craft engines/libraries you can run. Mark anything dated or limited as `needs_upgrade` "
-        "(for example, if a rig only supports 2D plates instead of real 3D volumetrics, call it out honestly!) or `deprecated`.\n"
-        "2. **Techniques (`techniques`)**: List 4-7 crisp, current techniques your department knows (Hollywood 2024 craft first; "
-        "note generative AI only as last-resort escalation if relevant to your role).\n"
-        "3. **Weekly Tech Check (`tech_check_summary`)**: 1-2 plain-English sentences noting what is state-of-the-art in your "
-        f"discipline as of {today_iso} and whether any new tool/model/technique should be on your radar.\n"
-        "4. **Department Principles & Learnings (`principles_and_learnings`)**: 3-6 concise, clean, generalizable craft principles "
-        "(NO rigid copy-paste shot hacks or legacy 9:16 leftovers!).\n"
-        "5. **Last Run Debrief (`last_run_debrief`)**: Plain-English summary of where your department stands right now and "
-        "how we got to our current best work (focus ONLY on the current winning state & key lessons, not dead throwaway attempts!).\n"
-        "6. **Feedback for the Director (`feedback_for_director`)**: 2-4 direct, candid, human bullet points to Alex — "
-        "what's messy in your department, what you want to upgrade first, or what you need from briefs/upstream Captains.\n\n"
-        "Write in clear, confident, human studio language (NO robotic jargon, NO dbt terms, NO flattery).\n"
+        f"PEER CAPTAINS IN THE STUDIO (route technical handoff requests directly to them via `peer_handoffs_sent`, NOT to the Director!):\n"
+        f"{_peer_roster_summary(node_id)}\n\n"
+        f"FILES EXCLUSIVELY OWNED BY YOUR DEPARTMENT:\n{code_inv}\n\n"
+        f"REMAINING DEPARTMENT RULES:\n{rules_txt}\n\n"
+        f"DIRECT INSTRUCTIONS FROM DIRECTOR ALEX (HONOR STRICTLY):\n{direct_txt}\n\n"
+        f"LATEST STUDIO CONTEXT:\n{latest_project_summary or 'Active project: little_history_reel_3 (3:01 monochrome UK rap music video).'}\n\n"
+        "STRICT GROUND-TRUTH & ZERO-OVERLAP RULES:\n"
+        "- ONLY list files/tools that ACTUALLY exist in your exclusively owned files above! NEVER claim another Captain's files.\n"
+        "- NEVER claim an upgrade (e.g. 3D volumetric clouds, 32-bit EXRs, MFA aligner) is ALREADY built if it is not in your files — flag the current file `needs_upgrade` instead!\n"
+        "- TWO-LANE FEEDBACK SEPARATION (CRITICAL!):\n"
+        "  * **Lane A (`peer_handoffs_sent`)**: Any technical handoff request meant for ANOTHER Captain (e.g. EXR bit-depth, matte edge handoff, drama_map consumption, audio stems) MUST go here with exact `to_node` — DO NOT bother the Director with technical peer-to-peer requests!\n"
+        "  * **Lane B (`director_feedback`)**: Strictly 1-3 real Director-level decisions for Alex (approving a major upgrade in YOUR own department, architectural policy calls like Main vs Project catalogs, or creative direction clarity).\n\n"
+        "Write in crisp, direct, honest human language (no corporate fluff, no flattery).\n"
         "Return ONLY valid JSON:\n"
         "{\n"
-        '  "tech_check_summary": "...",\n'
+        '  "tech_check_summary": "1-2 sentences on current state-of-the-art in your discipline as of today",\n'
         '  "tools_and_capabilities": [{"name": "...", "kind": "engine|script|library|model", "status": "active|needs_upgrade|deprecated", "summary": "...", "file_path": "..."}],\n'
         '  "techniques": ["..."],\n'
         '  "principles_and_learnings": ["..."],\n'
         '  "last_run_debrief": {"run_status": "clean|friction|audited", "how_we_got_here": "...", "winning_take_summary": "...", "genai_justification": ""},\n'
-        '  "feedback_for_director": ["..."],\n'
-        '  "audit_summary": "1-sentence overall readiness summary"\n'
+        '  "peer_handoffs_sent": [{"to_node": "<valid_node_id>", "request": "clear technical request to that peer Captain"}],\n'
+        '  "director_feedback": [{"category": "upgrade|architecture|creative|clarity", "text": "concise decision/proposal for Alex"}],\n'
+        '  "audit_summary": "1-sentence honest readiness summary"\n'
         "}"
     )
 
-    raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.25)
+    raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.22)
     data = _extract_json(raw)
 
     tools: list[DepartmentToolItem] = []
@@ -241,6 +229,42 @@ def audit_single_department(
                 )
             )
 
+    peers_sent: list[PeerHandoffRequest] = []
+    for ph in (data.get("peer_handoffs_sent") or [])[:4]:
+        if not isinstance(ph, dict):
+            continue
+        to_n = str(ph.get("to_node") or "").strip()
+        req_txt = str(ph.get("request") or "").strip()
+        if to_n in VALID_NODE_IDS and to_n != node_id and req_txt:
+            peers_sent.append(
+                PeerHandoffRequest(
+                    handoff_id=_short_id("ph", f"{node_id}:{to_n}:{req_txt}"),
+                    from_node=node_id,
+                    to_node=to_n,  # type: ignore[arg-type]
+                    request=req_txt,
+                    status="open",
+                )
+            )
+
+    dir_items: list[DirectorFeedbackItem] = list(preserved_orders)
+    existing_texts = {x.text.lower() for x in dir_items}
+    for df in (data.get("director_feedback") or [])[:3]:
+        if isinstance(df, dict) and df.get("text"):
+            txt = str(df["text"]).strip()
+            if txt.lower() in existing_texts:
+                continue
+            cat = str(df.get("category") or "upgrade")
+            if cat not in ("upgrade", "architecture", "creative", "clarity"):
+                cat = "upgrade"
+            dir_items.append(
+                DirectorFeedbackItem(
+                    item_id=_short_id("fb", f"{node_id}:{txt}"),
+                    text=txt,
+                    category=cat,  # type: ignore[arg-type]
+                    status="open",
+                )
+            )
+
     deb_raw = data.get("last_run_debrief") if isinstance(data.get("last_run_debrief"), dict) else {}
     r_stat = str(deb_raw.get("run_status") or "audited")
     if r_stat not in ("clean", "friction", "audited", "idle"):
@@ -253,6 +277,7 @@ def audit_single_department(
         layer_title=roster_entry["layer_title"],
         is_critic=bool(roster_entry.get("is_critic", False)),
         mission=roster_entry["mission"],
+        out_of_scope=roster_entry.get("out_of_scope", ""),
         last_tech_check_date=today_iso,
         tech_check_summary=str(data.get("tech_check_summary") or ""),
         tools_and_capabilities=tools,
@@ -264,12 +289,337 @@ def audit_single_department(
             winning_take_summary=str(deb_raw.get("winning_take_summary") or ""),
             genai_justification=str(deb_raw.get("genai_justification") or ""),
         ),
-        feedback_for_director=[str(x) for x in (data.get("feedback_for_director") or [])[:5]],
+        peer_handoffs_sent=peers_sent,
+        peer_handoff_contracts=list(existing.peer_handoff_contracts) if existing else [],
+        director_feedback=dir_items,
+        direct_instructions_from_director=existing_direct,
         audit_summary=str(data.get("audit_summary") or ""),
     )
 
-    DepartmentProfileStore(settings, storage).save(prof)
+    store.save(prof)
     return prof
+
+
+def run_captains_standup(
+    *,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> StudioStandupReport:
+    """Lane A: Automated Captain <-> Captain Standup resolving peer technical handoff requests into Contracts."""
+    store = DepartmentProfileStore(settings, storage)
+    profiles = {p.node_id: p for p in store.load_all()}
+
+    # Gather all peer handoff requests grouped by target Captain
+    incoming_by_target: dict[str, list[PeerHandoffRequest]] = {}
+    all_requests: list[PeerHandoffRequest] = []
+    for prof in profiles.values():
+        for req in prof.peer_handoffs_sent:
+            incoming_by_target.setdefault(req.to_node, []).append(req)
+            all_requests.append(req)
+
+    resolved_map: dict[str, PeerHandoffRequest] = {}
+
+    def _resolve_for_target(target_id: str, reqs: list[PeerHandoffRequest]) -> list[PeerHandoffRequest]:
+        target = profiles[target_id]
+        req_lines = "\n".join(
+            f"- handoff_id=`{r.handoff_id}` from `{r.from_node}` ({profiles[r.from_node].captain_title}): {r.request}"
+            for r in reqs
+        )
+        prompt = (
+            f"You are the **{target.captain_title}** (`{target_id}`) in the Studio Pre-Production Captains' Standup.\n"
+            f"YOUR MISSION: {target.mission}\n"
+            f"OUT OF SCOPE: {target.out_of_scope}\n"
+            f"YOUR CURRENT TOOLS: {json.dumps([t.model_dump(mode='json') for t in target.tools_and_capabilities])}\n\n"
+            f"INCOMING TECHNICAL HANDOFF REQUESTS FROM PEER CAPTAINS:\n{req_lines}\n\n"
+            "Respond directly to each peer Captain like a senior Hollywood department head:\n"
+            "- If you can honor the request cleanly (or plan it alongside your upgrades), mark `status: 'agreed'` and write a crisp 1-sentence `agreed_contract`.\n"
+            "- ONLY mark `status: 'blocked'` if this genuinely requires a Director policy decision or violates your lane.\n"
+            "Return ONLY valid JSON:\n"
+            '{"decisions": [{"handoff_id": "...", "status": "agreed|blocked", "response": "...", "agreed_contract": "..."}]}'
+        )
+        raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.2)
+        data = _extract_json(raw)
+        dec_by_id = {
+            str(d.get("handoff_id")): d
+            for d in (data.get("decisions") or [])
+            if isinstance(d, dict) and d.get("handoff_id")
+        }
+        updated_reqs: list[PeerHandoffRequest] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in reqs:
+            d = dec_by_id.get(r.handoff_id, {})
+            st_v = str(d.get("status") or "agreed")
+            if st_v not in ("agreed", "blocked"):
+                st_v = "agreed"
+            updated_reqs.append(
+                r.model_copy(
+                    update={
+                        "status": st_v,
+                        "response": str(d.get("response") or "Acknowledged and aligned in standup."),
+                        "agreed_contract": str(d.get("agreed_contract") or r.request),
+                        "updated_at": now_iso,
+                    }
+                )
+            )
+        return updated_reqs
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {pool.submit(_resolve_for_target, tid, rlist): tid for tid, rlist in incoming_by_target.items()}
+        for fut in as_completed(futs):
+            for ur in fut.result():
+                resolved_map[ur.handoff_id] = ur
+
+    # Write agreed contracts back onto both sender and receiver profiles
+    for prof in profiles.values():
+        prof.peer_handoffs_sent = [resolved_map.get(r.handoff_id, r) for r in prof.peer_handoffs_sent]
+        contracts = [
+            ur for ur in resolved_map.values() if ur.to_node == prof.node_id or ur.from_node == prof.node_id
+        ]
+        prof.peer_handoff_contracts = contracts
+        store.save(prof)
+
+    final_list = list(resolved_map.values())
+    agreed_n = sum(1 for r in final_list if r.status == "agreed")
+    blocked_n = sum(1 for r in final_list if r.status == "blocked")
+    summary_lines = [
+        f"{profiles[r.from_node].captain_title} → {profiles[r.to_node].captain_title} [{r.status.upper()}]: {r.agreed_contract}"
+        for r in final_list
+    ]
+    report = StudioStandupReport(
+        total_handoffs=len(final_list),
+        agreed_count=agreed_n,
+        blocked_count=blocked_n,
+        summary_lines=summary_lines,
+        handoffs=final_list,
+    )
+    store.save_standup(report)
+    print(f"  [CAPTAINS STANDUP DONE] {agreed_n}/{len(final_list)} peer handoffs agreed, {blocked_n} blocked.", flush=True)
+    return report
+
+
+def decide_director_feedback(
+    *,
+    node_id: str,
+    item_id: str,
+    status: str,
+    director_note: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+) -> DepartmentProfile:
+    """Lane B: Record Alex's Approve / Park / Push-Back decision directly on a Captain's feedback item."""
+    if status not in ("approved", "parked", "pushed_back", "open"):
+        raise ValueError(f"Invalid decision status: {status}")
+    store = DepartmentProfileStore(settings, storage)
+    prof = store.load(node_id)
+    if prof is None:
+        raise ValueError(f"Department profile '{node_id}' not found.")
+    found = False
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for it in prof.director_feedback:
+        if it.item_id == item_id:
+            it.status = status  # type: ignore[assignment]
+            if director_note.strip():
+                it.director_note = director_note.strip()
+            it.updated_at = now_iso
+            found = True
+            # If the Director pushed back with a correction, immediately absorb it into the Captain's principles!
+            if status == "pushed_back" and director_note.strip():
+                clar = f"Director correction: {director_note.strip()}"
+                if clar not in prof.principles_and_learnings:
+                    prof.principles_and_learnings = (prof.principles_and_learnings + [clar])[-12:]
+            break
+    if not found:
+        raise ValueError(f"Feedback item '{item_id}' not found on '{node_id}'.")
+    store.save(prof)
+    return prof
+
+
+def send_direct_instruction_to_captain(
+    *,
+    node_id: str,
+    instruction: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter | None,
+) -> tuple[DepartmentProfile, str]:
+    """Send a direct Director instruction straight to one Captain and have it update its own playbook."""
+    store = DepartmentProfileStore(settings, storage)
+    prof = store.load(node_id)
+    if prof is None:
+        raise ValueError(f"Department profile '{node_id}' not found.")
+    note = instruction.strip()
+    if not note:
+        raise ValueError("Instruction cannot be empty.")
+
+    prof.direct_instructions_from_director = (prof.direct_instructions_from_director + [note])[-12:]
+    ack = f"Logged directly into {prof.captain_title}'s active instructions."
+
+    if gemini is not None and not settings.offline_no_llm:
+        prompt = (
+            f"You are the **{prof.captain_title}** (`{node_id}`). Director Alex just gave you a direct instruction:\n"
+            f'"{note}"\n\n'
+            f"YOUR CURRENT PRINCIPLES: {json.dumps(prof.principles_and_learnings)}\n"
+            f"YOUR CURRENT MISSION: {prof.mission}\n"
+            f"OUT OF SCOPE: {prof.out_of_scope}\n\n"
+            "Acknowledge concisely in 1-2 human sentences (no flattery) and return any new/updated principle "
+            "or new approved Work Order if Alex is asking you to build/change something in your department.\n"
+            "Return ONLY valid JSON:\n"
+            '{"reply": "...", "new_principle": "", "create_work_order": ""}'
+        )
+        try:
+            raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.2)
+            data = _extract_json(raw)
+            if data.get("reply"):
+                ack = str(data["reply"]).strip()
+            new_p = str(data.get("new_principle") or "").strip()
+            if new_p and new_p not in prof.principles_and_learnings:
+                prof.principles_and_learnings = (prof.principles_and_learnings + [new_p])[-12:]
+            new_wo = str(data.get("create_work_order") or "").strip()
+            if new_wo:
+                prof.director_feedback.append(
+                    DirectorFeedbackItem(
+                        item_id=_short_id("wo", f"{node_id}:{new_wo}"),
+                        text=new_wo,
+                        category="upgrade",
+                        status="approved",
+                        director_note=note,
+                    )
+                )
+        except Exception:
+            pass
+
+    store.save(prof)
+    return prof, ack
+
+
+def execute_captain_work_orders(
+    *,
+    node_id: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """Have a Captain execute its Approved Work Orders on its OWN exclusively owned files (AST-validated)."""
+    store = DepartmentProfileStore(settings, storage)
+    prof = store.load(node_id)
+    entry = next((r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] == node_id), None)
+    if prof is None or entry is None:
+        raise ValueError(f"Unknown department '{node_id}'.")
+
+    approved = [it for it in prof.director_feedback if it.status == "approved"]
+    if not approved:
+        return {"node_id": node_id, "executed": 0, "summary": "No approved work orders queued.", "profile": prof.model_dump(mode="json")}
+
+    # Collect strictly owned editable files for this Captain (never core/node_captain.py or another Captain's files!)
+    owned_files: list[Path] = []
+    for rel in entry.get("dept_dirs") or []:
+        p = REPO_ROOT / rel
+        if p.is_file() and p.suffix == ".py":
+            owned_files.append(p)
+        elif p.is_dir():
+            owned_files.extend(sorted(x for x in p.rglob("*.py") if x.name != "__init__.py" and "__pycache__" not in x.parts))
+    owned_rel = {str(f.relative_to(REPO_ROOT)): f for f in owned_files}
+
+    wo_txt = "\n".join(
+        f"- [{it.item_id}] {it.text}" + (f" | Director note: {it.director_note}" if it.director_note else "")
+        for it in approved
+    )
+    contracts_txt = "\n".join(
+        f"- [{c.from_node} -> {c.to_node}] ({c.status}): {c.agreed_contract}"
+        for c in prof.peer_handoff_contracts
+        if c.status == "agreed"
+    ) or "(None)"
+
+    # Provide concise previews of owned files (full source if small, header+exports if large)
+    files_ctx_parts: list[str] = []
+    for rel_s, fp in list(owned_rel.items())[:5]:
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        files_ctx_parts.append(f"### FILE: `{rel_s}` ({len(txt.splitlines())} lines)\n```python\n{txt[:9000]}\n```")
+    files_ctx = "\n\n".join(files_ctx_parts)
+
+    prompt = (
+        f"You are the **{prof.captain_title}** (`{node_id}`) executing your Director-APPROVED Work Orders.\n"
+        f"{format_constitution_for_prompt()}\n\n"
+        f"APPROVED WORK ORDERS TO IMPLEMENT NOW:\n{wo_txt}\n\n"
+        f"AGREED PEER HANDOFF CONTRACTS TO HONOR:\n{contracts_txt}\n\n"
+        f"YOUR EXCLUSIVELY OWNED FILES (you may ONLY propose surgical {{file, find, replace}} edits against these exact files):\n"
+        f"{files_ctx}\n\n"
+        "For each approved work order, return exact surgical edits (`file`, exact substring `find`, clean `replace`) "
+        "that pass `ast.parse`, OR if the work order is a policy/workflow rule rather than a code edit, explain the updated "
+        "department principle & resolution clearly.\n"
+        "Return ONLY valid JSON:\n"
+        '{"edits": [{"file": "relative/path.py", "find": "...", "replace": "..."}], '
+        '"completed_orders": [{"item_id": "...", "resolution_summary": "..."}], '
+        '"updated_tool_statuses": [{"name": "...", "status": "active", "summary": "..."}], '
+        '"new_principles": ["..."]}'
+    )
+
+    raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.18)
+    data = _extract_json(raw)
+
+    applied_edits: list[str] = []
+    rejected_edits: list[str] = []
+    for ed in (data.get("edits") or []):
+        if not isinstance(ed, dict):
+            continue
+        rel_f = str(ed.get("file") or "").strip()
+        find_s = str(ed.get("find") or "")
+        repl_s = str(ed.get("replace") or "")
+        if rel_f not in owned_rel or not find_s:
+            rejected_edits.append(f"{rel_f}: not in Captain's exclusively owned files")
+            continue
+        fp = owned_rel[rel_f]
+        src = fp.read_text(encoding="utf-8")
+        if find_s not in src:
+            rejected_edits.append(f"{rel_f}: target snippet not found")
+            continue
+        cand = src.replace(find_s, repl_s, 1)
+        try:
+            ast.parse(cand)
+        except SyntaxError as exc:
+            rejected_edits.append(f"{rel_f}: SyntaxError rejected ({exc})")
+            continue
+        fp.write_text(cand, encoding="utf-8")
+        applied_edits.append(rel_f)
+
+    res_by_id = {
+        str(c.get("item_id")): str(c.get("resolution_summary") or "Completed.")
+        for c in (data.get("completed_orders") or [])
+        if isinstance(c, dict) and c.get("item_id")
+    }
+    now_iso = datetime.now(timezone.utc).isoformat()
+    completed_n = 0
+    for it in prof.director_feedback:
+        if it.status == "approved" and it.item_id in res_by_id:
+            it.status = "completed"
+            it.resolution_summary = res_by_id[it.item_id]
+            it.updated_at = now_iso
+            completed_n += 1
+
+    for ut in (data.get("updated_tool_statuses") or []):
+        if isinstance(ut, dict) and ut.get("name"):
+            for t in prof.tools_and_capabilities:
+                if t.name == ut["name"]:
+                    st_v = str(ut.get("status") or "active")
+                    if st_v in ("active", "needs_upgrade", "deprecated"):
+                        t.status = st_v  # type: ignore[assignment]
+                    if ut.get("summary"):
+                        t.summary = str(ut["summary"])
+
+    for np_txt in (data.get("new_principles") or []):
+        s_txt = str(np_txt).strip()
+        if s_txt and s_txt not in prof.principles_and_learnings:
+            prof.principles_and_learnings = (prof.principles_and_learnings + [s_txt])[-12:]
+
+    store.save(prof)
+    return {
+        "node_id": node_id,
+        "executed": completed_n,
+        "applied_edits": applied_edits,
+        "rejected_edits": rejected_edits,
+        "profile": prof.model_dump(mode="json"),
+    }
 
 
 def run_weekly_tech_check_if_due(
@@ -299,15 +649,18 @@ def run_full_studio_audit(
     storage: StorageBackend,
     gemini: GeminiRouter,
     clean_legacy_first: bool = True,
+    run_standup_after: bool = True,
 ) -> dict[str, Any]:
-    """Clean legacy clutter and run a real autonomous Department Audit across all 10 studio departments."""
+    """Clean legacy clutter, run strictly separated 10-Captain audits, and resolve peer handoffs in Standup."""
     cleanup_report = cleanup_legacy_rules_and_veo_tools(settings, storage) if clean_legacy_first else {}
     latest_summary = (
         "Active project `little_history_reel_3` (3:01 monochrome UK rap music video for Tex). "
-        "Recent focus: `2:42` Outro upward sky pan — the last run mistakenly wrapped a Veo AI video clip onto a 2D dome "
+        "Recent focus: `2:42` Outro upward sky pan — the last run wrapped a Veo AI video clip onto a 2D dome "
         "(which blew out to bright white after Layer 3 DI and regressed a forehead top-edge fade). "
-        "The Director just mandated Hollywood 2024 craft first: real 3D volumetric clouds in Blender Cycles have NOT been "
-        "built yet — `cinema_camera_rig.py` currently only uses a 2D image/video sky dome and flat 2D emission planes."
+        "The Director mandated Hollywood 2024 craft first AND strict zero-overlap department boundaries: "
+        "real 3D volumetric clouds in Blender Cycles have NOT been built yet (`cinema_camera_rig.py` belongs solely "
+        "to 3D World & Camera Captain and currently only supports 2D image/video domes and flat emission planes); "
+        "Main Studio Footage Catalog must remain strictly separate from per-project assets."
     )
 
     profiles: dict[str, DepartmentProfile] = {}
@@ -332,17 +685,23 @@ def run_full_studio_audit(
                 profiles[nid] = p
                 print(
                     f"  [AUDIT DONE] {p.captain_title} ({nid}): {len(p.tools_and_capabilities)} tools, "
-                    f"{len(p.principles_and_learnings)} principles, {len(p.feedback_for_director)} Director notes | {p.audit_summary[:100]}",
+                    f"{len(p.peer_handoffs_sent)} peer handoffs, {len(p.director_feedback)} Director decisions",
                     flush=True,
                 )
             except Exception as exc:
                 errors[nid] = str(exc)
                 print(f"  [AUDIT ERROR] {nid}: {exc}", flush=True)
 
-    ordered = [profiles[r["node_id"]].model_dump(mode="json") for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] in profiles]
+    standup_report = (
+        run_captains_standup(settings=settings, storage=storage, gemini=gemini) if run_standup_after else None
+    )
+
+    store = DepartmentProfileStore(settings, storage)
+    ordered = [p.model_dump(mode="json") for p in store.load_all()]
     return {
         "cleanup_report": cleanup_report,
-        "audited_count": len(ordered),
+        "audited_count": len(profiles),
         "errors": errors,
+        "standup": standup_report.model_dump(mode="json") if standup_report else None,
         "profiles": ordered,
     }

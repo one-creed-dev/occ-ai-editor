@@ -6,33 +6,41 @@ import {
   ArrowRight,
   BookOpen,
   CalendarCheck2,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Compass,
   ExternalLink,
   Film,
+  Handshake,
   Layers,
   Loader2,
   MessageSquare,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Sparkles,
   Wrench,
+  X,
+  Zap,
 } from "lucide-react";
 import {
   api,
   ConstitutionRule,
   DagEvidenceResponse,
   DepartmentProfile,
+  DirectorFeedbackItem,
   LineageStageArtifact,
   mediaUrl,
   ProjectDetail,
   ProjectHead,
   ProjectLineageResponse,
   ShotLineageRun,
+  StudioStandupReport,
 } from "@/lib/api";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
 
@@ -90,6 +98,21 @@ function runStatusBadge(status: string): string {
   return "border-sky-500/40 bg-sky-500/15 text-sky-300";
 }
 
+function fbStatusBadge(status: DirectorFeedbackItem["status"]): string {
+  switch (status) {
+    case "approved":
+      return "border-amber-400/50 bg-amber-400/15 text-amber-200";
+    case "completed":
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+    case "parked":
+      return "border-zinc-700 bg-zinc-900 text-zinc-400";
+    case "pushed_back":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+    default:
+      return "border-sky-500/35 bg-sky-500/10 text-sky-300";
+  }
+}
+
 function scoreBadge(score: number): string {
   if (score >= 7.5) return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
   if (score >= 5.5) return "border-amber-500/40 bg-amber-500/15 text-amber-300";
@@ -108,12 +131,22 @@ export function PipelineRoom({
 }: PipelineRoomProps) {
   const [data, setData] = useState<ProjectLineageResponse | null>(null);
   const [constitution, setConstitution] = useState<ConstitutionRule[]>([]);
+  const [standup, setStandup] = useState<StudioStandupReport | null>(null);
   const [departments, setDepartments] = useState<DepartmentProfile[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string>("3d_set_world");
   const [loading, setLoading] = useState(false);
   const [auditingNode, setAuditingNode] = useState<string | null>(null);
+  const [runningStandup, setRunningStandup] = useState(false);
+  const [decidingItemId, setDecidingItemId] = useState<string | null>(null);
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [directInput, setDirectInput] = useState("");
+  const [sendingDirect, setSendingDirect] = useState(false);
+  const [captainReply, setCaptainReply] = useState<string | null>(null);
+  const [executingOrders, setExecutingOrders] = useState(false);
+  const [execBanner, setExecBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showConstitution, setShowConstitution] = useState(true);
+  const [showStandup, setShowStandup] = useState(false);
   const [showTechnicalRuns, setShowTechnicalRuns] = useState(false);
   const [showAdvancedReceipts, setShowAdvancedReceipts] = useState(false);
   const [activeShotId, setActiveShotId] = useState<string | null>(null);
@@ -131,6 +164,7 @@ export function PipelineRoom({
       ]);
       setData(linRes);
       setConstitution(studioRes.constitution || []);
+      setStandup(studioRes.standup || null);
       setDepartments(studioRes.departments || []);
       if (linRes.runs.length > 0) {
         setActiveShotId((prev) =>
@@ -150,6 +184,10 @@ export function PipelineRoom({
     void load();
   }, [load]);
 
+  const updateLocalProfile = (updated: DepartmentProfile) => {
+    setDepartments((prev) => prev.map((d) => (d.node_id === updated.node_id ? updated : d)));
+  };
+
   const handleAudit = async (nodeId?: string) => {
     setAuditingNode(nodeId || "__all__");
     setError(null);
@@ -163,30 +201,120 @@ export function PipelineRoom({
     }
   };
 
+  const handleStandup = async () => {
+    setRunningStandup(true);
+    setError(null);
+    try {
+      const rep = await api.runCaptainsStandup();
+      setStandup(rep);
+      setShowStandup(true);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Captains standup failed");
+    } finally {
+      setRunningStandup(false);
+    }
+  };
+
+  const handleDecide = async (
+    nodeId: string,
+    itemId: string,
+    status: "approved" | "parked" | "pushed_back" | "open"
+  ) => {
+    setDecidingItemId(itemId);
+    setError(null);
+    try {
+      const res = await api.decideDirectorFeedback(nodeId, itemId, {
+        status,
+        director_note: noteDrafts[itemId] || "",
+      });
+      updateLocalProfile(res.profile);
+      setNoteDrafts((prev) => {
+        const nxt = { ...prev };
+        delete nxt[itemId];
+        return nxt;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save decision");
+    } finally {
+      setDecidingItemId(null);
+    }
+  };
+
+  const handleSendDirect = async (nodeId: string) => {
+    const txt = directInput.trim();
+    if (!txt) return;
+    setSendingDirect(true);
+    setCaptainReply(null);
+    setError(null);
+    try {
+      const res = await api.instructCaptain(nodeId, txt);
+      updateLocalProfile(res.profile);
+      setDirectInput("");
+      setCaptainReply(res.reply);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send instruction");
+    } finally {
+      setSendingDirect(false);
+    }
+  };
+
+  const handleExecuteOrders = async (nodeId: string) => {
+    setExecutingOrders(true);
+    setExecBanner(null);
+    setError(null);
+    try {
+      const res = await api.executeCaptainWorkOrders(nodeId);
+      updateLocalProfile(res.profile);
+      setExecBanner(
+        `Completed ${res.executed} work order(s).` +
+          (res.applied_edits.length > 0 ? ` Updated files: ${res.applied_edits.join(", ")}.` : "")
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Work order execution failed");
+    } finally {
+      setExecutingOrders(false);
+    }
+  };
+
   const deptById = new Map(departments.map((d) => [d.node_id, d]));
   const selectedDept: DepartmentProfile | null =
     deptById.get(selectedNodeId) || departments[0] || null;
-
   const activeRun: ShotLineageRun | null =
     data?.runs.find((r) => r.shot_id === activeShotId) || data?.runs[0] || null;
 
+  const selectedFeedbackItems: DirectorFeedbackItem[] =
+    selectedDept?.director_feedback && selectedDept.director_feedback.length > 0
+      ? selectedDept.director_feedback
+      : (selectedDept?.feedback_for_director || []).map((txt, idx) => ({
+          item_id: `legacy_${idx}`,
+          text: txt,
+          category: "upgrade" as const,
+          status: "open" as const,
+          director_note: "",
+          resolution_summary: "",
+          updated_at: selectedDept?.updated_at || "",
+        }));
+
+  const approvedCount = selectedFeedbackItems.filter((f) => f.status === "approved").length;
+
   return (
     <div className="space-y-6">
-      {/* 1. STUDIO FLOW MAP — EVERY CAPTAIN + BLIND CRITIC */}
+      {/* 1. STUDIO FLOW MAP — STRICTLY SEPARATED CAPTAINS + CONSTITUTION + STANDUP */}
       <section className="rounded-2xl border border-zinc-800 bg-gradient-to-br from-zinc-900/90 via-zinc-950 to-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 max-w-3xl">
             <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
               <Layers className="h-3.5 w-3.5" />
-              Studio Command · Captains &amp; Rulebook
+              Studio Command · Zero-Overlap Captains &amp; Two-Lane Feedback
             </div>
             <h2 className="text-lg font-bold tracking-tight text-zinc-100">
               How Every Video Moves Through the Studio
             </h2>
             <p className="text-xs leading-relaxed text-zinc-400">
-              Every department is led by an autonomous <strong className="text-zinc-200">Captain</strong> operating under the Studio Constitution,
-              ending with the independent <strong className="text-zinc-200">In-Context Blind Critic</strong>.
-              Click any Captain below to read their live department briefing, tools, learnings, and feedback for you.
+              Every department has one exclusive lane with zero overlap. Technical handoffs resolve automatically in the{" "}
+              <strong className="text-zinc-200">Captains&apos; Standup</strong> (Lane A); only real Director calls appear for your{" "}
+              <strong className="text-zinc-200">Approve / Park / Push-Back</strong> decision (Lane B).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -201,16 +329,30 @@ export function PipelineRoom({
             </button>
             <button
               type="button"
+              onClick={() => setShowStandup((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition"
+            >
+              <Handshake className="h-3.5 w-3.5 text-emerald-400" />
+              Standup ({standup ? `${standup.agreed_count}/${standup.total_handoffs} Agreed` : "0"})
+              {showStandup ? <ChevronDown className="h-3.5 w-3.5 text-emerald-400" /> : <ChevronRight className="h-3.5 w-3.5 text-emerald-400" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStandup()}
+              disabled={runningStandup}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-emerald-400/50 transition disabled:opacity-50"
+            >
+              {runningStandup ? <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" /> : <Handshake className="h-3.5 w-3.5 text-emerald-400" />}
+              Run Standup
+            </button>
+            <button
+              type="button"
               onClick={() => void handleAudit()}
               disabled={auditingNode !== null}
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 transition disabled:opacity-50"
             >
-              {auditingNode === "__all__" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Compass className="h-3.5 w-3.5" />
-              )}
-              Audit All Departments
+              {auditingNode === "__all__" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Compass className="h-3.5 w-3.5" />}
+              Audit All
             </button>
             <button
               type="button"
@@ -219,7 +361,6 @@ export function PipelineRoom({
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-amber-400/50 transition disabled:opacity-50"
             >
               {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              Refresh
             </button>
           </div>
         </div>
@@ -243,13 +384,41 @@ export function PipelineRoom({
                   className="rounded-lg border border-zinc-800/90 bg-zinc-950/80 p-2.5 space-y-1"
                   title={rule.directive}
                 >
-                  <div className="text-[11px] font-semibold text-zinc-100 leading-snug">
-                    {rule.title}
-                  </div>
+                  <div className="text-[11px] font-semibold text-zinc-100 leading-snug">{rule.title}</div>
                   <p className="text-[11px] leading-snug text-zinc-400">{rule.summary}</p>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* LANE A: CAPTAINS' STANDUP SUMMARY (PEER HANDOFFS RESOLVED WITHOUT BOTHERING ALEX) */}
+        {showStandup && standup && (
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                <Handshake className="h-3.5 w-3.5" />
+                Lane A · Captains&apos; Standup ({standup.agreed_count}/{standup.total_handoffs} Peer Handoffs Agreed
+                {standup.blocked_count > 0 ? ` · ${standup.blocked_count} Blocked` : ""})
+              </div>
+              <span className="text-[10px] text-zinc-500">
+                Resolved directly Captain ↔ Captain so you don&apos;t have to play telephone
+              </span>
+            </div>
+            {standup.summary_lines.length === 0 ? (
+              <p className="text-xs text-zinc-400">No open peer handoff requests right now.</p>
+            ) : (
+              <ul className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+                {standup.summary_lines.map((line, i) => (
+                  <li
+                    key={i}
+                    className="rounded-lg border border-emerald-500/20 bg-zinc-950/80 px-3 py-2 text-[11px] text-zinc-200 leading-snug"
+                  >
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
@@ -283,12 +452,21 @@ export function PipelineRoom({
                         const needsUpgradeCount = (prof?.tools_and_capabilities || []).filter(
                           (t) => t.status === "needs_upgrade"
                         ).length;
-                        const fbCount = prof?.feedback_for_director?.length || 0;
+                        const openDecisions = (prof?.director_feedback || []).filter(
+                          (f) => f.status === "open"
+                        ).length;
+                        const approvedOrders = (prof?.director_feedback || []).filter(
+                          (f) => f.status === "approved"
+                        ).length;
                         return (
                           <button
                             key={node.id}
                             type="button"
-                            onClick={() => setSelectedNodeId(node.id)}
+                            onClick={() => {
+                              setSelectedNodeId(node.id);
+                              setCaptainReply(null);
+                              setExecBanner(null);
+                            }}
                             className={`w-full rounded-lg border p-2.5 text-left transition group ${
                               isSelected
                                 ? "border-amber-400 bg-amber-400/10 shadow-[0_0_0_1px_rgba(251,191,36,0.28)]"
@@ -319,10 +497,16 @@ export function PipelineRoom({
                             {prof && (
                               <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500">
                                 <span>{prof.tools_and_capabilities.length} tools</span>
-                                {fbCount > 0 && (
+                                {openDecisions > 0 && (
                                   <>
                                     <span>·</span>
-                                    <span className="text-amber-300/90">{fbCount} notes</span>
+                                    <span className="text-sky-300">{openDecisions} to decide</span>
+                                  </>
+                                )}
+                                {approvedOrders > 0 && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="text-amber-300 font-semibold">{approvedOrders} queued</span>
                                   </>
                                 )}
                               </div>
@@ -350,7 +534,7 @@ export function PipelineRoom({
         </div>
       )}
 
-      {/* 2. CAPTAIN DEPARTMENT BRIEFING (LIVE, CAPTAIN-AUTHORED, 4 CLEAN SECTIONS) */}
+      {/* 2. CAPTAIN DEPARTMENT BRIEFING (LIVE, STRICTLY SEPARATED, INTERACTIVE WORK ORDERS) */}
       {selectedDept && (
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-5">
           {/* Header */}
@@ -375,7 +559,12 @@ export function PipelineRoom({
                 )}
               </div>
               <h3 className="text-lg font-bold text-zinc-100">{selectedDept.captain_title}</h3>
-              <p className="text-xs text-zinc-400 leading-relaxed">{selectedDept.mission}</p>
+              <p className="text-xs text-zinc-300 leading-relaxed">{selectedDept.mission}</p>
+              {selectedDept.out_of_scope && (
+                <p className="text-[11px] text-zinc-500 leading-relaxed">
+                  <strong className="text-zinc-400">Boundary (Out of Scope):</strong> {selectedDept.out_of_scope}
+                </p>
+              )}
               {selectedDept.audit_summary && (
                 <p className="text-xs text-zinc-200 leading-relaxed pt-1">{selectedDept.audit_summary}</p>
               )}
@@ -408,11 +597,11 @@ export function PipelineRoom({
 
           {/* 4 Clean Plain-English Sections */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Card 1: Tools, Capabilities & Weekly Tech Check */}
+            {/* Card 1: Exclusively Owned Tools & Weekly Tech Check */}
             <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-4 space-y-3">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-200">
                 <Wrench className="h-3.5 w-3.5 text-amber-400" />
-                1. Tools &amp; Capabilities (Owned by This Captain)
+                1. Tools &amp; Capabilities (Exclusively Owned)
               </div>
               {selectedDept.tech_check_summary && (
                 <div className="rounded-lg border border-sky-500/20 bg-sky-500/[0.06] px-3 py-2 text-xs text-sky-100/90 leading-relaxed">
@@ -468,26 +657,57 @@ export function PipelineRoom({
               )}
             </div>
 
-            {/* Card 2: Department Principles & Cumulative Learnings */}
-            <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-200">
-                <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
-                2. Principles &amp; Learnings (Cumulative Playbook)
+            {/* Card 2: Principles, Learnings & Lane A Peer Handoff Contracts */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-4 space-y-4">
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-200">
+                  <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
+                  2. Principles &amp; Learnings
+                </div>
+                {selectedDept.principles_and_learnings.length === 0 ? (
+                  <p className="text-xs text-zinc-500">No department learnings recorded yet.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {selectedDept.principles_and_learnings.map((item, idx) => (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-200 leading-relaxed"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
-              {selectedDept.principles_and_learnings.length === 0 ? (
-                <p className="text-xs text-zinc-500">No department learnings recorded yet.</p>
-              ) : (
-                <ul className="space-y-2">
-                  {selectedDept.principles_and_learnings.map((item, idx) => (
-                    <li
-                      key={idx}
-                      className="flex items-start gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-200 leading-relaxed"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                      <span>{item}</span>
-                    </li>
-                  ))}
-                </ul>
+
+              {/* Lane A Peer Handoff Contracts */}
+              {(selectedDept.peer_handoff_contracts || []).length > 0 && (
+                <div className="border-t border-zinc-800/80 pt-3 space-y-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                    <Handshake className="h-3.5 w-3.5" />
+                    Agreed Peer Handoff Contracts (Lane A)
+                  </div>
+                  <div className="space-y-1.5">
+                    {(selectedDept.peer_handoff_contracts || []).map((c) => (
+                      <div
+                        key={c.handoff_id}
+                        className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3 py-2 text-[11px] space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-emerald-200">
+                            {deptById.get(c.from_node)?.captain_title || c.from_node} →{" "}
+                            {deptById.get(c.to_node)?.captain_title || c.to_node}
+                          </span>
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300">
+                            {c.status}
+                          </span>
+                        </div>
+                        <p className="text-zinc-300 leading-snug">{c.agreed_contract || c.request}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -527,26 +747,146 @@ export function PipelineRoom({
               )}
             </div>
 
-            {/* Card 4: Honest Feedback for the Director */}
-            <div className="rounded-xl border border-amber-500/25 bg-zinc-950/85 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-300">
-                <MessageSquare className="h-3.5 w-3.5" />
-                4. Feedback for You (The Director)
+            {/* Card 4: Lane B — Interactive Director Decisions, Work Orders & Direct Note to Captain */}
+            <div className="rounded-xl border border-amber-500/25 bg-zinc-950/85 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-300">
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  4. Director Decisions &amp; Work Orders (Lane B)
+                </div>
+                {approvedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteOrders(selectedDept.node_id)}
+                    disabled={executingOrders}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-400/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/25 transition disabled:opacity-50"
+                  >
+                    {executingOrders ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
+                    Execute Approved ({approvedCount})
+                  </button>
+                )}
               </div>
-              {selectedDept.feedback_for_director.length === 0 ? (
-                <p className="text-xs text-zinc-500">No open feedback from this Captain right now.</p>
-              ) : (
-                <ul className="space-y-2">
-                  {selectedDept.feedback_for_director.map((fb, idx) => (
-                    <li
-                      key={idx}
-                      className="rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-3 py-2.5 text-xs text-zinc-100 leading-relaxed"
-                    >
-                      {fb}
-                    </li>
-                  ))}
-                </ul>
+
+              {execBanner && (
+                <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                  {execBanner}
+                </div>
               )}
+
+              {selectedFeedbackItems.length === 0 ? (
+                <p className="text-xs text-zinc-500">No Director-level decisions pending from this Captain.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {selectedFeedbackItems.map((item) => {
+                    const busy = decidingItemId === item.item_id;
+                    return (
+                      <div
+                        key={item.item_id}
+                        className="rounded-lg border border-zinc-800 bg-zinc-900/55 p-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="rounded bg-zinc-950 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-zinc-400">
+                            {item.category}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${fbStatusBadge(
+                              item.status
+                            )}`}
+                          >
+                            {item.status.replace("_", " ")}
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-100 leading-relaxed">{item.text}</p>
+                        {item.director_note && (
+                          <p className="text-[11px] text-amber-200/90">
+                            <strong>Your note:</strong> {item.director_note}
+                          </p>
+                        )}
+                        {item.resolution_summary && (
+                          <p className="text-[11px] text-emerald-300">
+                            <strong>Completed:</strong> {item.resolution_summary}
+                          </p>
+                        )}
+                        {item.status !== "completed" && (
+                          <div className="space-y-1.5 pt-1">
+                            <input
+                              type="text"
+                              value={noteDrafts[item.item_id] || ""}
+                              onChange={(e) =>
+                                setNoteDrafts((prev) => ({ ...prev, [item.item_id]: e.target.value }))
+                              }
+                              placeholder="Optional 1-line note or clarification..."
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/50 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDecide(selectedDept.node_id, item.item_id, "approved")}
+                                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                              >
+                                <Check className="h-3 w-3" />
+                                Approve → Work Order
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDecide(selectedDept.node_id, item.item_id, "parked")}
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:border-zinc-500 disabled:opacity-50"
+                              >
+                                <Clock className="h-3 w-3" />
+                                Park
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDecide(selectedDept.node_id, item.item_id, "pushed_back")}
+                                className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                              >
+                                <X className="h-3 w-3" />
+                                Push Back
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Direct Note to Captain */}
+              <div className="border-t border-zinc-800/80 pt-3 space-y-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                  Direct Instruction to {selectedDept.captain_title}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={directInput}
+                    onChange={(e) => setDirectInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleSendDirect(selectedDept.node_id);
+                    }}
+                    placeholder={`Give ${selectedDept.captain_title} a direct instruction or boundary...`}
+                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400/50 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={sendingDirect || !directInput.trim()}
+                    onClick={() => void handleSendDirect(selectedDept.node_id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    {sendingDirect ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    Send
+                  </button>
+                </div>
+                {captainReply && (
+                  <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-100">
+                    <strong>{selectedDept.captain_title}:</strong> {captainReply}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </section>
@@ -560,11 +900,7 @@ export function PipelineRoom({
           className="w-full flex items-center justify-between gap-3 px-5 py-3.5 text-left hover:bg-zinc-900/50 transition"
         >
           <div className="flex items-center gap-2">
-            {showTechnicalRuns ? (
-              <ChevronDown className="h-4 w-4 text-zinc-400" />
-            ) : (
-              <ChevronRight className="h-4 w-4 text-zinc-400" />
-            )}
+            {showTechnicalRuns ? <ChevronDown className="h-4 w-4 text-zinc-400" /> : <ChevronRight className="h-4 w-4 text-zinc-400" />}
             <Film className="h-4 w-4 text-zinc-400" />
             <span className="text-xs font-semibold text-zinc-300">
               Technical Layer Inspector ({data?.runs.length ?? 0} rendered shot runs)
@@ -598,8 +934,7 @@ export function PipelineRoom({
                             : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
                         }`}
                       >
-                        {run.label} ·{" "}
-                        <span className="font-mono">{run.final_score.toFixed(1)}/10</span>
+                        {run.label} · <span className="font-mono">{run.final_score.toFixed(1)}/10</span>
                       </button>
                     );
                   })}
@@ -613,20 +948,13 @@ export function PipelineRoom({
                       const img = mediaUrl(stage.frame_url);
                       const vid = mediaUrl(stage.video_url);
                       return (
-                        <div
-                          key={stage.stage_id}
-                          className={`rounded-xl border bg-zinc-950 overflow-hidden ${st.border}`}
-                        >
+                        <div key={stage.stage_id} className={`rounded-xl border bg-zinc-950 overflow-hidden ${st.border}`}>
                           <div className="flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/70 px-3 py-2">
                             <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${st.badge}`}>
                               {st.label}
                             </span>
                             {stage.stage_id === "mart_blind_critic" && (
-                              <span
-                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${scoreBadge(
-                                  activeRun.final_score
-                                )}`}
-                              >
+                              <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${scoreBadge(activeRun.final_score)}`}>
                                 {activeRun.final_score.toFixed(1)}/10
                               </span>
                             )}

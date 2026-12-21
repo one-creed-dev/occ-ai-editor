@@ -24,7 +24,7 @@ from core.schemas import (
     ProcessImprovementProposal,
     StageSnapshot,
 )
-from nodes.world_3d.qc import scan_video_temporal_continuity
+from nodes.world_3d.world_3d_qc import scan_video_temporal_continuity
 
 
 class FinalVisualCoherenceOutput(BaseModel):

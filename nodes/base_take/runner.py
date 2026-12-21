@@ -5,7 +5,7 @@ from __future__ import annotations
 from core.occ_brain import OCCBrain
 from core.schemas import CrossNodeConstraint, EditTimeline, NodeQCReceipt, StageSnapshot
 from nodes.base import NodeToolRegistry, RegisteredTool, run_operational_node_with_qc
-from nodes.base_take.qc import evaluate_base_take
+from nodes.base_take.base_take_qc import evaluate_base_take
 
 
 def build_base_take_receipt(

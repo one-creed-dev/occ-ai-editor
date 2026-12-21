@@ -36,7 +36,7 @@ from core.schemas import (
 )
 from core.storage import StorageBackend, build_storage
 from core.versioning import StageVersionManager
-from nodes.color_grade.qc import run_colorist_fiend_review_loop
+from nodes.color_grade.color_di_qc import run_colorist_fiend_review_loop
 from pipeline.stage3_rough_cut import render_timeline_video
 
 # Clean French Cinematography baseline presets (5 distinct 35mm DI styles)

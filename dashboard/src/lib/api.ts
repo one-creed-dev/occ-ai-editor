@@ -803,6 +803,36 @@ export interface CaptainRunDebrief {
   genai_justification: string;
 }
 
+export interface PeerHandoffRequest {
+  handoff_id: string;
+  from_node: string;
+  to_node: string;
+  request: string;
+  status: "open" | "agreed" | "blocked";
+  response: string;
+  agreed_contract: string;
+  updated_at: string;
+}
+
+export interface DirectorFeedbackItem {
+  item_id: string;
+  text: string;
+  category: "upgrade" | "architecture" | "creative" | "clarity";
+  status: "open" | "approved" | "parked" | "pushed_back" | "completed";
+  director_note: string;
+  resolution_summary: string;
+  updated_at: string;
+}
+
+export interface StudioStandupReport {
+  updated_at: string;
+  total_handoffs: number;
+  agreed_count: number;
+  blocked_count: number;
+  summary_lines: string[];
+  handoffs: PeerHandoffRequest[];
+}
+
 export interface DepartmentProfile {
   node_id: string;
   captain_title: string;
@@ -810,6 +840,7 @@ export interface DepartmentProfile {
   layer_title: string;
   is_critic: boolean;
   mission: string;
+  out_of_scope?: string;
   last_tech_check_date: string;
   tech_check_summary: string;
   tech_check_due?: boolean;
@@ -817,6 +848,10 @@ export interface DepartmentProfile {
   techniques: string[];
   principles_and_learnings: string[];
   last_run_debrief: CaptainRunDebrief;
+  peer_handoffs_sent?: PeerHandoffRequest[];
+  peer_handoff_contracts?: PeerHandoffRequest[];
+  director_feedback?: DirectorFeedbackItem[];
+  direct_instructions_from_director?: string[];
   feedback_for_director: string[];
   audit_summary: string;
   updated_at: string;
@@ -824,6 +859,7 @@ export interface DepartmentProfile {
 
 export interface StudioDepartmentsResponse {
   constitution: ConstitutionRule[];
+  standup?: StudioStandupReport | null;
   departments: DepartmentProfile[];
 }
 
@@ -1612,9 +1648,30 @@ export const api = {
   getStudioDepartments: () =>
     apiFetch<StudioDepartmentsResponse>("/api/studio/constitution-and-departments"),
   runDepartmentAudit: (nodeId?: string) =>
-    apiFetch<{ audited_count: number; constitution: ConstitutionRule[]; departments?: DepartmentProfile[]; profile?: DepartmentProfile }>(
+    apiFetch<{ audited_count: number; constitution: ConstitutionRule[]; standup?: StudioStandupReport | null; departments?: DepartmentProfile[]; profile?: DepartmentProfile }>(
       "/api/studio/departments/audit",
       { method: "POST", body: JSON.stringify(nodeId ? { node_id: nodeId } : {}) }
+    ),
+  runCaptainsStandup: () =>
+    apiFetch<StudioStandupReport>("/api/studio/standup", { method: "POST" }),
+  decideDirectorFeedback: (
+    nodeId: string,
+    itemId: string,
+    payload: { status: "approved" | "parked" | "pushed_back" | "open"; director_note?: string }
+  ) =>
+    apiFetch<{ profile: DepartmentProfile }>(
+      `/api/studio/departments/${encodeURIComponent(nodeId)}/feedback/${encodeURIComponent(itemId)}/decide`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  instructCaptain: (nodeId: string, instruction: string) =>
+    apiFetch<{ reply: string; profile: DepartmentProfile }>(
+      `/api/studio/departments/${encodeURIComponent(nodeId)}/instruct`,
+      { method: "POST", body: JSON.stringify({ instruction }) }
+    ),
+  executeCaptainWorkOrders: (nodeId: string) =>
+    apiFetch<{ node_id: string; executed: number; applied_edits: string[]; rejected_edits: string[]; profile: DepartmentProfile }>(
+      `/api/studio/departments/${encodeURIComponent(nodeId)}/execute-work-orders`,
+      { method: "POST" }
     ),
   selectLineagePass: (projectId: string, shotId: string, attempt: number) =>
     apiFetch<ProjectLineageResponse>(

@@ -1,6 +1,6 @@
 """Optional Node 3 (`3d_set_world`): Dedicated 3D Environment Architect, Unchained World Critic & Temporal Continuity QC."""
 
-from nodes.world_3d.qc import (
+from nodes.world_3d.world_3d_qc import (
     TemporalContinuityReport,
     World3DCriticLoopResult,
     run_world_3d_fiend_loop,

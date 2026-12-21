@@ -20,8 +20,8 @@ from core.schemas import (
 )
 from nodes.base import NodeQCEval, NodeToolRegistry, RegisteredTool, run_operational_node_with_qc
 from nodes.captions.runner import run_captions_node
-from nodes.color_grade.qc import critique_color_candidates
-from nodes.final_composite.qc import evaluate_cross_node_coherence
+from nodes.color_grade.color_di_qc import critique_color_candidates
+from nodes.final_composite.blind_critic_qc import evaluate_cross_node_coherence
 from orchestrator.feedback_distiller import FeedbackDistiller
 from pipeline.api import create_app
 

@@ -20,7 +20,7 @@ from core.cinema_di import (
 )
 from core.config import OCCSettings
 from core.schemas import ColorGradeSpec
-from nodes.color_grade.qc import run_colorist_fiend_review_loop
+from nodes.color_grade.color_di_qc import run_colorist_fiend_review_loop
 from pipeline.api import create_app
 from pipeline.stage5_color_grade import COLOR_PRESETS
 

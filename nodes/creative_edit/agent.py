@@ -32,7 +32,7 @@ from core.schemas import (
     utc_now,
 )
 from core.storage import StorageBackend, build_storage
-from nodes.base_take.qc import build_broll_handoff_markers
+from nodes.base_take.base_take_qc import build_broll_handoff_markers
 from nodes.catalog_manager.agent import CatalogManagerAgent
 from nodes.creative_edit.fcpxml_importer import (
     DaVinciImportResult,

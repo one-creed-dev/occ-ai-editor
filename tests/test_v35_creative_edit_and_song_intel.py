@@ -23,7 +23,7 @@ from core.schemas import (
     SongManifest,
     WordTimestamp,
 )
-from nodes.base_take.qc import build_broll_handoff_markers
+from nodes.base_take.base_take_qc import build_broll_handoff_markers
 from nodes.creative_edit.agent import CreativeEditCaptain
 from nodes.creative_edit.fcpxml_importer import import_davinci_fcpxml, parse_fcpxml_time_ms
 from nodes.creative_edit.tools import (

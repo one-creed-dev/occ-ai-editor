@@ -30,7 +30,7 @@ from effects.registry import (
     EffectsLibraryService,
     build_effect_ffmpeg_vf,
 )
-from nodes.captions.qc import run_caption_visual_fiend_audit
+from nodes.captions.captions_qc import run_caption_visual_fiend_audit
 from nodes.set_matte.blender_qc import translate_prompt_to_blender_set
 from pipeline.stage6_captions_audio import (
     CAPTION_STYLES,

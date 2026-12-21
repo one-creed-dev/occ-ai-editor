@@ -12,7 +12,7 @@ from core.schemas import (
     StageSnapshot,
     ToolSwitchRecord,
 )
-from nodes.world_3d.qc import WORLD3D_TIER1_TOOL, WORLD3D_TIER2_TOOL
+from nodes.world_3d.world_3d_qc import WORLD3D_TIER1_TOOL, WORLD3D_TIER2_TOOL
 
 
 def build_world_3d_receipt(

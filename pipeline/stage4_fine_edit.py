@@ -292,7 +292,7 @@ class Stage4FineEditService:
                     find_blender_executable,
                     render_blender_3d_backdrop_video,
                 )
-                from nodes.world_3d.qc import (
+                from nodes.world_3d.world_3d_qc import (
                     run_world_3d_fiend_loop,
                     scan_video_temporal_continuity,
                 )

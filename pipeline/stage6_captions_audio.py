@@ -769,7 +769,7 @@ class Stage6CaptionsAudioService:
             if caption_events and audit_video_uri:
                 try:
                     from core.gemini_client import GeminiRouter
-                    from nodes.captions.qc import run_caption_visual_fiend_audit
+                    from nodes.captions.captions_qc import run_caption_visual_fiend_audit
 
                     graded_vid_local = self.storage.materialize_uri(audit_video_uri, cache_dir)
                     cap_sheet_local = tmp_dir / "caption_qc_contact_sheet.jpg"

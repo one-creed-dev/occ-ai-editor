@@ -7,7 +7,7 @@ from typing import Any
 from core.occ_brain import OCCBrain
 from core.schemas import CrossNodeConstraint, NodeQCReceipt, StageSnapshot
 from nodes.base import NodeToolRegistry, RegisteredTool, run_operational_node_with_qc
-from nodes.set_matte.qc import evaluate_set_matte_snapshot
+from nodes.set_matte.matte_edge_qc import evaluate_set_matte_snapshot
 from pipeline.stage4_fine_edit import Stage4FineEditService
 
 

@@ -7,7 +7,7 @@ from typing import Any
 from core.occ_brain import OCCBrain
 from core.schemas import CrossNodeConstraint, FootageCatalogItem, NodeQCReceipt, SongManifest
 from nodes.base import NodeToolRegistry, RegisteredTool, run_operational_node_with_qc
-from nodes.sync_audio.qc import evaluate_sync_audio
+from nodes.sync_audio.sync_audio_qc import evaluate_sync_audio
 
 
 def run_sync_audio_node(

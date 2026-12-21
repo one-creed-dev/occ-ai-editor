@@ -18,7 +18,7 @@ from core.occ_brain import OCCBrain
 from core.schemas import CritiqueResult, ProcessImprovementProposal, StageSnapshot
 from core.storage import build_storage
 from nodes.set_matte.blender_qc import translate_prompt_to_blender_set
-from nodes.world_3d.qc import scan_video_temporal_continuity
+from nodes.world_3d.world_3d_qc import scan_video_temporal_continuity
 from nodes.world_3d.runner import build_world_3d_receipt
 
 

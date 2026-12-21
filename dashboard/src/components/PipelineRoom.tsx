@@ -143,7 +143,9 @@ export function PipelineRoom({
   const [sendingDirect, setSendingDirect] = useState(false);
   const [captainReply, setCaptainReply] = useState<string | null>(null);
   const [executingOrders, setExecutingOrders] = useState(false);
+  const [executingAll, setExecutingAll] = useState(false);
   const [execBanner, setExecBanner] = useState<string | null>(null);
+  const [globalExecBanner, setGlobalExecBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showConstitution, setShowConstitution] = useState(true);
   const [showStandup, setShowStandup] = useState(false);
@@ -277,7 +279,30 @@ export function PipelineRoom({
     }
   };
 
+  const handleExecuteAll = async () => {
+    setExecutingAll(true);
+    setGlobalExecBanner(null);
+    setError(null);
+    try {
+      const res = await api.executeAllApprovedWorkOrders();
+      const edited = res.results.flatMap((r) => r.applied_edits || []);
+      setGlobalExecBanner(
+        `Executed ${res.total_executed} approved work order(s) across ${res.captains_run} Captain(s).` +
+          (edited.length > 0 ? ` Files updated by Captains: ${edited.join(", ")}.` : "")
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Execute-all work orders failed");
+    } finally {
+      setExecutingAll(false);
+    }
+  };
+
   const deptById = new Map(departments.map((d) => [d.node_id, d]));
+  const totalApprovedAcrossStudio = departments.reduce(
+    (sum, d) => sum + (d.director_feedback || []).filter((f) => f.status === "approved").length,
+    0
+  );
   const selectedDept: DepartmentProfile | null =
     deptById.get(selectedNodeId) || departments[0] || null;
   const activeRun: ShotLineageRun | null =
@@ -344,6 +369,19 @@ export function PipelineRoom({
             >
               {runningStandup ? <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" /> : <Handshake className="h-3.5 w-3.5 text-emerald-400" />}
               Run Standup
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleExecuteAll()}
+              disabled={executingAll || totalApprovedAcrossStudio === 0}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:opacity-45 ${
+                totalApprovedAcrossStudio > 0
+                  ? "border-amber-400 bg-amber-400/20 text-amber-100 hover:bg-amber-400/30 shadow-[0_0_12px_rgba(251,191,36,0.2)]"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              {executingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5 text-amber-300" />}
+              Execute All Approved ({totalApprovedAcrossStudio})
             </button>
             <button
               type="button"
@@ -527,6 +565,12 @@ export function PipelineRoom({
           </div>
         )}
       </section>
+
+      {globalExecBanner && (
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          {globalExecBanner}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">

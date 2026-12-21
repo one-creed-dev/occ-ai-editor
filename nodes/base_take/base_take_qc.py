@@ -40,7 +40,7 @@ def build_broll_handoff_markers(
             reason = "Instrumental beat dropped out — hold tight on Tex's vocal delivery."
         elif ph.is_punchline or not ph.safe_for_broll_cutaway:
             kind = "punchline_hold_face"
-            reason = "Key punchline bar — keep Tex's face/lip-sync visible (use behind-Tex matte or 4:3 inset only)."
+            reason = "Key punchline bar — keep Tex's face/lip-sync visible (use clean behind-Tex alpha matte, specifically resolving forehead top-edge fade regression). Hold final syllable for natural decay before sky pan B-roll."
         else:
             kind = "safe_broll_cutaway"
             cues = f" Visual cues: {', '.join(ph.visual_imagery_cues)}." if ph.visual_imagery_cues else ""

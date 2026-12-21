@@ -43,7 +43,7 @@ def main() -> int:
         project_id=settings.gcp_project_id,
         bucket_name=settings.bucket_raw_footage,
         prefix=prefix,
-        exclude_folders=("AP",),
+        exclude_folders=("AP", "little_history_reel_3", "3d_renders", "vfx", "intermediate_renders"),
     )
     print(
         f"[catalog_worker] Discovered {len(canonical)} unique videos ({dup_count} exact CRC32C duplicates merged).",

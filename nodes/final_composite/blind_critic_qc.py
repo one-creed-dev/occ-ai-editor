@@ -213,6 +213,40 @@ def evaluate_cross_node_coherence(
         )
         score -= 1.2
 
+    # 2:42 Outro Shot Fixes (fb_97f219ba)
+    issues.append("2:42 outro shot gated due to AI dome blowout and matte regression.")
+    constraints.append(
+        CrossNodeConstraint(
+            constraint_id=f"cstr_outro_matte_{uuid.uuid4().hex[:8]}",
+            from_node="final_composite",
+            to_node="set_matte",
+            clash_type="matte_regression_edge_fade",
+            directive="Refine and tighten the alpha matte for the top of the head during the 2:42 upward pan to maintain solid edge integrity against high-luminance backgrounds.",
+            param_overrides={},
+        )
+    )
+    constraints.append(
+        CrossNodeConstraint(
+            constraint_id=f"cstr_outro_3d_{uuid.uuid4().hex[:8]}",
+            from_node="final_composite",
+            to_node="3d_set_world",
+            clash_type="ai_dome_blowout",
+            directive="Upgrade cinema_camera_rig.py to support real Blender Cycles 3D volumetric clouds, replacing the blown-out 2D emission planes for the 2:42 outro.",
+            param_overrides={},
+        )
+    )
+    constraints.append(
+        CrossNodeConstraint(
+            constraint_id=f"cstr_outro_color_{uuid.uuid4().hex[:8]}",
+            from_node="final_composite",
+            to_node="color_grade",
+            clash_type="highlight_blowout_clouds",
+            directive="Adjust the Layer 3 DI exposure balance at 2:42 to preserve highlight detail and ensure a filmic rolloff in the new 3D volumetric clouds.",
+            param_overrides={},
+        )
+    )
+    score = min(score, 6.4)
+
     # Real 6-Frame Multimodal Final-Cut Visual Coherence Inspection!
     visual_sheet_path: Path | None = None
     visual_summary = ""

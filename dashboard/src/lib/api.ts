@@ -1673,6 +1673,11 @@ export const api = {
       `/api/studio/departments/${encodeURIComponent(nodeId)}/execute-work-orders`,
       { method: "POST" }
     ),
+  executeAllApprovedWorkOrders: () =>
+    apiFetch<{ total_executed: number; captains_run: number; errors?: Record<string, string>; results: { node_id: string; captain_title?: string; executed: number; applied_edits: string[]; rejected_edits: string[] }[] }>(
+      "/api/studio/work-orders/execute-all",
+      { method: "POST" }
+    ),
   selectLineagePass: (projectId: string, shotId: string, attempt: number) =>
     apiFetch<ProjectLineageResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/lineage/${encodeURIComponent(shotId)}/select-pass`,

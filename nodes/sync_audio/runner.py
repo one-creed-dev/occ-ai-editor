@@ -50,6 +50,13 @@ def run_sync_audio_node(
                 default_params={"word_timestamps": True, "model_size": "medium"},
                 executor=_exec_align,
             ),
+            RegisteredTool(
+                name="demucs_vocal_isolation_whisper",
+                tier=3,
+                description="Demucs vocal stem isolation prior to faster-whisper alignment for complex mixes or specific stem timing adjustments.",
+                default_params={"word_timestamps": True, "model_size": "large-v3", "isolate_vocals": True},
+                executor=_exec_align,
+            ),
         ],
     )
 

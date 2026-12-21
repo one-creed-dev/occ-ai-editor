@@ -352,7 +352,7 @@ def run_full_master_l0_l1(
         p_skull = _maybe_vfx_pass("v51_skull_peel_snapback_141.mp4") or _maybe_vfx_pass("v5_face_wipe_skull_141.mp4")
         if p_skull:
             l1_splices.append((100.50, 103.20, p_skull))
-        p_outro = _maybe_vfx_pass("v51_outro_uk_night_moon.mp4") or _maybe_vfx_pass("v5_parallax_outro_242.mp4")
+        p_outro = _maybe_vfx_pass("v53_outro_blender_volumetric_clouds.mp4") or _maybe_vfx_pass("v51_outro_uk_night_moon.mp4") or _maybe_vfx_pass("v5_parallax_outro_242.mp4")
         if p_outro:
             l1_splices.append((161.20, 171.70, p_outro))
 
@@ -406,7 +406,7 @@ def run_full_master_l0_l1(
             lv.summary = (
                 "Complete 3:01 v5.0 Hollywood Layer-First L1 Cinema Polish master (0% AI Tex): upgraded intro, "
                 "pixel-locked Matte-Grid 3-panel split, Blender 5.3 3D refractive glass shatter, MediaPipe 3D face-wipe skull, "
-                "& 2.5D parallax starry-sky Outro + @ONLYONETEX."
+                "& Blender Cycles VDB Volumetric Clouds Outro + @ONLYONETEX."
             )
     ladder_svc.save(state)
     return {

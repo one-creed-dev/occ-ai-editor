@@ -125,8 +125,8 @@ scene.render.resolution_percentage = 100
 scene.render.fps = int(round(fps))
 scene.render.use_motion_blur = True
 scene.render.motion_blur_shutter = shutter_blur
-scene.render.image_settings.file_format = "PNG"
-scene.render.image_settings.color_mode = "RGB"
+scene.render.image_settings.file_format = "OPEN_EXR"
+scene.render.image_settings.color_depth = "32"
 
 # Standard 1:1 view transform so raw 4K footage passes through UNGRADED into Layer 3 Colorist Captain!
 scene.view_settings.view_transform = "Standard"
@@ -459,68 +459,64 @@ dnt.links.new(d_em.outputs["Emission"], d_mix.inputs[2])
 dnt.links.new(d_mix.outputs["Shader"], d_out.inputs["Surface"])
 dome_obj.data.materials.append(dome_mat)
 
-# --- 3. TWO DEPTH-SEPARATED 3D PARALLAX DRIFTING CLOUD DECKS (LOW HAZE RIGHT ABOVE TEX + HIGH VEILING CLOUDS!) ---
+# --- 3. TRUE VDB VOLUMETRIC CLOUDS (REPLACING 2D PLANES) ---
+vdb_path = cfg.get("vdb_cloud_path")
 cloud_maps = []
-for deck_idx, (R_c, el_c, scale_n, alpha_c, speed_mult, bright_c) in enumerate([
-    # Deck 0: Low-altitude drifting nocturnal cloud wisps right above Tex (el=20°, R=11m) — real 3D depth parallax right at the bottom of the tilt!
-    (11.0, math.radians(20.0), 3.1, cloud_mist_strength * 0.58, 1.55, 0.20),
-    # Deck 1: High-altitude translucent cloud veil drifting live IN FRONT OF the 3D Moon (el=45°, R=19m)!
-    (19.0, math.radians(45.0), 3.8, cloud_mist_strength * 0.62, 0.95, 0.22),
-]):
-    bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0.0, 0.0, 0.0))
-    c_obj = bpy.context.active_object
-    c_obj.name = f"DriftingCloudDeck_{deck_idx}"
-    c_obj.scale = (R_c * 2.2, R_c * 1.6, 1.0)
-    c_obj.location = (0.0, R_c * math.sin(el_c), -R_c * math.cos(el_c))
-    c_obj.rotation_euler = (el_c, 0.0, 0.0)
-
-    cm = bpy.data.materials.new(f"CloudDeckMat_{deck_idx}")
-    cm.use_nodes = True
-    cnt = cm.node_tree
-    cnt.nodes.clear()
-    co_out = cnt.nodes.new("ShaderNodeOutputMaterial")
-    co_mix = cnt.nodes.new("ShaderNodeMixShader")
-    co_tr = cnt.nodes.new("ShaderNodeBsdfTransparent")
-    co_em = cnt.nodes.new("ShaderNodeEmission")
-    co_em.inputs["Color"].default_value = (bright_c, bright_c, bright_c * 1.04, 1.0)
-    co_em.inputs["Strength"].default_value = 1.0
-
-    co_uv = cnt.nodes.new("ShaderNodeTexCoord")
-    co_map = cnt.nodes.new("ShaderNodeMapping")
-    co_map.inputs["Scale"].default_value = (scale_n, scale_n * 1.4, 1.0)
-    co_noise = cnt.nodes.new("ShaderNodeTexNoise")
-    co_noise.inputs["Detail"].default_value = 3.5
-    co_noise.inputs["Roughness"].default_value = 0.56
-    co_noise.inputs["Distortion"].default_value = 0.30
-    co_ramp = cnt.nodes.new("ShaderNodeValToRGB")
-    co_ramp.color_ramp.elements[0].position = 0.58
-    co_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    co_ramp.color_ramp.elements[1].position = 0.84
-    co_ramp.color_ramp.elements[1].color = (alpha_c, alpha_c, alpha_c, 1.0)
-
-    # Edge feather so cloud deck never has rectangular bounds!
-    co_sep = cnt.nodes.new("ShaderNodeSeparateXYZ")
-    co_eramp = cnt.nodes.new("ShaderNodeValToRGB")
-    co_eramp.color_ramp.elements[0].position = 0.04
-    co_eramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    co_eramp.color_ramp.elements[1].position = 0.35
-    co_eramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-    co_mul = cnt.nodes.new("ShaderNodeMath")
-    co_mul.operation = "MULTIPLY"
-
-    cnt.links.new(co_uv.outputs["UV"], co_map.inputs["Vector"])
-    cnt.links.new(co_map.outputs["Vector"], co_noise.inputs["Vector"])
-    cnt.links.new(co_noise.outputs["Fac"], co_ramp.inputs["Fac"])
-    cnt.links.new(co_uv.outputs["UV"], co_sep.inputs["Vector"])
-    cnt.links.new(co_sep.outputs["Y"], co_eramp.inputs["Fac"])
-    cnt.links.new(co_ramp.outputs["Color"], co_mul.inputs[0])
-    cnt.links.new(co_eramp.outputs["Color"], co_mul.inputs[1])
-    cnt.links.new(co_mul.outputs["Value"], co_mix.inputs["Fac"])
-    cnt.links.new(co_tr.outputs["BSDF"], co_mix.inputs[1])
-    cnt.links.new(co_em.outputs["Emission"], co_mix.inputs[2])
-    cnt.links.new(co_mix.outputs["Shader"], co_out.inputs["Surface"])
-    c_obj.data.materials.append(cm)
-    cloud_maps.append((co_map, speed_mult))
+if vdb_path and os.path.exists(vdb_path):
+    bpy.ops.object.volume_import(filepath=vdb_path)
+    vdb_obj = bpy.context.active_object
+    vdb_obj.name = "VolumetricCloudsVDB"
+    vdb_obj.location = (0.0, 15.0, -8.0)
+    vdb_obj.scale = (10.0, 10.0, 10.0)
+    
+    vdb_mat = bpy.data.materials.new("VDBCloudMat")
+    vdb_mat.use_nodes = True
+    vnt = vdb_mat.node_tree
+    vnt.nodes.clear()
+    v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
+    v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
+    v_prin.inputs["Density"].default_value = cloud_mist_strength * 2.0
+    v_prin.inputs["Anisotropy"].default_value = 0.65
+    v_prin.inputs["Emission Strength"].default_value = 0.02
+    vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
+    vdb_obj.data.materials.append(vdb_mat)
+else:
+    # Procedural 3D Volumetric Clouds using a Mesh Domain
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 18.0, -12.0))
+    vdb_obj = bpy.context.active_object
+    vdb_obj.name = "ProceduralVolumetricClouds"
+    vdb_obj.scale = (40.0, 30.0, 10.0)
+    
+    vdb_mat = bpy.data.materials.new("ProcCloudMat")
+    vdb_mat.use_nodes = True
+    vnt = vdb_mat.node_tree
+    vnt.nodes.clear()
+    v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
+    v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
+    v_prin.inputs["Anisotropy"].default_value = 0.65
+    v_prin.inputs["Emission Color"].default_value = (0.2, 0.22, 0.25, 1.0)
+    v_prin.inputs["Emission Strength"].default_value = 0.05
+    
+    v_tc = vnt.nodes.new("ShaderNodeTexCoord")
+    v_map = vnt.nodes.new("ShaderNodeMapping")
+    v_map.name = "CloudDriftMap"
+    v_noise = vnt.nodes.new("ShaderNodeTexNoise")
+    v_noise.inputs["Scale"].default_value = 1.2
+    v_noise.inputs["Detail"].default_value = 6.0
+    v_noise.inputs["Roughness"].default_value = 0.6
+    v_ramp = vnt.nodes.new("ShaderNodeValToRGB")
+    v_ramp.color_ramp.elements[0].position = 0.45
+    v_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    v_ramp.color_ramp.elements[1].position = 0.65
+    v_ramp.color_ramp.elements[1].color = (cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, 1.0)
+    
+    vnt.links.new(v_tc.outputs["Object"], v_map.inputs["Vector"])
+    vnt.links.new(v_map.outputs["Vector"], v_noise.inputs["Vector"])
+    vnt.links.new(v_noise.outputs["Fac"], v_ramp.inputs["Fac"])
+    vnt.links.new(v_ramp.outputs["Color"], v_prin.inputs["Density"])
+    vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
+    vdb_obj.data.materials.append(vdb_mat)
+    cloud_maps.append((v_map, 1.0))
 
 # --- 4. KEYFRAME AUTHENTIC FLUID-HEAD 3D CAMERA PITCH + LIVE CLOUD DRIFT (REAL CYCLES MOTION BLUR!) ---
 scene.frame_start = 0
@@ -563,7 +559,7 @@ for fi in range(n_frames):
     cam_d.dof.keyframe_insert(data_path="aperture_fstop", frame=fi)
 
     # Mark non-shadow-casting sky/cloud/plate objects so Cycles/EEVEE never wastes shadow rays through transparent clouds!
-    for nm in ("TexLivePlate", "CelestialSkyDome", "LunarAtmosphereHalo", "DriftingCloudDeck_0", "DriftingCloudDeck_1"):
+    for nm in ("TexLivePlate", "CelestialSkyDome", "LunarAtmosphereHalo", "VolumetricCloudsVDB", "ProceduralVolumetricClouds"):
         ob = bpy.data.objects.get(nm)
         if ob is not None:
             try:
@@ -585,18 +581,11 @@ render_list = preview_frames if preview_frames else list(range(0, n_frames, max(
 cull_after_f = int(round((tilt_start_s + tilt_dur_s + 0.8) * fps))
 
 # Keyframe frustum visibility culling for single-pass native GPU animation=True rendering!
-low_deck_obj = bpy.data.objects.get("DriftingCloudDeck_0")
 tex_obj.hide_render = False
 tex_obj.keyframe_insert(data_path="hide_render", frame=0)
 if cull_after_f + 1 < n_frames:
     tex_obj.hide_render = True
     tex_obj.keyframe_insert(data_path="hide_render", frame=cull_after_f + 1)
-if low_deck_obj is not None:
-    low_deck_obj.hide_render = False
-    low_deck_obj.keyframe_insert(data_path="hide_render", frame=0)
-    if cull_after_f + 1 < n_frames:
-        low_deck_obj.hide_render = True
-        low_deck_obj.keyframe_insert(data_path="hide_render", frame=cull_after_f + 1)
 
 if preview_frames or int(cfg.get("frame_step", 1)) > 1:
     # Fast motion pre-viz mode: single persistent GPU context across ~30 sampled frames (~20-35s/pass!)
@@ -611,13 +600,13 @@ if preview_frames or int(cfg.get("frame_step", 1)) > 1:
             if not tex_obj.hide_render and os.path.exists(p_path):
                 img_tex.filepath = p_path
                 img_tex.reload()
-        fname = f"frame_{fi:04d}.png" if preview_frames else f"frame_{out_idx:04d}.png"
+        fname = f"frame_{fi:04d}.exr" if preview_frames else f"frame_{out_idx:04d}.exr"
         scene.render.filepath = os.path.join(out_dir, fname)
         bpy.ops.render.render(write_still=True)
 else:
     # Single-pass native Blender GPU animation=True render (10-20x faster than per-frame write_still loops!)
     start_f = 0
-    while start_f < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{start_f:04d}.png")):
+    while start_f < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{start_f:04d}.exr")):
         start_f += 1
     if start_f < n_frames:
         scene.frame_start = start_f
@@ -653,6 +642,8 @@ def render_blender_3d_sky_tilt(
     scale_wh: tuple[int, int] | None = None,
     max_render_frames: int | None = None,
     frame_step: int = 1,
+    vdb_cloud_path: Path | None = None,
+    exr_out_dir: Path | None = None,
 ) -> Path:
     """Render a TRUE Blender 5.3 Cycles 3D upward camera tilt from untouched 4K footage into a living 3D moonlit sky."""
     blender_bin = _find_blender()
@@ -691,7 +682,7 @@ def render_blender_3d_sky_tilt(
         plate_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         if resume_frames_dir and resume_frames_dir.exists():
-            for existing in resume_frames_dir.glob("frame_*.png"):
+            for existing in resume_frames_dir.glob("frame_*.exr"):
                 shutil.copy2(existing, out_dir / existing.name)
 
         # Write 1-indexed image sequence so Blender Cycles native SEQUENCE texture plays at full GPU speed!
@@ -748,6 +739,7 @@ def render_blender_3d_sky_tilt(
             "use_3d_moon": use_3d_moon,
             "render_engine": render_engine,
             "preview_frames": preview_frames,
+            "vdb_cloud_path": str(vdb_cloud_path) if vdb_cloud_path else None,
         }
         res = subprocess.run(
             [blender_bin, "--background", "--python", str(script_p), "--", json.dumps(cfg)],
@@ -765,21 +757,26 @@ def render_blender_3d_sky_tilt(
             if preview_out_dir:
                 preview_out_dir.mkdir(parents=True, exist_ok=True)
                 for fi in preview_frames:
-                    src = out_dir / f"frame_{fi:04d}.png"
+                    src = out_dir / f"frame_{fi:04d}.exr"
                     if src.exists():
-                        shutil.copy2(src, preview_out_dir / f"frame_{fi:04d}.png")
+                        shutil.copy2(src, preview_out_dir / f"frame_{fi:04d}.exr")
             return output_mp4
 
         eff_fps = fps / max(1, int(frame_step))
         dur_s = n_frames / max(1.0, fps)
         tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_3dsky_noaud.mp4")
+        if exr_out_dir:
+            exr_out_dir.mkdir(parents=True, exist_ok=True)
+            for exr_file in out_dir.glob("frame_*.exr"):
+                shutil.copy2(exr_file, exr_out_dir / exr_file.name)
+
         enc = subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-framerate", f"{eff_fps:.3f}",
                 "-start_number", "0",
-                "-i", str(out_dir / "frame_%04d.png"),
-                "-vf", f"fps={fps:.3f}",
+                "-i", str(out_dir / "frame_%04d.exr"),
+                "-vf", f"fps={fps:.3f},eq=gamma=2.2",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_vid),
             ],

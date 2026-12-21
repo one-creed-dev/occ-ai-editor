@@ -195,7 +195,7 @@ def audit_single_department(
         "- NEVER claim an upgrade (e.g. 3D volumetric clouds, 32-bit EXRs, MFA aligner) is ALREADY built if it is not in your files — flag the current file `needs_upgrade` instead!\n"
         "- TWO-LANE FEEDBACK SEPARATION (CRITICAL!):\n"
         "  * **Lane A (`peer_handoffs_sent`)**: Any technical handoff request meant for ANOTHER Captain (e.g. EXR bit-depth, matte edge handoff, drama_map consumption, audio stems) MUST go here with exact `to_node` — DO NOT bother the Director with technical peer-to-peer requests!\n"
-        "  * **Lane B (`director_feedback`)**: Strictly 1-3 real Director-level decisions for Alex (approving a major upgrade in YOUR own department, architectural policy calls like Main vs Project catalogs, or creative direction clarity).\n\n"
+        "  * **Lane B (`director_feedback`)**: STRICTLY OPTIONAL (`[]` if no real decision is needed!). ONLY emit an item if you genuinely need Alex's approval on a major upgrade, an architectural policy call, or creative direction. NEVER write filler like 'Standing by in case you need me' or 'Confirming adherence' — if you have nothing actionable for the Director, return `director_feedback: []`!\n\n"
         "Write in crisp, direct, honest human language (no corporate fluff, no flattery).\n"
         "Return ONLY valid JSON:\n"
         "{\n"
@@ -531,11 +531,16 @@ def execute_captain_work_orders(
         if c.status == "agreed"
     ) or "(None)"
 
-    # Provide concise previews of owned files (full source if small, header+exports if large)
+    # Provide full owned files (up to 45k chars per file, prioritizing files explicitly mentioned in work orders)
+    wo_blob_low = wo_txt.lower()
+    ordered_owned = sorted(
+        owned_rel.items(),
+        key=lambda kv: (0 if Path(kv[0]).name.lower() in wo_blob_low else 1, kv[0]),
+    )
     files_ctx_parts: list[str] = []
-    for rel_s, fp in list(owned_rel.items())[:5]:
+    for rel_s, fp in ordered_owned[:5]:
         txt = fp.read_text(encoding="utf-8", errors="ignore")
-        files_ctx_parts.append(f"### FILE: `{rel_s}` ({len(txt.splitlines())} lines)\n```python\n{txt[:9000]}\n```")
+        files_ctx_parts.append(f"### FILE: `{rel_s}` ({len(txt.splitlines())} lines)\n```python\n{txt[:45000]}\n```")
     files_ctx = "\n\n".join(files_ctx_parts)
 
     prompt = (
@@ -615,10 +620,62 @@ def execute_captain_work_orders(
     store.save(prof)
     return {
         "node_id": node_id,
+        "captain_title": prof.captain_title,
         "executed": completed_n,
         "applied_edits": applied_edits,
         "rejected_edits": rejected_edits,
         "profile": prof.model_dump(mode="json"),
+    }
+
+
+def execute_all_approved_work_orders(
+    *,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """Execute ALL Director-approved Work Orders across every Captain in parallel."""
+    store = DepartmentProfileStore(settings, storage)
+    targets = [
+        p.node_id
+        for p in store.load_all()
+        if any(it.status == "approved" for it in p.director_feedback)
+    ]
+    if not targets:
+        return {"total_executed": 0, "captains_run": 0, "results": []}
+
+    results: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            pool.submit(
+                execute_captain_work_orders,
+                node_id=nid,
+                settings=settings,
+                storage=storage,
+                gemini=gemini,
+            ): nid
+            for nid in targets
+        }
+        for fut in as_completed(futs):
+            nid = futs[fut]
+            try:
+                r = fut.result()
+                results.append(r)
+                print(
+                    f"  [WORK ORDERS DONE] {r.get('captain_title', nid)}: completed={r['executed']} "
+                    f"applied_edits={r['applied_edits']} rejected_edits={r['rejected_edits']}",
+                    flush=True,
+                )
+            except Exception as exc:
+                errors[nid] = str(exc)
+                print(f"  [WORK ORDERS ERROR] {nid}: {exc}", flush=True)
+
+    return {
+        "total_executed": sum(int(r.get("executed", 0)) for r in results),
+        "captains_run": len(results),
+        "errors": errors,
+        "results": results,
     }
 
 

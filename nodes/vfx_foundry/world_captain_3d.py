@@ -551,6 +551,7 @@ def run_3d_world_captain_layer2(
         use_3d_moon=bool(best_params.get("use_3d_moon", False)),
         render_engine="CYCLES",
         custom_script_source=best_script,
+        exr_out_dir=work_dir / "final_exrs",
     )
     print(f"  [3D World Captain Final HD Render DONE in {time.time()-t_hd:.1f}s] -> {final_mp4}", flush=True)
 

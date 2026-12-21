@@ -187,7 +187,8 @@ def run_thinking_colorist_captain_layer3(
             "Your #1 job is making EVERY shot, B-roll, 3D sky, and VFX pass look like it was shot on the EXACT SAME "
             "35mm film roll inside the EXACT SAME lit world as its incoming and outgoing shots. "
             "Never allow a washed-out grey night sky next to a pure obsidian #000000 performance void; "
-            "anchor shadow floors and shadow density coherently across cuts while keeping key highlights luminous."
+            "anchor shadow floors and shadow density coherently across cuts while keeping key highlights luminous. "
+            "MANDATE: All sky/atmospheric plates must be delivered to Layer 3 as 32-bit linear EXRs to prevent DI blowouts, strictly avoiding compressed AI video outputs."
         ),
         param_schema_doc=COLORIST_PARAM_SCHEMA_DOC,
         settings=settings,

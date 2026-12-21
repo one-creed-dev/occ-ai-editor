@@ -2565,6 +2565,19 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/studio/work-orders/execute-all")
+    def execute_all_studio_work_orders() -> dict[str, Any]:
+        """Execute ALL Director-Approved Work Orders across every Captain in one click."""
+        from core.department_audit import execute_all_approved_work_orders
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        return execute_all_approved_work_orders(
+            settings=cfg,
+            storage=orch.storage,
+            gemini=GeminiRouter(cfg),
+        )
+
     @app.post("/api/projects/{project_id}/lineage/{shot_id}/select-pass")
     def select_lineage_pass(project_id: str, shot_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Allow the Director to promote ANY non-trash kept contender pass as the active pass for a shot."""

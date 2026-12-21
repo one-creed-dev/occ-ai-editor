@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import uuid
 from collections import defaultdict
@@ -69,7 +70,7 @@ def deduplicate_gcs_videos(
     project_id: str,
     bucket_name: str,
     prefix: str = "archive/tex_drive/",
-    exclude_folders: tuple[str, ...] = ("AP",),
+    exclude_folders: tuple[str, ...] = ("AP", "little_history_reel_3", "3d_renders", "vfx", "intermediate_renders"),
 ) -> tuple[list[GCSArchiveClipEntry], int]:
     """Scan GCS object metadata (ZERO downloading!) and deduplicate identical videos by CRC32C + size.
 
@@ -377,6 +378,7 @@ class CatalogManagerAgent:
         )
         self.gemini = gemini or GeminiRouter(settings)
         self._song_wavs_cache: list[tuple[Any, np.ndarray]] | None = None
+        self.catalog_bucket = os.environ.get("OCC_CATALOG_BUCKET", self.settings.bucket_proxies)
 
     def _load_all_song_masters(self, work_dir: Path) -> list[tuple[Any, np.ndarray]]:
         """Materialize all Stage 1 song masters once per worker process for fast multi-song sync."""

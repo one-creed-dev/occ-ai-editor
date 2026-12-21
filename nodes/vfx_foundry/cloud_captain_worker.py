@@ -121,7 +121,9 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         work_dir=work / "film_context",
         lyric_context=lyric_context,
         creative_intent=director_brief,
+        timeline=tl_native,
     )
+    print(f"[Cloud GPU Captain Worker] Musical context: bpm={film_ctx.bpm} beats={film_ctx.beat_timestamps_rel_s[:10]} lyrics={len(film_ctx.lyric_phrase_cues)}", flush=True)
 
     # Carry the 3D World Captain's winning script & params cumulatively across outer L5 critic passes (ZERO amnesia!)
     outer_state: dict[str, Any] = {"script": None, "params": None, "history": []}
@@ -212,6 +214,8 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         "final_score": run.final_score,
         "score_trajectory": run.score_trajectory,
         "plateau_reason": run.plateau_reason,
+        "bpm": film_ctx.bpm,
+        "beat_timestamps_rel_s": film_ctx.beat_timestamps_rel_s[:24],
         "incoming_stats": film_ctx.incoming_stats,
         "outro_frame0_stats": f0_stats,
         "outro_frame12_stats": f12_stats,

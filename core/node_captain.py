@@ -70,6 +70,9 @@ class FilmContextPack:
     outgoing_stats: dict[str, float] = field(default_factory=dict)
     lyric_context: str = ""
     creative_intent: str = ""
+    bpm: float = 0.0
+    beat_timestamps_rel_s: list[float] = field(default_factory=list)
+    lyric_phrase_cues: list[dict[str, Any]] = field(default_factory=list)
 
 
 def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
@@ -92,6 +95,61 @@ def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
     }
 
 
+def extract_window_musical_beats(
+    audio_source_mp4: Path | None,
+    window_start_s: float,
+    window_end_s: float,
+) -> tuple[float, list[float]]:
+    """Lightweight scipy/ffmpeg beat & tempo extractor so EVERY Captain knows exact musical bar/beat timing."""
+    import subprocess
+    import tempfile
+
+    if not audio_source_mp4 or not audio_source_mp4.exists():
+        return 0.0, []
+    dur_s = max(1.0, window_end_s - window_start_s)
+    try:
+        from scipy.io import wavfile
+        from scipy.signal import find_peaks
+
+        with tempfile.TemporaryDirectory(prefix="occ_beats_") as td:
+            wav_p = Path(td) / "win.wav"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{max(0.0, window_start_s):.3f}", "-t", f"{dur_s:.3f}",
+                    "-i", str(audio_source_mp4),
+                    "-ac", "1", "-ar", "16000", "-vn", str(wav_p),
+                ],
+                check=True,
+            )
+            sr, wav = wavfile.read(str(wav_p))
+            x = wav.astype(np.float32)
+            if x.ndim > 1:
+                x = x.mean(axis=1)
+            if x.size < sr:
+                return 0.0, []
+            x = x / (np.max(np.abs(x)) + 1e-6)
+            # Short-time energy onset flux @ 50Hz (20ms hops)
+            hop = max(1, sr // 50)
+            n_frames = len(x) // hop
+            rms = np.sqrt(np.mean(x[: n_frames * hop].reshape(n_frames, hop) ** 2, axis=1))
+            flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+            # Estimate BPM via autocorrelation of onset flux in [65..165] BPM range
+            min_lag = int(round(50.0 * 60.0 / 165.0))
+            max_lag = min(len(flux) - 1, int(round(50.0 * 60.0 / 65.0)))
+            bpm = 0.0
+            if max_lag > min_lag + 2:
+                ac = np.correlate(flux - flux.mean(), flux - flux.mean(), mode="full")[len(flux) - 1 :]
+                best_lag = int(np.argmax(ac[min_lag:max_lag]) + min_lag)
+                bpm = round(60.0 / max(0.05, best_lag / 50.0), 1)
+            min_dist = max(12, int(round(50.0 * 60.0 / max(70.0, bpm or 120.0) * 0.75)))
+            peaks, _ = find_peaks(flux, distance=min_dist, prominence=float(np.percentile(flux, 75)) * 0.6)
+            beats = [round(float(p) / 50.0, 2) for p in peaks[:40]]
+            return bpm, beats
+    except Exception:
+        return 0.0, []
+
+
 def build_film_context_pack(
     *,
     project_id: str,
@@ -103,6 +161,7 @@ def build_film_context_pack(
     work_dir: Path,
     lyric_context: str = "",
     creative_intent: str = "",
+    timeline: Any | None = None,
 ) -> FilmContextPack:
     """Extract a Film-Wide Palette Strip (8 keyframes spanning the whole film) + exact Incoming/Outgoing neighbor frames."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -116,6 +175,24 @@ def build_film_context_pack(
         lyric_context=lyric_context,
         creative_intent=creative_intent,
     )
+    # Populate exact musical beat grid & lyric phrase cues so EVERY Captain can pace moves in rhythm with the track!
+    bpm, rel_beats = extract_window_musical_beats(master_reference_mp4, window_start_s, window_end_s)
+    pack.bpm = bpm
+    pack.beat_timestamps_rel_s = rel_beats
+    if timeline is not None and hasattr(timeline, "titles"):
+        cues = []
+        for t in timeline.titles:
+            t0_s = float(getattr(t, "timeline_start_ms", 0)) / 1000.0
+            t1_s = float(getattr(t, "timeline_end_ms", 0)) / 1000.0
+            if t1_s >= window_start_s - 0.5 and t0_s <= window_end_s + 0.5:
+                cues.append({
+                    "abs_start_s": round(t0_s, 2),
+                    "abs_end_s": round(t1_s, 2),
+                    "rel_start_s": round(t0_s - window_start_s, 2),
+                    "rel_end_s": round(t1_s - window_start_s, 2),
+                    "text": str(getattr(t, "text", "")),
+                })
+        pack.lyric_phrase_cues = cues[:20]
     if not master_reference_mp4 or not master_reference_mp4.exists():
         return pack
 

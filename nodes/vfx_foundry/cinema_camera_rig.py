@@ -375,7 +375,16 @@ d_tex = dnt.nodes.new("ShaderNodeTexImage")
 d_tex.extension = "EXTEND"
 img_sky = bpy.data.images.load(sky_tex_path)
 img_sky.colorspace_settings.name = "sRGB"
-d_tex.image = img_sky
+if str(sky_tex_path).lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
+    img_sky.source = "MOVIE"
+    d_tex.image = img_sky
+    d_tex.image_user.frame_duration = max(1, int(img_sky.frame_duration or n_frames))
+    d_tex.image_user.frame_start = 1
+    d_tex.image_user.frame_offset = 0
+    d_tex.image_user.use_cyclic = True
+    d_tex.image_user.use_auto_refresh = True
+else:
+    d_tex.image = img_sky
 
 # Luminance-coupled cloud opacity + gentle bottom-edge fade (v=0.0..0.16) so:
 # - Deep #000000 sky breaks are optically transparent (revealing the real 3D Cratered Moon behind!),

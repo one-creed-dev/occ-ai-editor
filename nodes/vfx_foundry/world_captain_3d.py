@@ -37,22 +37,23 @@ from core.node_captain import (
     measure_frame_tonal_stats,
 )
 from core.storage import StorageBackend
+from core.tool_forge_agent import CapabilityGapRequest, ToolForgeAgent
 from nodes.vfx_foundry.cinema_camera_rig import (
     _blender_3d_sky_tilt_script,
     render_blender_3d_sky_tilt,
 )
 
 WORLD_CAPTAIN_PARAM_SCHEMA = """
-- sky_plate_key (str): Key from AVAILABLE SKY PLATES to map onto the 3D celestial sky dome.
-- tilt_start_s (float, 0.05 to 1.20): Seconds after window start when the upward camera move begins.
-- tilt_dur_s (float, 0.55 to 3.20): Duration of the upward camera tilt/whip (shorter 0.7-1.3s feels snappier and avoids lingering on a flat card; longer 2.0-2.6s is a slower crane lift).
+- sky_plate_key (str): Key from AVAILABLE SKY PLATES (image OR animated .mp4 video — including any new asset produced by a forged tool!) to map onto the 3D celestial sky dome.
+- tilt_start_s (float, 0.05 to 2.50): Seconds after window start when the upward camera move begins (align with musical beat/lyric cues!).
+- tilt_dur_s (float, 0.55 to 10.00): Duration of the upward camera tilt/pan in seconds (longer 3.0-7.0s produces a slow, calm, meditative rise in time with 1-2 musical bars; shorter 0.8-1.5s is a fast whip).
 - pitch_target_deg (float, 32.0 to 52.0): Final upward camera elevation angle in degrees.
-- drift_pitch_deg (float, 1.5 to 7.0): Gentle residual upward drift after arrival on the sky.
-- cloud_drift_speed (float, 0.08 to 0.35): Lateral parallax drift speed of the 3D volumetric cloud decks.
+- drift_pitch_deg (float, 0.5 to 7.0): Gentle residual upward drift after arrival on the sky.
+- cloud_drift_speed (float, 0.00 to 0.35): Lateral parallax drift speed of procedural 3D cloud decks (use 0.02-0.08 for calm understated skies or 0.0 when using a living animated sky video!).
 - sky_gain (float, 0.30 to 1.15): Emission exposure of the 3D celestial sky dome (match the raw camera plate's nocturnal exposure envelope so Layer 3 DI doesn't crush talent!).
-- cloud_mist_strength (float, 0.05 to 0.45): Opacity/presence of the parallax drifting 3D cloud decks.
-- shutter_blur (float, 0.25 to 0.85): Physical Cycles motion-blur shutter (0.55-0.75 sells fast whip-tilts organically!).
-- use_3d_moon (bool): True to render the physical 3D Blender Moon sphere behind translucent clouds; False to use the chosen sky plate's own sky/moon directly without adding a CG sphere.
+- cloud_mist_strength (float, 0.00 to 0.45): Opacity/presence of procedural 3D cloud decks (use 0.00-0.08 when using an already-living animated sky video so procedural noise doesn't look fake!).
+- shutter_blur (float, 0.15 to 0.85): Physical Cycles motion-blur shutter (0.35-0.50 is classic 180-degree cinema shutter).
+- use_3d_moon (bool): True to render the physical 3D Blender Moon sphere; False to let the sky plate/video stand cleanly on its own.
 """
 
 
@@ -164,6 +165,73 @@ def run_3d_world_captain_layer2(
     default_plate_key = plate_keys[0]
     asset_sheet = _build_asset_catalog_sheet(available_sky_plates, work_dir / "available_sky_plates_sheet.jpg")
 
+    tool_forge = ToolForgeAgent(settings=settings, storage=storage, gemini=gemini, max_forges_per_session=2)
+    forged_events: list[dict[str, Any]] = []
+    tool_ctx: dict[str, Any] = {
+        "settings": settings,
+        "storage": storage,
+        "project_id": context.project_id,
+        "shot_id": context.shot_id,
+        "window_start_s": context.window_start_s,
+        "window_end_s": context.window_end_s,
+        "bpm": context.bpm,
+        "beat_timestamps_rel_s": context.beat_timestamps_rel_s,
+        "lyric_phrase_cues": context.lyric_phrase_cues,
+    }
+
+    def _handle_captain_tool_actions(decision_obj: dict[str, Any], phase_tag: str) -> None:
+        nonlocal plate_keys
+        # 1. Autonomous Capability-Gap Escalation -> Internal ToolForgeAgent builds, verifies & registers the tool!
+        gap_raw = decision_obj.get("capability_gap")
+        if isinstance(gap_raw, dict) and gap_raw.get("needed"):
+            req = CapabilityGapRequest(
+                node_id="3d_set_world",
+                desired_tool_name=str(gap_raw.get("desired_tool_name") or gap_raw.get("tool_name") or "custom_world_tool"),
+                problem_statement=str(gap_raw.get("problem_statement") or ""),
+                why_current_tools_failed=str(gap_raw.get("why_current_tools_failed") or ""),
+                desired_input_schema=str(gap_raw.get("desired_input_schema") or ""),
+                desired_output_description=str(gap_raw.get("desired_output_description") or ""),
+            )
+            print(f"  [3D World Captain -> ToolForge Escalation ({phase_tag})] tool=`{req.desired_tool_name}` | {req.problem_statement[:150]}", flush=True)
+            forged = tool_forge.forge_and_verify_tool(req)
+            if forged is not None:
+                forged_events.append({"phase": phase_tag, "action": "forged", "tool_name": forged.tool_name, "description": forged.description})
+                # If the Captain also provided initial invocation params right away, run the newly forged tool immediately!
+                init_inv = gap_raw.get("initial_invoke_params")
+                if isinstance(init_inv, dict):
+                    decision_obj.setdefault("invoke_forged_tool", {"tool_name": forged.tool_name, "params": init_inv})
+
+        # 2. Invoke any verified tool from the dynamic toolbelt
+        inv_raw = decision_obj.get("invoke_forged_tool")
+        if isinstance(inv_raw, dict) and inv_raw.get("tool_name"):
+            tname = str(inv_raw["tool_name"])
+            tparams = inv_raw.get("params") if isinstance(inv_raw.get("params"), dict) else {}
+            print(f"  [3D World Captain Invoking Forged Tool ({phase_tag})] `{tname}` params={json.dumps(tparams)[:160]}", flush=True)
+            res = tool_forge.invoke_forged_tool(
+                node_id="3d_set_world",
+                tool_name=tname,
+                params=tparams,
+                work_dir=work_dir / f"tool_exec_{phase_tag}",
+                context=tool_ctx,
+            )
+            forged_events.append({"phase": phase_tag, "action": "invoked", "tool_name": tname, "status": res.get("status"), "notes": str(res.get("notes", ""))[:180], "output_path": str(res.get("output_path", ""))})
+            out_p = Path(str(res.get("output_path") or ""))
+            if res.get("status") == "ok" and out_p.exists():
+                akey = str(res.get("asset_key") or f"forged_{tname}_{phase_tag}")
+                available_sky_plates[akey] = out_p
+                plate_keys = [k for k, p in available_sky_plates.items() if p.exists()]
+                cur_params["sky_plate_key"] = akey
+                print(f"    -> Forged tool produced live asset `{akey}` -> {out_p} (auto-loaded into Captain's sky shelf!)", flush=True)
+            else:
+                print(f"    -> Forged tool `{tname}` returned: {res}", flush=True)
+
+    musical_context_block = (
+        f"MUSICAL TIMING CONTEXT (sync_audio):\n"
+        f"  - Estimated BPM: {context.bpm or 'unknown'}\n"
+        f"  - Relative Beat Timestamps (seconds from window start): {context.beat_timestamps_rel_s[:24]}\n"
+        f"  - Lyric Phrase Cues (rel_start_s -> rel_end_s): {json.dumps(context.lyric_phrase_cues[:12])}\n"
+    )
+
     cur_script = seed_script_source or _blender_3d_sky_tilt_script()
     cur_params: dict[str, Any] = {
         "sky_plate_key": default_plate_key,
@@ -202,17 +270,29 @@ def run_3d_world_captain_layer2(
             f"DIRECTOR BRIEF (YOUR PRIMARY MISSION — SOLVE EVERY POINT HONESTLY!):\n{director_brief}\n"
             f"{l5_block}\n"
             f"LYRIC / BEAT CUE: {context.lyric_context}\n"
+            f"{musical_context_block}"
             f"INCOMING NEIGHBOR SCOPES: {json.dumps(context.incoming_stats)}\n\n"
             f"{brain_brief}\n\n"
-            f"AVAILABLE SKY PLATES (shown in the Asset Sheet image): {plate_keys}\n"
+            f"{tool_forge.describe_toolbelt('3d_set_world')}\n\n"
+            f"AVAILABLE SKY PLATES (currently on shelf — notice if these are static JPEGs or overly dramatic!): {plate_keys}\n"
             f"RIG PARAMETERS YOU CONTROL:\n{WORLD_CAPTAIN_PARAM_SCHEMA}\n"
             f"STARTING DEFAULTS: {json.dumps(cur_params)}\n\n"
-            f"CURRENT BLENDER PYTHON SCENE SCRIPT SOURCE (YOU OWN THIS — INSPECT IT FOR BUGS LIKE TOP-EDGE FADES OVER TALENT FOREHEADS, DEAD-BLACK GAPS, OR BAD EASING AND FIX THEM WITH `script_edits`!):\n"
+            f"SELF-UPGRADING CAPABILITY ESCALATION:\n"
+            "If you diagnose that your current built-in tools or static image plates CANNOT genuinely deliver what the Director "
+            "or Layer 5 Critic needs (for instance, if every plate on your shelf is an overly dramatic static JPEG and you need a "
+            "reusable tool to generate/loop a calm, subtle, realistic living midnight night sky .mp4 — 0% AI on humans!), "
+            "DO NOT SETTLE! Escalate a `capability_gap` object with `needed: true` and `initial_invoke_params` so the internal "
+            "`ToolForgeAgent` builds, verifies, and runs the new tool for you right now!\n\n"
+            f"CURRENT BLENDER PYTHON SCENE SCRIPT SOURCE (YOU OWN THIS — INSPECT IT AND FIX ANY ISSUES WITH `script_edits`!):\n"
             f"```python\n{cur_script}\n```\n\n"
-            "Inspect the images and the Blender Python script carefully. Choose your exact `params` AND any exact "
-            "`script_edits` (`[{\"find\": \"exact substring\", \"replace\": \"replacement\"}]`) to fix every issue in the Director Brief.\n"
+            "Inspect the images, musical beat timings, and the Blender Python script carefully. Choose your exact `params`, any "
+            "`script_edits`, AND optionally `capability_gap` / `invoke_forged_tool`.\n"
             "Return ONLY valid JSON:\n"
-            '{"rationale": "...", "root_causes_found": ["..."], "params": { ... }, "script_edits": [{"find": "...", "replace": "..."}]}'
+            '{"rationale": "...", "root_causes_found": ["..."], "params": { ... }, '
+            '"script_edits": [{"find": "...", "replace": "..."}], '
+            '"capability_gap": {"needed": false, "desired_tool_name": "", "problem_statement": "", '
+            '"why_current_tools_failed": "", "desired_input_schema": "", "desired_output_description": "", "initial_invoke_params": {}}, '
+            '"invoke_forged_tool": {"tool_name": "", "params": {}}}'
         )
         try:
             raw_plan = gemini.generate_with_media(
@@ -225,6 +305,7 @@ def run_3d_world_captain_layer2(
             if isinstance(pdata.get("params"), dict):
                 cur_params.update(pdata["params"])
             cur_script, edit_notes = apply_sandboxed_script_edits(cur_script, pdata.get("script_edits"))
+            _handle_captain_tool_actions(pdata, "init_plan")
             print(
                 f"  [3D World Captain Initial Plan] sky={cur_params.get('sky_plate_key')} "
                 f"3d_moon={cur_params.get('use_3d_moon')} tilt={cur_params.get('tilt_start_s')}s+{cur_params.get('tilt_dur_s')}s "
@@ -338,6 +419,8 @@ def run_3d_world_captain_layer2(
                 f"You are the **3D World & Cinema Camera Captain** (`3d_set_world`) watching your OWN Pre-Viz #{p_idx} `.mp4` VIDEO "
                 f"(which begins with 1.5s of INCOMING PRE-CUT footage and cuts straight into your 3D shot).\n"
                 f"DIRECTOR BRIEF:\n{director_brief}\n\n"
+                f"{musical_context_block}\n"
+                f"{tool_forge.describe_toolbelt('3d_set_world')}\n\n"
                 f"CURRENT PARAMS (Pre-Viz #{p_idx}): {json.dumps(cur_params)}\n"
                 f"ENTRY FRAME-0 SCOPES: {json.dumps(measure_frame_tonal_stats(pv_frames[0]) if pv_frames else {})}\n"
                 f"INCOMING SCOPES: {json.dumps(context.incoming_stats)}\n"
@@ -355,7 +438,9 @@ def run_3d_world_captain_layer2(
                 "Otherwise set approved=false and return concrete `next_params` AND/OR `script_edits` (`[{\"find\": \"...\", \"replace\": \"...\"}]`) against your current Blender script!\n"
                 "Return ONLY valid JSON:\n"
                 '{"approved": false, "self_score": 6.5, "defects_spotted": ["..."], "verdict": "...", '
-                '"next_params": { ... }, "script_edits": [{"find": "...", "replace": "..."}], "generalizable_lesson": "..."}'
+                '"next_params": { ... }, "script_edits": [{"find": "...", "replace": "..."}], '
+                '"capability_gap": {"needed": false, "desired_tool_name": "", "problem_statement": "", "why_current_tools_failed": "", "initial_invoke_params": {}}, '
+                '"invoke_forged_tool": {"tool_name": "", "params": {}}, "generalizable_lesson": "..."}'
             )
             try:
                 raw_aud = gemini.generate_with_media(
@@ -373,6 +458,10 @@ def run_3d_world_captain_layer2(
                     next_params.update(ad["next_params"])
                 if isinstance(ad.get("script_edits"), list):
                     next_edits = ad["script_edits"]
+                if not approved:
+                    _handle_captain_tool_actions(ad, f"previz_p{p_idx}")
+                    if cur_params.get("sky_plate_key") in available_sky_plates and cur_params.get("sky_plate_key") != plate_k:
+                        next_params["sky_plate_key"] = cur_params["sky_plate_key"]
             except Exception as exc:
                 sc = 5.0
                 approved = False
@@ -464,5 +553,6 @@ def run_3d_world_captain_layer2(
         "captain_params": best_params,
         "winning_script_path": str(final_script_path),
         "generalizable_lesson": best_lesson,
+        "forged_tool_events": forged_events,
     }
     return final_frames, metrics, history, final_mp4

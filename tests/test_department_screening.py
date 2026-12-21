@@ -217,6 +217,60 @@ def test_world_captain_sandboxed_script_edits_and_review_mp4(tmp_path):
     assert out_mp4 is not None and out_mp4.exists() and out_mp4.stat().st_size > 1024
 
 
+def test_tool_forge_agent_autonomously_forges_verifies_and_invokes_tool(tmp_path):
+    """ToolForgeAgent must validate AST/safety, smoke-test, register, and invoke a newly forged node tool."""
+    import json
+
+    from core.config import OCCSettings
+    from core.storage import LocalStorageBackend
+    from core.tool_forge_agent import CapabilityGapRequest, ToolForgeAgent
+
+    class _MockForgeGemini:
+        def generate_with_media(self, *, prompt: str, media_paths=None, tier="pro", temperature=0.2):
+            code = (
+                "from pathlib import Path\n"
+                "def run(params, work_dir, context):\n"
+                "    out = Path(work_dir) / 'hello.txt'\n"
+                "    out.write_text(str(params.get('msg', 'ok')), encoding='utf-8')\n"
+                "    return {'status': 'ok', 'output_path': str(out), 'asset_kind': 'data', 'asset_key': 'test_asset', 'notes': 'forged!'}\n"
+            )
+            return json.dumps({
+                "description": "Writes a test asset cleanly.",
+                "input_schema": "msg: str",
+                "python_code": code,
+            })
+
+    s = OCCSettings(workspace_dir=tmp_path / "ws", offline_no_llm=False)
+    st = LocalStorageBackend(tmp_path / "store")
+    forge = ToolForgeAgent(
+        settings=s, storage=st, gemini=_MockForgeGemini(), forge_root=tmp_path / "forged",  # type: ignore[arg-type]
+    )
+    # 1. Verify security guardrail rejects dangerous code
+    ok_bad, msg_bad = forge.validate_forged_code("import os\n# rm -rf /", tmp_path / "bad.py")
+    assert not ok_bad and "guardrail" in msg_bad.lower()
+
+    # 2. Verify full autonomous forge -> register -> invoke loop
+    gap = CapabilityGapRequest(
+        node_id="3d_set_world",
+        desired_tool_name="Calm Sky Generator",
+        problem_statement="Need calm animated sky tool.",
+    )
+    spec = forge.forge_and_verify_tool(gap)
+    assert spec is not None and spec.verified and spec.tool_name == "calm_sky_generator"
+    assert "calm_sky_generator" in forge.describe_toolbelt("3d_set_world")
+
+    res = forge.invoke_forged_tool(
+        node_id="3d_set_world",
+        tool_name="calm_sky_generator",
+        params={"msg": "midnight_calm"},
+        work_dir=tmp_path / "run_out",
+        context={},
+    )
+    assert res["status"] == "ok"
+    assert (tmp_path / "run_out" / "forged_calm_sky_generator" / "hello.txt").read_text() == "midnight_calm"
+
+
+
 
 
 

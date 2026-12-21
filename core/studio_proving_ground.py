@@ -250,6 +250,8 @@ def run_studio_proving_ground(
     sample_frame_p = work / "tex_sample_frame.jpg"
     sample_audio_p = work / "song_10s.wav"
     sample_video_p: Path | None = None
+    sample_perf_video_p: Path | None = None
+    blazeface_model_p: Path | None = None
     try:
         raw_k = "creative_edit/little_history_reel_3/lineage/proof_242_outro_sky/stage1_raw.mp4"
         if st.exists(s.bucket_proxies, raw_k):
@@ -258,6 +260,9 @@ def run_studio_proving_ground(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(sample_video_p), "-vframes", "1", str(sample_frame_p)],
                 check=True,
             )
+        perf_k = "creative_edit/little_history_reel_3/lineage/proof_110_bullet_shatter/stage1_raw.mp4"
+        if st.exists(s.bucket_proxies, perf_k):
+            sample_perf_video_p = st.materialize_uri(st.uri_for(s.bucket_proxies, perf_k), cache)
         master_k = "creative_edit/little_history_reel_3/lineage/full_301_master/full_301_layer4_final_master.mp4"
         if st.exists(s.bucket_proxies, master_k):
             master_loc = st.materialize_uri(st.uri_for(s.bucket_proxies, master_k), cache)
@@ -265,12 +270,24 @@ def run_studio_proving_ground(
                 ["ffmpeg", "-y", "-v", "error", "-ss", "20", "-t", "10", "-i", str(master_loc), "-vn", "-ar", "44100", "-ac", "2", str(sample_audio_p)],
                 check=True,
             )
+        # Ensure MediaPipe BlazeFace Tasks model is cached in GCS Workshop Vault
+        bf_key = f"{WORKSHOP_PREFIX}/models/blaze_face_short_range.tflite"
+        if not st.exists(s.bucket_proxies, bf_key):
+            lp_bf = _download_file(
+                "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+                work / "blaze_face_short_range.tflite",
+                timeout=60,
+            )
+            st.upload_file(lp_bf, s.bucket_proxies, bf_key)
+        blazeface_model_p = st.materialize_uri(st.uri_for(s.bucket_proxies, bf_key), cache)
     except Exception as exc:
         print(f"  [PROVING GROUND WARN] sample media prep: {exc}", flush=True)
 
     workshop_assets["sample_frame"] = sample_frame_p
     workshop_assets["sample_video"] = sample_video_p
+    workshop_assets["sample_performance_video"] = sample_perf_video_p or sample_video_p
     workshop_assets["sample_audio"] = sample_audio_p
+    workshop_assets["blazeface_model"] = blazeface_model_p
 
     active_suite = suite or CHALLENGE_SUITE_1
     only_failed = os.environ.get("OCC_PROVING_ONLY_FAILED", "").strip().lower() in ("1", "true", "yes")

@@ -10,6 +10,60 @@ import cv2
 import numpy as np
 
 
+def _extract_blender_script(raw) -> tuple[str, str]:
+    import ast
+    import json
+    import re
+    script = ""
+    notes = "Generated Blender script via Gemini, executed headless with Cycles OPTIX."
+    
+    raw_str = ""
+    if isinstance(raw, dict):
+        if "script" in raw or "code" in raw or "python" in raw:
+            script = raw.get("script") or raw.get("code") or raw.get("python") or ""
+            script = str(script) if script else ""
+            notes = str(raw.get("notes", notes))
+        try:
+            raw_str = raw.get("text", "") or json.dumps(raw)
+        except Exception:
+            raw_str = str(raw)
+    else:
+        raw_str = str(raw).strip()
+        
+    if not script:
+        try:
+            json_str = raw_str
+            match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', raw_str, re.DOTALL)
+            if match:
+                json_str = match.group(1)
+            else:
+                match = re.search(r'(\{.*\})', raw_str, re.DOTALL)
+                if match:
+                    json_str = match.group(1)
+            data = json.loads(json_str)
+            script = data.get("script") or data.get("code") or data.get("python") or ""
+            script = str(script) if script else ""
+            if data.get("notes"):
+                notes = str(data.get("notes"))
+        except Exception:
+            pass
+            
+    if not script:
+        match = re.search(r'```(?:python)?\s*([\s\S]*?)```', raw_str)
+        if match:
+            script = match.group(1).strip()
+        else:
+            script = raw_str.strip()
+            
+    try:
+        ast.parse(script)
+        if "bpy.ops.render.render" not in script:
+            script = ""
+    except Exception:
+        script = ""
+        
+    return script, notes
+
 def _is_image_black_or_broken(img_path: Path) -> bool:
     if not img_path.exists():
         return True
@@ -65,10 +119,11 @@ Requirements:
   HDRIs: {json.dumps(hdris, indent=2)}
   PBR Materials: {json.dumps(pbrs, indent=2)}
 - Ensure the script is robust and handles missing paths gracefully.
-- Output ONLY valid Python code.
+- Output ONLY valid JSON in this exact format: {{"script": "<complete Blender 4.3.2 Python script>", "notes": "<1-sentence description of the 3D scene you built>"}}
 """
 
     script_content = ""
+    captain_notes = "Generated Blender script via Gemini, executed headless with Cycles OPTIX."
     if gemini:
         try:
             if hasattr(gemini, "generate_with_media"):
@@ -77,13 +132,7 @@ Requirements:
                 resp = gemini.generate_content(prompt)
             else:
                 resp = ""
-            import re
-            raw = resp.get("text", "") if isinstance(resp, dict) else str(resp).strip()
-            match = re.search(r'```(?:python)?\s*([\s\S]*?)```', raw)
-            if match:
-                script_content = match.group(1).strip()
-            else:
-                script_content = raw.strip()
+            script_content, captain_notes = _extract_blender_script(resp)
         except Exception as e:
             script_content = f"# Gemini failed: {e}"
     
@@ -165,7 +214,7 @@ Here was the exact broken code you generated:
 ```
 
 Please fix the script to ensure it renders correctly to sys.argv[-1].
-Output ONLY valid Python code.
+Output ONLY valid JSON in this exact format: {{"script": "<complete Blender 4.3.2 Python script>", "notes": "<1-sentence description of the 3D scene you built>"}}
 """
         media_paths = []
         if out_img.exists():
@@ -179,16 +228,11 @@ Output ONLY valid Python code.
             else:
                 resp = ""
                 
-            import re
-            raw = resp.get("text", "") if isinstance(resp, dict) else str(resp).strip()
-            match = re.search(r'```(?:python)?\s*([\s\S]*?)```', raw)
-            if match:
-                new_script = match.group(1).strip()
-            else:
-                new_script = raw.strip()
+            new_script, new_notes = _extract_blender_script(resp)
                 
             if "import bpy" in new_script:
                 script_content = new_script
+                captain_notes = new_notes
                 res, duration = run_blender(script_content)
         except Exception:
             pass
@@ -206,6 +250,6 @@ Output ONLY valid Python code.
     
     return {
         "proof_image": str(out_img) if out_img.exists() else "",
-        "captain_notes": "Generated Blender script via Gemini, executed headless with Cycles OPTIX.",
+        "captain_notes": captain_notes,
         "metrics": metrics
     }

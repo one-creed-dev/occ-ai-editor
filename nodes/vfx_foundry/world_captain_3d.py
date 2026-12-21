@@ -52,7 +52,7 @@ from nodes.vfx_foundry.cinema_camera_rig import (
 
 WORLD_CAPTAIN_PARAM_SCHEMA = """
 - sky_plate_key (str): Key from AVAILABLE SKY PLATES (image OR animated .mp4 video — including any new asset produced by a forged tool!) to map onto the 3D celestial sky dome.
-- tilt_start_s (float, 0.05 to 2.50): Seconds after window start when the upward camera move begins (align with musical beat/lyric cues!).
+- tilt_start_s (float, 0.02 to 0.20): Seconds after window start when the upward camera move begins (align with musical beat/lyric cues!). Default is 0.08.
 - tilt_dur_s (float, 0.55 to 10.00): Duration of the upward camera tilt/pan in seconds (longer 3.0-7.0s produces a slow, calm, meditative rise in time with 1-2 musical bars; shorter 0.8-1.5s is a fast whip).
 - pitch_target_deg (float, 32.0 to 52.0): Final upward camera elevation angle in degrees.
 - drift_pitch_deg (float, 0.5 to 7.0): Gentle residual upward drift after arrival on the sky.
@@ -252,7 +252,7 @@ def run_3d_world_captain_layer2(
     cur_script = seed_script_source or _blender_3d_sky_tilt_script()
     cur_params: dict[str, Any] = {
         "sky_plate_key": default_plate_key,
-        "tilt_start_s": 0.35,
+        "tilt_start_s": 0.08,
         "tilt_dur_s": 1.65,
         "pitch_target_deg": 44.0,
         "drift_pitch_deg": 4.5,
@@ -364,7 +364,7 @@ def run_3d_world_captain_layer2(
                 input_mp4=raw_input_mp4,
                 sky_plate_path=available_sky_plates[plate_k],
                 output_mp4=pv_mp4,
-                tilt_start_s=float(cur_params.get("tilt_start_s", 0.35)),
+                tilt_start_s=float(cur_params.get("tilt_start_s", 0.08)),
                 tilt_dur_s=float(cur_params.get("tilt_dur_s", 1.65)),
                 pitch_target_deg=float(cur_params.get("pitch_target_deg", 44.0)),
                 drift_pitch_deg=float(cur_params.get("drift_pitch_deg", 4.5)),
@@ -539,7 +539,7 @@ def run_3d_world_captain_layer2(
         input_mp4=raw_input_mp4,
         sky_plate_path=available_sky_plates[win_plate],
         output_mp4=final_mp4,
-        tilt_start_s=float(best_params.get("tilt_start_s", 0.35)),
+        tilt_start_s=float(best_params.get("tilt_start_s", 0.08)),
         tilt_dur_s=float(best_params.get("tilt_dur_s", 1.65)),
         pitch_target_deg=float(best_params.get("pitch_target_deg", 44.0)),
         drift_pitch_deg=float(best_params.get("drift_pitch_deg", 4.5)),
@@ -547,7 +547,7 @@ def run_3d_world_captain_layer2(
         sky_gain=float(best_params.get("sky_gain", 0.55)),
         cloud_mist_strength=float(best_params.get("cloud_mist_strength", 0.24)),
         shutter_blur=float(best_params.get("shutter_blur", 0.55)),
-        samples=4,
+        samples=48,
         use_3d_moon=bool(best_params.get("use_3d_moon", False)),
         render_engine="CYCLES",
         custom_script_source=best_script,

@@ -700,6 +700,99 @@ def run_weekly_tech_check_if_due(
     return audit_single_department(roster_entry=entry, settings=settings, storage=storage, gemini=gemini)
 
 
+def _build_live_studio_summary(
+    project_id: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    extra_context: str = "",
+) -> str:
+    """Build a LIVE, ground-truth studio summary directly from GCS lineage & ladder state (never hardcoded!)."""
+    lines: list[str] = [
+        f"Active project: `{project_id}` (3:01 monochrome UK rap music video for Tex).",
+    ]
+    try:
+        from core.layer_pipeline import load_project_lineage
+
+        store = load_project_lineage(project_id, settings, storage)
+        if store.runs:
+            lines.append("LATEST REAL PRODUCTION RUNS (AUTHORITATIVE BLIND CRITIC SCORES — NEVER CONFUSE WITH INTERNAL PRE-VIZ SCORES):")
+            for r in store.runs:
+                traj = ", ".join(f"P{a.attempt}={a.blind_artistic_score:.1f}/10" for a in (r.critic_loop or []))
+                best_a = next((a for a in (r.critic_loop or []) if a.attempt == r.best_attempt), None)
+                verdict = (best_a.artistic_verdict if best_a else "")[:260]
+                lines.append(
+                    f"  - `{r.shot_id}` ({r.label}) [updated {r.updated_at}]: "
+                    f"Blind Critic best=P{r.best_attempt} ({r.final_score:.1f}/10) | passes=[{traj or 'n/a'}]"
+                    + (f" | Critic verdict: {verdict}" if verdict else "")
+                )
+    except Exception as exc:
+        lines.append(f"(Lineage lookup note: {exc})")
+    if extra_context:
+        lines.append(f"LATEST RUN EVENT:\n{extra_context}")
+    return "\n".join(lines)
+
+
+def refresh_post_run_debriefs(
+    *,
+    project_id: str,
+    shot_id: str,
+    run_summary: dict[str, Any],
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+    participating_nodes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Automatically refresh participating Captains' Pipeline cards immediately after a Cloud Run production pass,
+    so the Director NEVER sees frozen/stale briefings or misleading Pre-Viz self-scores!
+    """
+    nodes = participating_nodes or ["3d_set_world", "vfx_foundry", "color_grade", "captions", "final_composite"]
+    traj = run_summary.get("score_trajectory") or []
+    best_att = run_summary.get("best_attempt")
+    final_sc = run_summary.get("final_score")
+    spliced = bool(run_summary.get("new_master_uri"))
+    attempts = run_summary.get("critic_attempts") or []
+    best_verdict = ""
+    for a in attempts:
+        if int(a.get("attempt") or 0) == int(best_att or 0):
+            best_verdict = str(a.get("artistic_verdict") or "")[:400]
+            break
+
+    event_txt = (
+        f"Shot `{shot_id}` JUST completed a live Cloud Run L4 GPU 5-Layer production pass.\n"
+        f"- Official Layer 5 Blind Critic trajectory: {traj} -> best=P{best_att} ({final_sc}/10).\n"
+        f"- Promoted into L1 Master: {'YES' if spliced else 'NO (held in Studio L2 contenders)'}.\n"
+        f"- Official Blind Critic verdict on P{best_att}: {best_verdict}\n"
+        f"- Incoming vs Frame-0 tonal stats: incoming={run_summary.get('incoming_stats')} vs f0={run_summary.get('outro_frame0_stats')}\n"
+        "STRICT RULE: Report THIS real run truthfully. NEVER cite an internal Pre-Viz self-score (like 8/10) as if it were the real shot score — "
+        f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Tell the Director honestly what worked, what still fell short, and what you need next."
+    )
+    live_summary = _build_live_studio_summary(project_id, settings, storage, extra_context=event_txt)
+    entries = [r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] in set(nodes)]
+    refreshed: list[str] = []
+    errors: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {
+            pool.submit(
+                audit_single_department,
+                roster_entry=entry,
+                settings=settings,
+                storage=storage,
+                gemini=gemini,
+                latest_project_summary=live_summary,
+            ): entry["node_id"]
+            for entry in entries
+        }
+        for fut in as_completed(futs):
+            nid = futs[fut]
+            try:
+                fut.result()
+                refreshed.append(nid)
+            except Exception as exc:
+                errors[nid] = str(exc)
+    print(f"  [POST-RUN DEBRIEF REFRESHED] {refreshed} (errors={errors})", flush=True)
+    return {"refreshed": refreshed, "errors": errors}
+
+
 def run_full_studio_audit(
     *,
     settings: OCCSettings,
@@ -707,18 +800,11 @@ def run_full_studio_audit(
     gemini: GeminiRouter,
     clean_legacy_first: bool = True,
     run_standup_after: bool = True,
+    project_id: str = "little_history_reel_3",
 ) -> dict[str, Any]:
-    """Clean legacy clutter, run strictly separated 10-Captain audits, and resolve peer handoffs in Standup."""
+    """Clean legacy clutter, run strictly separated 10-Captain audits against LIVE GCS lineage, and resolve peer handoffs in Standup."""
     cleanup_report = cleanup_legacy_rules_and_veo_tools(settings, storage) if clean_legacy_first else {}
-    latest_summary = (
-        "Active project `little_history_reel_3` (3:01 monochrome UK rap music video for Tex). "
-        "Recent focus: `2:42` Outro upward sky pan — the last run wrapped a Veo AI video clip onto a 2D dome "
-        "(which blew out to bright white after Layer 3 DI and regressed a forehead top-edge fade). "
-        "The Director mandated Hollywood 2024 craft first AND strict zero-overlap department boundaries: "
-        "real 3D volumetric clouds in Blender Cycles have NOT been built yet (`cinema_camera_rig.py` belongs solely "
-        "to 3D World & Camera Captain and currently only supports 2D image/video domes and flat emission planes); "
-        "Main Studio Footage Catalog must remain strictly separate from per-project assets."
-    )
+    latest_summary = _build_live_studio_summary(project_id, settings, storage)
 
     profiles: dict[str, DepartmentProfile] = {}
     errors: dict[str, str] = {}

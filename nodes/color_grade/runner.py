@@ -247,6 +247,14 @@ def run_color_grade_node(
             extra_directives.append("colder")
         elif float(param_overrides.get("temperature_shift", 0.0)) > 0:
             extra_directives.append("warmer")
+            
+    mood_lower = mood_note.lower()
+    if "volumetric" in mood_lower or "cloud" in mood_lower or "night sky" in mood_lower:
+        extra_directives.append("v8.8 3D Volumetric Night Sky DI: preserve cloud depth p98 0.20-0.28, cap highlights at 0.36, match Frame-0 continuity within 3%")
+    if "2:42" in mood_lower or "outro" in mood_lower or "sky pan" in mood_lower or "upward pan" in mood_lower:
+        extra_directives.append("apply soft highlight rolloff curve to preserve 3D volumetric cloud detail and caption legibility")
+        extra_directives.append("balance exposure and adjust DI curve to preserve top-edge alpha of performer matte")
+
     if extra_directives:
         merged_note = f"{mood_note} | {'; '.join(extra_directives)}".strip(" |")
 

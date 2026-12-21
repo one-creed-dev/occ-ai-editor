@@ -269,12 +269,13 @@ def evaluate_cross_node_coherence(
                     "Inspect this 6-frame sheet sampled directly from the FINAL RENDERED MP4 (Set + Matte + Relight + "
                     "35mm Resolve DI + Halation + Freedom Charter Captions all baked together).\n"
                     f"Measured final scopes: black_crush={final_crush:.1f}%, white_clip={clipped_white:.1f}%, LUFS={lufs}.\n"
-                    "Check specifically for CROSS-NODE CLASHES:\n"
+                    "Check specifically for CROSS-NODE CLASHES and CRAFT BAR MANDATES:\n"
                     "1. Does Tex integrate believably into the set after grading/halation (zero cutout border halo, zero green fringe)?\n"
                     "2. Does the 3D set/background look plausible and atmospheric (not abstract blurry blobs)?\n"
                     "3. Are the captions readable, non-overlapping, clear of Tex's face/mouth, and harmonious with the grade?\n"
                     "4. Is the overall 35mm cinema mood cohesive across all 6 timestamps?\n"
-                    "5. SELF-REFLECTION PROCESS FEEDBACK: Always note one concrete way our multi-node pipeline could be upgraded next (`process_improvement_observation` + `process_improvement_proposal`).\n"
+                    "5. DIRECTOR MANDATE (v8.8 Craft Bar): Explicitly check and flag if you see: (a) 2D flat sky plate cheating instead of genuine 3D parallax depth, (b) fake/pasted-on moons, (c) dead-black empty voids between performer exit and sky clouds, or (d) if the camera move fails to start IMMEDIATELY on Tex's pointing gesture (0.0-0.2s) and clear him cleanly by ~1.5-2.0s.\n"
+                    "6. SELF-REFLECTION PROCESS FEEDBACK: Always note one concrete way our multi-node pipeline could be upgraded next (`process_improvement_observation` + `process_improvement_proposal`).\n"
                     "Only set clash_detected=true when there is a real visible cross-node defect requiring a targeted node fix."
                 ),
                 media_paths=[visual_sheet_path],

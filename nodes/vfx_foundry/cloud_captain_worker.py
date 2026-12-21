@@ -202,6 +202,23 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     f12_stats = measure_frame_tonal_stats(fr4[min(12, len(fr4) - 1)]) if fr4 else {}
 
     t_sp = time.time()
+    # Read previous L2/L1 winner score BEFORE overwriting L2 so the L1 promotion gate knows whether
+    # this run is strictly better than what is currently sitting in L1 Master (never downgrade L1, always upgrade!).
+    from core.full_master_4layer import _SHOT_TO_SHOWDOWN_MAP
+    from nodes.creative_edit.showdown import LadderService
+
+    prev_l1_score = 0.0
+    try:
+        _target_sd = _SHOT_TO_SHOWDOWN_MAP.get(shot_id)
+        if _target_sd:
+            _prev_lad = LadderService(s, st).load(project_id)
+            _sd = next((x for x in (_prev_lad.vfx_showdowns or []) if x.set_piece_id == _target_sd), None)
+            if _sd and _sd.top3:
+                _win = next((c for c in _sd.top3 if c.is_winner), _sd.top3[0])
+                prev_l1_score = float(_win.critic_score or 0.0)
+    except Exception:
+        prev_l1_score = 0.0
+
     # ALWAYS publish P1..P3 contenders into Studio L2 Showdown even when L1 Master gate holds!
     sync_shot_contenders_to_l2_showdown(
         project_id=project_id,
@@ -210,8 +227,9 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         storage=st,
         mark_active_attempt=run.best_attempt,
     )
-    min_splice_score = float(job.get("min_splice_score", 6.5))
-    if run.final_score >= min_splice_score:
+    min_floor = float(job.get("min_splice_score", 4.0))
+    should_promote_l1 = (run.final_score >= min_floor) and (run.final_score >= prev_l1_score or bool(job.get("force_promote_l1", False)))
+    if should_promote_l1:
         new_master_uri = fast_resplice_shot_into_master(
             project_id=project_id,
             shot_id=shot_id,
@@ -219,11 +237,16 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
             settings=s,
             storage=st,
         )
+        print(
+            f"[Cloud GPU Captain Worker L1 PROMOTED] Score {run.final_score}/10 >= prev_l1={prev_l1_score}/10 "
+            f"(floor={min_floor}/10) -> spliced P{run.best_attempt} into L1 Master!",
+            flush=True,
+        )
     else:
         new_master_uri = None
         print(
-            f"[Cloud GPU Captain Worker GATE] Score {run.final_score}/10 < {min_splice_score}/10 — "
-            "NOT overwriting L1 Master (synced all P1..P3 contenders safely into Studio L2 for review).",
+            f"[Cloud GPU Captain Worker GATE] Score {run.final_score}/10 did NOT beat prev_l1={prev_l1_score}/10 "
+            f"(floor={min_floor}/10) — NOT overwriting L1 Master (P1..P3 synced safely into Studio L2).",
             flush=True,
         )
 
@@ -234,6 +257,7 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         "splice_elapsed_s": round(time.time() - t_sp, 1),
         "best_attempt": run.best_attempt,
         "final_score": run.final_score,
+        "prev_l1_score": prev_l1_score,
         "score_trajectory": run.score_trajectory,
         "plateau_reason": run.plateau_reason,
         "bpm": film_ctx.bpm,
@@ -248,6 +272,21 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
 
     result_key = str(job.get("result_gcs_key", f"jobs/results/{shot_id}_cloud_run_result.json"))
     st.put_json(summary, s.bucket_proxies, result_key)
+
+    # Auto-refresh participating Captains' Pipeline cards with THIS real run's Blind Critic score & verdict!
+    try:
+        from core.department_audit import refresh_post_run_debriefs
+
+        refresh_post_run_debriefs(
+            project_id=project_id,
+            shot_id=shot_id,
+            run_summary=summary,
+            settings=s,
+            storage=st,
+            gemini=gem,
+        )
+    except Exception as deb_exc:
+        print(f"[Cloud GPU Captain Worker] Post-run debrief refresh warning: {deb_exc}", flush=True)
     print(
         f"[Cloud GPU Captain Worker DONE in {summary['elapsed_s']}s] "
         f"trajectory={run.score_trajectory} best=P{run.best_attempt} ({run.final_score}/10) "

@@ -662,6 +662,7 @@ def run_colorist_fiend_review_loop(
                         "• Restore crisp puffer jacket fold texture WITHOUT milky blacks using `shadow_clarity_delta` (+0.08 to +0.20).\n"
                         "• If Tex and the Set need independent lighting/saturation (e.g., darken/desaturate background wall while keeping Tex warm & sculptural), set `escalate_to_matte_split=true` and dial `fg_exposure_ev_delta`, `fg_contrast_scale_delta`, `fg_sat_scale_delta`, `bg_exposure_ev_delta`, `bg_sat_scale_delta`, `bg_temp_shift_delta`!\n"
                         "• NEVER reverse a move that improved score, and NEVER push a knob marked [AT_MAX]/[AT_MIN] — use a smarter DI tool instead.\n"
+                        "• DIRECTOR MANDATE (v8.8 3D Volumetric Night Sky DI): When grading monochrome nocturnal shots transitioning from lit performer into 3D volumetric clouds, preserve subtle dark cloud volumetric depth (p98 ~0.20-0.28) without crushing wisps to flat black and without stretching cloud highlights above Tex lit face (~0.36). Maintain exact Frame-0 cut continuity (within 3% of incoming clip).\n"
                         "• Separate `this_edit_notes` (specific to this take+set), `general_process_learning` (reusable rule for future edits), and `missing_tool_request` (only if you genuinely need a tool not yet in this console).\n"
                         "Set passed=true and score>=8.6 ONLY when the 1:1 skin, jacket texture, Tex+Set cohesion, and 35mm film feel genuinely earn Parisian finishing approval!"
                     ),

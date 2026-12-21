@@ -52,8 +52,8 @@ out_dir = cfg["out_dir"]
 w, h = int(cfg["width"]), int(cfg["height"])
 n_frames = int(cfg["n_frames"])
 fps = float(cfg["fps"])
-tilt_start_s = float(cfg.get("tilt_start_s", 0.38))
-tilt_dur_s = float(cfg.get("tilt_dur_s", 2.55))
+tilt_start_s = float(cfg.get("tilt_start_s", 0.08))
+tilt_dur_s = float(cfg.get("tilt_dur_s", 1.55))
 pitch_target_deg = float(cfg.get("pitch_target_deg", 46.0))
 drift_pitch_deg = float(cfg.get("drift_pitch_deg", 5.0))
 cloud_drift_speed = float(cfg.get("cloud_drift_speed", 0.16))
@@ -61,7 +61,7 @@ sky_gain = float(cfg.get("sky_gain", 0.52))
 cloud_mist_strength = float(cfg.get("cloud_mist_strength", 0.24))
 shutter_blur = float(cfg.get("shutter_blur", 0.48))
 tex_pedestal = float(cfg.get("tex_pedestal", 0.08))
-samples = int(cfg.get("samples", 16))
+samples = int(cfg.get("samples", 48))
 preview_frames = cfg.get("preview_frames")
 use_3d_moon = bool(cfg.get("use_3d_moon", True))
 render_engine = str(cfg.get("render_engine", "BLENDER_EEVEE"))
@@ -110,9 +110,9 @@ else:
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
     scene.cycles.transparent_max_bounces = 5
-    scene.cycles.volume_bounces = 1
-    scene.cycles.volume_step_rate = 1.5
-    scene.cycles.volume_max_steps = 48
+    scene.cycles.volume_bounces = 2
+    scene.cycles.volume_step_rate = 1.0
+    scene.cycles.volume_max_steps = 64
     # Keep GPU BVH & textures pinned in VRAM across frames (5-10x faster animation renders!)
     scene.render.use_persistent_data = True
 scene.render.resolution_x = w
@@ -227,171 +227,110 @@ tnt.links.new(t_em.outputs["Emission"], t_mix.inputs[2])
 tnt.links.new(t_mix.outputs["Shader"], t_out.inputs["Surface"])
 tex_obj.data.materials.append(tex_mat)
 
-# --- 1C. REAL 3D PHYSICALLY-LIT CRATERED MOON SPHERE (REMOVED) ---
-# Replaced with clean photographic dark night sky dome to avoid artificial CG moon dots.
-
-# --- 2. FAR 3D CURVED CELESTIAL SKY DOME — EXACT 16:9 ANGULAR ASPECT (128° AZ x 72° EL) ---
-# Starts at el_min=2° so sculpted nocturnal clouds emerge immediately as the camera lifts off Tex!
-R_dome = 32.0
-dome_mesh = bpy.data.meshes.new("CelestialSkyDome")
-bm_d = bmesh.new()
-nx, ny = 36, 24
-az_min, az_max = math.radians(-64.0), math.radians(64.0)
-el_min, el_max = math.radians(2.0), math.radians(74.0)
-grid_v = []
-for iy in range(ny + 1):
-    v_frac = iy / float(ny)
-    el = el_min + (el_max - el_min) * v_frac
-    row = []
-    for ix in range(nx + 1):
-        u_frac = ix / float(nx)
-        az = az_min + (az_max - az_min) * u_frac
-        px = R_dome * math.cos(el) * math.sin(az)
-        py = R_dome * math.sin(el)
-        pz = -R_dome * math.cos(el) * math.cos(az)
-        row.append(bm_d.verts.new((px, py, pz)))
-    grid_v.append(row)
-uv_d = bm_d.loops.layers.uv.new("UVMap")
-for iy in range(ny):
-    for ix in range(nx):
-        f = bm_d.faces.new((grid_v[iy][ix], grid_v[iy][ix+1], grid_v[iy+1][ix+1], grid_v[iy+1][ix]))
-        f.loops[0][uv_d].uv = (ix / float(nx), iy / float(ny))
-        f.loops[1][uv_d].uv = ((ix+1) / float(nx), iy / float(ny))
-        f.loops[2][uv_d].uv = ((ix+1) / float(nx), (iy+1) / float(ny))
-        f.loops[3][uv_d].uv = (ix / float(nx), (iy+1) / float(ny))
-bm_d.to_mesh(dome_mesh)
-bm_d.free()
-for p in dome_mesh.polygons:
-    p.use_smooth = True
-dome_obj = bpy.data.objects.new("CelestialSkyDome", dome_mesh)
-scene.collection.objects.link(dome_obj)
-
-dome_mat = bpy.data.materials.new("CelestialSkyMat")
-dome_mat.use_nodes = True
-dnt = dome_mat.node_tree
-dnt.nodes.clear()
-d_out = dnt.nodes.new("ShaderNodeOutputMaterial")
-d_mix = dnt.nodes.new("ShaderNodeMixShader")
-d_tr = dnt.nodes.new("ShaderNodeBsdfTransparent")
-d_em = dnt.nodes.new("ShaderNodeEmission")
-d_em.inputs["Strength"].default_value = sky_gain
-d_tex = dnt.nodes.new("ShaderNodeTexImage")
-d_tex.extension = "EXTEND"
-sky_seq_first = str(cfg.get("sky_seq_first") or "")
-sky_seq_count = int(cfg.get("sky_seq_count") or 0)
-if sky_seq_first and sky_seq_count > 1 and os.path.exists(sky_seq_first):
-    img_sky = bpy.data.images.load(sky_seq_first)
-    img_sky.colorspace_settings.name = "sRGB"
-    img_sky.source = "SEQUENCE"
-    d_tex.image = img_sky
-    d_tex.image_user.frame_duration = sky_seq_count
-    d_tex.image_user.frame_start = 0
-    d_tex.image_user.frame_offset = 0
-    d_tex.image_user.use_cyclic = True
-    d_tex.image_user.use_auto_refresh = True
-else:
-    img_sky = bpy.data.images.load(sky_tex_path)
-    img_sky.colorspace_settings.name = "sRGB"
-    if str(sky_tex_path).lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
-        img_sky.source = "MOVIE"
-        d_tex.image = img_sky
-        d_tex.image_user.frame_duration = max(1, int(img_sky.frame_duration or n_frames))
-        d_tex.image_user.frame_start = 0
-        d_tex.image_user.frame_offset = 0
-        d_tex.image_user.use_cyclic = True
-        d_tex.image_user.use_auto_refresh = True
-    else:
-        d_tex.image = img_sky
-
-# Clean photographic dark night sky dome with gentle bottom-edge fade (v=0.0..0.16)
-d_uv = dnt.nodes.new("ShaderNodeTexCoord")
-d_map = dnt.nodes.new("ShaderNodeMapping")
-d_map.name = "SkyDriftMap"
-d_sep = dnt.nodes.new("ShaderNodeSeparateXYZ")
-d_ramp = dnt.nodes.new("ShaderNodeValToRGB")
-d_ramp.color_ramp.elements[0].position = 0.00
-d_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-d_ramp.color_ramp.elements[1].position = 0.16
-d_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-
-dnt.links.new(d_uv.outputs["UV"], d_map.inputs["Vector"])
-dnt.links.new(d_map.outputs["Vector"], d_tex.inputs["Vector"])
-dnt.links.new(d_uv.outputs["UV"], d_sep.inputs["Vector"])
-dnt.links.new(d_sep.outputs["Y"], d_ramp.inputs["Fac"])
-dnt.links.new(d_tex.outputs["Color"], d_em.inputs["Color"])
-dnt.links.new(d_ramp.outputs["Color"], d_mix.inputs["Fac"])
-dnt.links.new(d_tr.outputs["BSDF"], d_mix.inputs[1])
-dnt.links.new(d_em.outputs["Emission"], d_mix.inputs[2])
-dnt.links.new(d_mix.outputs["Shader"], d_out.inputs["Surface"])
-dome_obj.data.materials.append(dome_mat)
-
-# --- 3. TRUE VDB VOLUMETRIC CLOUDS (REPLACING 2D PLANES) ---
-vdb_path = cfg.get("vdb_cloud_path")
+# --- 2. REAL 3D VOLUMETRIC NIGHT CLOUDS (NO 2D DOME, NO FAKE MOON) ---
 cloud_maps = []
-if vdb_path and os.path.exists(vdb_path):
-    bpy.ops.object.volume_import(filepath=vdb_path)
+
+def make_cloud_domain(name, loc, scale, density_mult, detail, scale_noise, z_falloff_power, drift_mult=1.0):
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
     vdb_obj = bpy.context.active_object
-    vdb_obj.name = "VolumetricCloudsVDB"
-    vdb_obj.location = (0.0, 15.0, -8.0)
-    vdb_obj.scale = (10.0, 10.0, 10.0)
+    vdb_obj.name = name
+    vdb_obj.scale = scale
     
-    vdb_mat = bpy.data.materials.new("VDBCloudMat")
+    vdb_mat = bpy.data.materials.new(name + "Mat")
     vdb_mat.use_nodes = True
     vnt = vdb_mat.node_tree
     vnt.nodes.clear()
     v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
     v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
-    v_prin.inputs["Density"].default_value = cloud_mist_strength * 2.0
-    v_prin.inputs["Anisotropy"].default_value = 0.65
-    v_prin.inputs["Emission Strength"].default_value = 0.02
-    vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
-    vdb_obj.data.materials.append(vdb_mat)
-else:
-    # Procedural 3D Volumetric Clouds using a Mesh Domain
-    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 18.0, -12.0))
-    vdb_obj = bpy.context.active_object
-    vdb_obj.name = "ProceduralVolumetricClouds"
-    vdb_obj.scale = (40.0, 30.0, 10.0)
-    
-    vdb_mat = bpy.data.materials.new("ProcCloudMat")
-    vdb_mat.use_nodes = True
-    vnt = vdb_mat.node_tree
-    vnt.nodes.clear()
-    v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
-    v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
-    v_prin.inputs["Anisotropy"].default_value = 0.65
-    v_prin.inputs["Emission Color"].default_value = (0.2, 0.22, 0.25, 1.0)
+    v_prin.inputs["Anisotropy"].default_value = 0.55
+    v_prin.inputs["Emission Color"].default_value = (0.0, 0.0, 0.0, 1.0)
     v_prin.inputs["Emission Strength"].default_value = 0.0
     
     v_tc = vnt.nodes.new("ShaderNodeTexCoord")
     v_map = vnt.nodes.new("ShaderNodeMapping")
-    v_map.name = "CloudDriftMap"
+    v_map.name = name + "DriftMap"
     v_noise = vnt.nodes.new("ShaderNodeTexNoise")
-    v_noise.inputs["Scale"].default_value = 2.5
-    v_noise.inputs["Detail"].default_value = 8.0
+    v_noise.noise_dimensions = '3D'
+    v_noise.inputs["Scale"].default_value = scale_noise
+    v_noise.inputs["Detail"].default_value = detail
     v_noise.inputs["Roughness"].default_value = 0.55
+    
+    # Spherical/Ellipsoidal falloff to avoid box edges
+    v_map_obj = vnt.nodes.new("ShaderNodeMapping")
+    v_map_obj.inputs["Scale"].default_value = (1.0, 1.0, 1.0)
+    
+    v_dist = vnt.nodes.new("ShaderNodeVectorMath")
+    v_dist.operation = 'LENGTH'
+    
+    v_falloff = vnt.nodes.new("ShaderNodeMath")
+    v_falloff.operation = 'SUBTRACT'
+    v_falloff.inputs[0].default_value = 1.0
+    
+    v_falloff_mul = vnt.nodes.new("ShaderNodeMath")
+    v_falloff_mul.operation = 'MULTIPLY'
+    v_falloff_mul.inputs[1].default_value = 2.0
+    
+    v_falloff_pow = vnt.nodes.new("ShaderNodeMath")
+    v_falloff_pow.operation = 'POWER'
+    v_falloff_pow.inputs[1].default_value = z_falloff_power
+    
     v_ramp = vnt.nodes.new("ShaderNodeValToRGB")
     v_ramp.color_ramp.elements[0].position = 0.45
     v_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
     v_ramp.color_ramp.elements[1].position = 0.65
-    v_ramp.color_ramp.elements[1].color = (cloud_mist_strength * 1.5, cloud_mist_strength * 1.5, cloud_mist_strength * 1.5, 1.0)
+    v_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    
+    v_math = vnt.nodes.new("ShaderNodeMath")
+    v_math.operation = 'MULTIPLY'
+    
+    v_dens = vnt.nodes.new("ShaderNodeMath")
+    v_dens.operation = 'MULTIPLY'
+    v_dens.inputs[1].default_value = cloud_mist_strength * density_mult
     
     vnt.links.new(v_tc.outputs["Object"], v_map.inputs["Vector"])
     vnt.links.new(v_map.outputs["Vector"], v_noise.inputs["Vector"])
     vnt.links.new(v_noise.outputs["Fac"], v_ramp.inputs["Fac"])
-    vnt.links.new(v_ramp.outputs["Color"], v_prin.inputs["Density"])
+    
+    vnt.links.new(v_tc.outputs["Generated"], v_map_obj.inputs["Vector"])
+    v_sub_half = vnt.nodes.new("ShaderNodeVectorMath")
+    v_sub_half.operation = 'SUBTRACT'
+    v_sub_half.inputs[1].default_value = (0.5, 0.5, 0.5)
+    vnt.links.new(v_map_obj.outputs["Vector"], v_sub_half.inputs[0])
+    vnt.links.new(v_sub_half.outputs["Vector"], v_dist.inputs[0])
+    
+    vnt.links.new(v_dist.outputs["Value"], v_falloff_mul.inputs[0])
+    vnt.links.new(v_falloff_mul.outputs["Value"], v_falloff.inputs[1])
+    v_clamp = vnt.nodes.new("ShaderNodeMath")
+    v_clamp.operation = 'MAXIMUM'
+    v_clamp.inputs[1].default_value = 0.0
+    vnt.links.new(v_falloff.outputs["Value"], v_clamp.inputs[0])
+    vnt.links.new(v_clamp.outputs["Value"], v_falloff_pow.inputs[0])
+    
+    vnt.links.new(v_ramp.outputs["Color"], v_math.inputs[0])
+    vnt.links.new(v_falloff_pow.outputs["Value"], v_math.inputs[1])
+    vnt.links.new(v_math.outputs["Value"], v_dens.inputs[0])
+    vnt.links.new(v_dens.outputs["Value"], v_prin.inputs["Density"])
+    
     vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
     vdb_obj.data.materials.append(vdb_mat)
-    cloud_maps.append((v_map, 1.0))
+    cloud_maps.append((v_map, drift_mult))
+    return vdb_obj
 
-    # Physical Moonlight SUN Lamp for Volumetric Clouds
-    c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
-    c_sun_d.energy = 2.5
-    c_sun_d.angle = math.radians(2.0)
-    c_sun_d.color = (0.75, 0.85, 1.0)
-    c_sun_o = bpy.data.objects.new("CloudMoonLight", c_sun_d)
-    c_sun_o.rotation_euler = (math.radians(45.0), math.radians(-30.0), math.radians(-15.0))
-    scene.collection.objects.link(c_sun_o)
+# Near-low wispy strata (immediately above Tex exit horizon so ZERO dead-black gap!)
+make_cloud_domain("CloudNearLow", (0.0, 5.5, -14.0), (26.0, 6.0, 14.0), 1.5, 6.0, 1.5, 1.5, 1.5)
+# Mid sculpted cloud banks
+make_cloud_domain("CloudMid", (0.0, 18.0, -20.0), (42.0, 14.0, 24.0), 2.5, 8.0, 2.5, 2.0, 0.9)
+# Deep high-altitude clouds
+make_cloud_domain("CloudDeep", (0.0, 32.0, -28.0), (64.0, 18.0, 32.0), 1.0, 10.0, 3.5, 2.5, 0.4)
+
+# Physical Moonlight SUN Lamp for Volumetric Clouds (soft cool moonlight rim/backlight from above-behind)
+c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
+c_sun_d.energy = 1.8  # subtle strength so cloud peaks sit calmly at p98 ~0.20-0.28
+c_sun_d.angle = math.radians(5.0)
+c_sun_d.color = (0.72, 0.82, 1.0)
+c_sun_o = bpy.data.objects.new("CloudMoonLight", c_sun_d)
+c_sun_o.rotation_euler = (math.radians(-120.0), math.radians(30.0), math.radians(15.0))
+scene.collection.objects.link(c_sun_o)
 
 # --- 4. KEYFRAME AUTHENTIC FLUID-HEAD 3D CAMERA PITCH + LIVE CLOUD DRIFT (REAL CYCLES MOTION BLUR!) ---
 scene.frame_start = 0
@@ -434,7 +373,7 @@ for fi in range(n_frames):
     cam_d.dof.keyframe_insert(data_path="aperture_fstop", frame=fi)
 
     # Mark non-shadow-casting sky/cloud/plate objects so Cycles/EEVEE never wastes shadow rays through transparent clouds!
-    for nm in ("TexLivePlate", "CelestialSkyDome", "LunarAtmosphereHalo", "VolumetricCloudsVDB", "ProceduralVolumetricClouds"):
+    for nm in ("TexLivePlate",):
         ob = bpy.data.objects.get(nm)
         if ob is not None:
             try:
@@ -445,12 +384,10 @@ for fi in range(n_frames):
                 for m in ob.data.materials:
                     if hasattr(m, "surface_render_method"):
                         m.surface_render_method = "BLENDED"
-    # Animate continuous real 3D cloud drift across the 3D Moon (zero static photo!)
+    # Animate continuous real 3D cloud drift
     for co_map, sp_m in cloud_maps:
         co_map.inputs["Location"].default_value = (t_s * cloud_drift_speed * sp_m, t_s * cloud_drift_speed * 0.22 * sp_m, 0.0)
         co_map.inputs["Location"].keyframe_insert(data_path="default_value", frame=fi)
-    d_map.inputs["Location"].default_value = (t_s * 0.0055, 0.0, 0.0)
-    d_map.inputs["Location"].keyframe_insert(data_path="default_value", frame=fi)
 
 render_list = preview_frames if preview_frames else list(range(0, n_frames, max(1, int(cfg.get("frame_step", 1)))))
 cull_after_f = int(round((tilt_start_s + tilt_dur_s + 0.8) * fps))
@@ -499,15 +436,15 @@ def render_blender_3d_sky_tilt(
     input_mp4: Path,
     sky_plate_path: Path,
     output_mp4: Path,
-    tilt_start_s: float = 0.38,
-    tilt_dur_s: float = 2.55,
+    tilt_start_s: float = 0.08,
+    tilt_dur_s: float = 1.55,
     pitch_target_deg: float = 46.0,
     drift_pitch_deg: float = 5.0,
     cloud_drift_speed: float = 0.16,
     sky_gain: float = 0.52,
     cloud_mist_strength: float = 0.24,
     shutter_blur: float = 0.48,
-    samples: int = 4,
+    samples: int = 48,
     use_3d_moon: bool = True,
     render_engine: str = "CYCLES",
     preview_frames: list[int] | None = None,

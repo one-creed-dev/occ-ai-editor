@@ -105,7 +105,7 @@ else:
     scene.cycles.samples = samples
     # Avoid slow CPU OpenImageDenoise stalls on low-sample cinema plates (Layer 3 DI adds filmic 35mm grain);
     # when higher samples are requested on NVIDIA OPTIX, use hardware GPU OptiX denoising!
-    if samples > 6 and active_gpu_type == "OPTIX":
+    if active_gpu_type == "OPTIX":
         scene.cycles.use_denoising = True
         try:
             scene.cycles.denoiser = "OPTIX"
@@ -117,6 +117,9 @@ else:
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
     scene.cycles.transparent_max_bounces = 5
+    scene.cycles.volume_bounces = 1
+    scene.cycles.volume_step_rate = 1.5
+    scene.cycles.volume_max_steps = 48
     # Keep GPU BVH & textures pinned in VRAM across frames (5-10x faster animation renders!)
     scene.render.use_persistent_data = True
 scene.render.resolution_x = w
@@ -127,6 +130,7 @@ scene.render.use_motion_blur = True
 scene.render.motion_blur_shutter = shutter_blur
 scene.render.image_settings.file_format = "OPEN_EXR"
 scene.render.image_settings.color_depth = "32"
+scene.render.image_settings.exr_codec = "ZIP"
 
 # Standard 1:1 view transform so raw 4K footage passes through UNGRADED into Layer 3 Colorist Captain!
 scene.view_settings.view_transform = "Standard"
@@ -211,15 +215,15 @@ if plate_seq_count > 1 and first_plate.endswith("plate_0001.png"):
 else:
     t_img_n.image = img_tex
 
-# Silky B-spline top-edge dissolve (0.82 -> 0.98) so frame_0 is 100% pure untouched Tex (ZERO early bleed!)
+# Silky B-spline top-edge dissolve (0.90 -> 0.98) so frame_0 is 100% pure untouched Tex (ZERO early bleed!)
 # while the top edge still melts invisibly into the 3D nocturnal void as the camera pitches up!
 t_uv = tnt.nodes.new("ShaderNodeTexCoord")
 t_sep = tnt.nodes.new("ShaderNodeSeparateXYZ")
 t_ramp = tnt.nodes.new("ShaderNodeValToRGB")
 t_ramp.color_ramp.interpolation = "B_SPLINE"
-t_ramp.color_ramp.elements[0].position = 0.68
+t_ramp.color_ramp.elements[0].position = 0.90
 t_ramp.color_ramp.elements[0].color = (1.0, 1.0, 1.0, 1.0)
-t_ramp.color_ramp.elements[1].position = 0.97
+t_ramp.color_ramp.elements[1].position = 0.98
 t_ramp.color_ramp.elements[1].color = (0.0, 0.0, 0.0, 1.0)
 tnt.links.new(t_uv.outputs["UV"], t_sep.inputs["Vector"])
 tnt.links.new(t_sep.outputs["Y"], t_ramp.inputs["Fac"])
@@ -495,7 +499,7 @@ else:
     v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
     v_prin.inputs["Anisotropy"].default_value = 0.65
     v_prin.inputs["Emission Color"].default_value = (0.2, 0.22, 0.25, 1.0)
-    v_prin.inputs["Emission Strength"].default_value = 0.05
+    v_prin.inputs["Emission Strength"].default_value = 0.0
     
     v_tc = vnt.nodes.new("ShaderNodeTexCoord")
     v_map = vnt.nodes.new("ShaderNodeMapping")
@@ -505,9 +509,9 @@ else:
     v_noise.inputs["Detail"].default_value = 6.0
     v_noise.inputs["Roughness"].default_value = 0.6
     v_ramp = vnt.nodes.new("ShaderNodeValToRGB")
-    v_ramp.color_ramp.elements[0].position = 0.45
+    v_ramp.color_ramp.elements[0].position = 0.55
     v_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    v_ramp.color_ramp.elements[1].position = 0.65
+    v_ramp.color_ramp.elements[1].position = 0.75
     v_ramp.color_ramp.elements[1].color = (cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, 1.0)
     
     vnt.links.new(v_tc.outputs["Object"], v_map.inputs["Vector"])
@@ -517,6 +521,15 @@ else:
     vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
     vdb_obj.data.materials.append(vdb_mat)
     cloud_maps.append((v_map, 1.0))
+
+    # Physical Moonlight SUN Lamp for Volumetric Clouds
+    c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
+    c_sun_d.energy = 2.5
+    c_sun_d.angle = math.radians(2.0)
+    c_sun_d.color = (0.75, 0.85, 1.0)
+    c_sun_o = bpy.data.objects.new("CloudMoonLight", c_sun_d)
+    c_sun_o.rotation_euler = (math.radians(45.0), math.radians(-30.0), math.radians(-15.0))
+    scene.collection.objects.link(c_sun_o)
 
 # --- 4. KEYFRAME AUTHENTIC FLUID-HEAD 3D CAMERA PITCH + LIVE CLOUD DRIFT (REAL CYCLES MOTION BLUR!) ---
 scene.frame_start = 0
@@ -775,8 +788,9 @@ def render_blender_3d_sky_tilt(
                 "ffmpeg", "-y", "-v", "error",
                 "-framerate", f"{eff_fps:.3f}",
                 "-start_number", "0",
+                "-apply_trc", "iec61966_2_1",
                 "-i", str(out_dir / "frame_%04d.exr"),
-                "-vf", f"fps={fps:.3f},eq=gamma=2.2",
+                "-vf", f"fps={fps:.3f}",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_vid),
             ],

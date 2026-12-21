@@ -454,17 +454,25 @@ export function PipelineRoom({
                           : "border-rose-500/40 bg-rose-500/15 text-rose-300"
                       }`}
                     >
-                      {t.status === "passed" ? "PASS" : "FAIL"} · {t.elapsed_s}s
+                      {t.status === "passed" ? "PASS" : "FAIL"}
+                      {typeof t.critic_score === "number" ? ` · ${t.critic_score.toFixed(1)}/10` : ""} · {t.elapsed_s}s
                     </span>
                   </div>
-                  <p className="text-[11px] font-mono text-zinc-400 break-words">{t.details}</p>
                   {t.proof_url && (
                     <img
                       src={mediaUrl(t.proof_url) || undefined}
                       alt={t.title}
-                      className="w-full h-28 object-cover rounded-md border border-zinc-800 bg-black"
+                      className="w-full h-36 object-cover rounded-md border border-zinc-800 bg-black"
                     />
                   )}
+                  {t.captain_notes && (
+                    <p className="text-[11px] text-zinc-300 leading-snug">
+                      <span className="font-semibold text-cyan-300">Captain:</span> {t.captain_notes}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-zinc-400 leading-snug">
+                    <span className="font-semibold text-amber-300">Blind Critic:</span> {t.critic_verdict || t.details}
+                  </p>
                 </div>
               ))}
             </div>

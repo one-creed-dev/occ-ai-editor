@@ -543,18 +543,26 @@ def execute_captain_work_orders(
         files_ctx_parts.append(f"### FILE: `{rel_s}` ({len(txt.splitlines())} lines)\n```python\n{txt[:45000]}\n```")
     files_ctx = "\n\n".join(files_ctx_parts)
 
+    owned_dirs = [
+        (REPO_ROOT / rel).resolve()
+        for rel in (entry.get("dept_dirs") or [])
+        if (REPO_ROOT / rel).is_dir()
+    ]
+    owned_dirs_str = ", ".join(str(d.relative_to(REPO_ROOT)) for d in owned_dirs) or "(edits to existing owned files only)"
+
     prompt = (
         f"You are the **{prof.captain_title}** (`{node_id}`) executing your Director-APPROVED Work Orders.\n"
         f"{format_constitution_for_prompt()}\n\n"
         f"APPROVED WORK ORDERS TO IMPLEMENT NOW:\n{wo_txt}\n\n"
         f"AGREED PEER HANDOFF CONTRACTS TO HONOR:\n{contracts_txt}\n\n"
-        f"YOUR EXCLUSIVELY OWNED FILES (you may ONLY propose surgical {{file, find, replace}} edits against these exact files):\n"
+        f"YOUR EXCLUSIVELY OWNED FILES (surgical {{file, find, replace}} edits):\n"
         f"{files_ctx}\n\n"
-        "For each approved work order, return exact surgical edits (`file`, exact substring `find`, clean `replace`) "
-        "that pass `ast.parse`, OR if the work order is a policy/workflow rule rather than a code edit, explain the updated "
-        "department principle & resolution clearly.\n"
+        f"YOUR EXCLUSIVELY OWNED DIRECTORIES (you may also create clean new Python modules strictly inside: {owned_dirs_str}):\n"
+        "For each approved work order, return exact surgical edits (`edits`: `file`, exact substring `find`, clean `replace`) "
+        "and/or new department modules (`new_files`: `file`, full valid Python `content`) that pass `ast.parse`.\n"
         "Return ONLY valid JSON:\n"
         '{"edits": [{"file": "relative/path.py", "find": "...", "replace": "..."}], '
+        '"new_files": [{"file": "nodes/<your_dept>/module.py", "content": "..."}], '
         '"completed_orders": [{"item_id": "...", "resolution_summary": "..."}], '
         '"updated_tool_statuses": [{"name": "...", "status": "active", "summary": "..."}], '
         '"new_principles": ["..."]}'
@@ -587,6 +595,27 @@ def execute_captain_work_orders(
             continue
         fp.write_text(cand, encoding="utf-8")
         applied_edits.append(rel_f)
+
+    for nf in (data.get("new_files") or []):
+        if not isinstance(nf, dict):
+            continue
+        rel_f = str(nf.get("file") or "").strip().lstrip("/")
+        content = str(nf.get("content") or "")
+        if not rel_f.endswith(".py") or not content:
+            continue
+        target_p = (REPO_ROOT / rel_f).resolve()
+        in_owned_dir = any(target_p == d or d in target_p.parents for d in owned_dirs)
+        if not in_owned_dir:
+            rejected_edits.append(f"{rel_f}: new_file outside Captain's owned directories")
+            continue
+        try:
+            ast.parse(content)
+        except SyntaxError as exc:
+            rejected_edits.append(f"{rel_f}: new_file SyntaxError rejected ({exc})")
+            continue
+        target_p.parent.mkdir(parents=True, exist_ok=True)
+        target_p.write_text(content, encoding="utf-8")
+        applied_edits.append(f"NEW:{rel_f}")
 
     res_by_id = {
         str(c.get("item_id")): str(c.get("resolution_summary") or "Completed.")

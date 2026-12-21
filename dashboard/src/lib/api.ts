@@ -826,10 +826,15 @@ export interface DirectorFeedbackItem {
 
 export interface ProvingGroundTestItem {
   test_id: string;
+  suite?: string;
   node_id: string;
   title: string;
+  brief?: string;
   status: "passed" | "failed";
   elapsed_s: number;
+  captain_notes?: string;
+  critic_score?: number;
+  critic_verdict?: string;
   details: string;
   metrics?: Record<string, unknown>;
   proof_uri?: string | null;
@@ -838,10 +843,12 @@ export interface ProvingGroundTestItem {
 }
 
 export interface ProvingGroundResponse {
+  suite_name?: string;
   updated_at?: string;
   elapsed_s?: number;
   passed_count: number;
   total_count: number;
+  avg_critic_score?: number;
   workshop_manifest?: {
     vdbs?: Record<string, { uri: string; bytes?: number; source?: string }>;
     hdris?: Record<string, { uri: string; bytes?: number; source?: string }>;

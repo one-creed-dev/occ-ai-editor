@@ -108,6 +108,10 @@ else:
     # Enable OpenImageDenoise to fix TV static snow in volumetric clouds
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    try:
+        scene.cycles.denoising_use_gpu = True
+    except Exception:
+        pass
     scene.cycles.max_bounces = 1
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
@@ -235,6 +239,30 @@ tex_obj.data.materials.append(tex_mat)
 
 # --- 2. REAL 3D VOLUMETRIC NIGHT CLOUDS (NO 2D DOME, NO FAKE MOON) ---
 cloud_maps = []
+vdb_drift_objs = []
+vdb_cloud_path = cfg.get("vdb_cloud_path")
+
+def make_vdb_cloud(name, loc, scale, rot, density_mult, drift_mult=1.0):
+    bpy.ops.object.volume_import(filepath=vdb_cloud_path, align='WORLD', location=loc, scale=scale)
+    vdb_obj = bpy.context.active_object
+    vdb_obj.name = name
+    vdb_obj.rotation_euler = rot
+    
+    vdb_mat = bpy.data.materials.new(name + "Mat")
+    vdb_mat.use_nodes = True
+    vnt = vdb_mat.node_tree
+    vnt.nodes.clear()
+    v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
+    v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
+    v_prin.inputs["Anisotropy"].default_value = 0.55
+    v_prin.inputs["Density"].default_value = cloud_mist_strength * density_mult * 2.0
+    v_prin.inputs["Emission Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    v_prin.inputs["Emission Strength"].default_value = 0.0
+    
+    vnt.links.new(v_prin.outputs["Volume"], v_out.inputs["Volume"])
+    vdb_obj.data.materials.append(vdb_mat)
+    vdb_drift_objs.append((vdb_obj, loc, drift_mult))
+    return vdb_obj
 
 def make_cloud_domain(name, loc, scale, density_mult, detail, scale_noise, z_falloff_power, drift_mult=1.0):
     bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
@@ -322,12 +350,17 @@ def make_cloud_domain(name, loc, scale, density_mult, detail, scale_noise, z_fal
     cloud_maps.append((v_map, drift_mult))
     return vdb_obj
 
-# Near-low wispy strata (immediately above Tex exit horizon so ZERO dead-black gap!)
-make_cloud_domain("CloudNearLow", (0.0, 1.5, -10.0), (26.0, 6.0, 12.0), 1.5, 4.0, 1.5, 1.5, 1.5)
-# Mid sculpted cloud banks
-make_cloud_domain("CloudMid", (0.0, 18.0, -20.0), (42.0, 14.0, 24.0), 2.5, 5.0, 2.5, 2.0, 0.9)
-# Deep high-altitude clouds
-make_cloud_domain("CloudDeep", (0.0, 32.0, -28.0), (64.0, 18.0, 32.0), 1.0, 5.0, 3.5, 2.5, 0.4)
+if vdb_cloud_path and os.path.exists(vdb_cloud_path):
+    make_vdb_cloud("VDBCloudNear", (0.0, 4.0, -12.0), (1.5, 1.5, 1.5), (0.0, 0.0, 0.5), 1.5, 1.5)
+    make_vdb_cloud("VDBCloudMid", (5.0, 18.0, -20.0), (2.5, 2.5, 2.5), (0.0, 0.0, -0.3), 2.5, 0.9)
+    make_vdb_cloud("VDBCloudDeep", (-4.0, 32.0, -28.0), (3.5, 3.5, 3.5), (0.0, 0.0, 0.8), 1.0, 0.4)
+else:
+    # Near-low wispy strata (immediately above Tex exit horizon so ZERO dead-black gap!)
+    make_cloud_domain("CloudNearLow", (0.0, 1.5, -10.0), (26.0, 6.0, 12.0), 1.5, 4.0, 1.5, 1.5, 1.5)
+    # Mid sculpted cloud banks
+    make_cloud_domain("CloudMid", (0.0, 18.0, -20.0), (42.0, 14.0, 24.0), 2.5, 5.0, 2.5, 2.0, 0.9)
+    # Deep high-altitude clouds
+    make_cloud_domain("CloudDeep", (0.0, 32.0, -28.0), (64.0, 18.0, 32.0), 1.0, 5.0, 3.5, 2.5, 0.4)
 
 # Physical Moonlight SUN Lamp for Volumetric Clouds (soft cool moonlight rim/backlight from above-behind)
 c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
@@ -394,6 +427,9 @@ for fi in range(n_frames):
     for co_map, sp_m in cloud_maps:
         co_map.inputs["Location"].default_value = (t_s * cloud_drift_speed * sp_m, t_s * cloud_drift_speed * 0.22 * sp_m, 0.0)
         co_map.inputs["Location"].keyframe_insert(data_path="default_value", frame=fi)
+    for vdb_obj, orig_loc, sp_m in vdb_drift_objs:
+        vdb_obj.location = (orig_loc[0] + t_s * cloud_drift_speed * sp_m * 10.0, orig_loc[1] + t_s * cloud_drift_speed * 0.22 * sp_m * 10.0, orig_loc[2])
+        vdb_obj.keyframe_insert(data_path="location", frame=fi)
 
 render_list = preview_frames if preview_frames else list(range(0, n_frames, max(1, int(cfg.get("frame_step", 1)))))
 cull_after_f = int(round((tilt_start_s + tilt_dur_s + 0.8) * fps))

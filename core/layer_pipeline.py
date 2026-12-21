@@ -593,6 +593,24 @@ def run_strict_4stage_shot_pipeline(
         s4_vid_uri = storage.upload_file(s4_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage4_final_p{attempt}.mp4")
         crit_sheet_uri = storage.upload_file(crit_sheet, settings.bucket_proxies, f"{gcs_prefix}/stage5_critic_sheet_p{attempt}.jpg")
 
+        # Build a continuous 24fps in-context review .mp4 ([1.5s INCOMING PRE-CUT | SHOT]) so Layer 5 Blind Critic
+        # ACTUALLY WATCHES THE VIDEO IN MOTION instead of guessing motion from 4 static JPEGs!
+        review_mp4: Path | None = None
+        try:
+            from core.node_captain import build_in_context_review_mp4
+
+            review_mp4 = build_in_context_review_mp4(
+                master_reference_mp4=getattr(film_context, "master_reference_mp4", None) if film_context else None,
+                window_start_s=window_start_s,
+                rendered_mp4=s4_mp4,
+                output_mp4=work_dir / f"stage5_in_context_review_p{attempt}.mp4",
+                pre_roll_s=1.5,
+                max_shot_s=8.0,
+                fps=fps,
+            )
+        except Exception:
+            review_mp4 = None
+
         crit = critique_vfx_candidate(
             video_gcs_uri=s4_vid_uri,
             sheet_path=crit_sheet,
@@ -601,6 +619,7 @@ def run_strict_4stage_shot_pipeline(
             technique="",  # BLIND: zero buzzwords!
             gemini=gemini,
             offline=settings.offline_no_llm,
+            review_video_mp4=review_mp4,
         )
         sc = round(float(crit.score), 1)
         score_trajectory.append(sc)

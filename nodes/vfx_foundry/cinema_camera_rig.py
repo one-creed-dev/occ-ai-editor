@@ -522,11 +522,14 @@ for fi in range(n_frames):
     d_map.inputs["Location"].default_value = (t_s * 0.0055, 0.0, 0.0)
     d_map.inputs["Location"].keyframe_insert(data_path="default_value", frame=fi)
 
-render_list = preview_frames if preview_frames else list(range(n_frames))
+render_list = preview_frames if preview_frames else list(range(0, n_frames, max(1, int(cfg.get("frame_step", 1)))))
 cull_after_f = int(round((tilt_start_s + tilt_dur_s + 0.8) * fps))
 
-if preview_frames:
-    for fi in render_list:
+if preview_frames or int(cfg.get("frame_step", 1)) > 1:
+    # Fast motion pre-viz mode: disable CPU OIDN denoiser overhead so 3D World Captain iterates in ~45s instead of 9m!
+    if int(cfg.get("frame_step", 1)) > 1 and render_engine != "BLENDER_EEVEE":
+        scene.cycles.use_denoising = False
+    for out_idx, fi in enumerate(render_list):
         scene.frame_set(fi)
         tex_obj.hide_render = fi > cull_after_f
         low_deck = bpy.data.objects.get("DriftingCloudDeck_0")
@@ -536,7 +539,8 @@ if preview_frames:
         if not tex_obj.hide_render and os.path.exists(p_path):
             img_tex.filepath = p_path
             img_tex.reload()
-        scene.render.filepath = os.path.join(out_dir, f"frame_{fi:04d}.png")
+        fname = f"frame_{fi:04d}.png" if preview_frames else f"frame_{out_idx:04d}.png"
+        scene.render.filepath = os.path.join(out_dir, fname)
         bpy.ops.render.render(write_still=True)
 else:
     # Phase A: frames where TexLivePlate is still in frustum (skip any already-rendered frames if resuming!)
@@ -599,6 +603,10 @@ def render_blender_3d_sky_tilt(
     preview_frames: list[int] | None = None,
     preview_out_dir: Path | None = None,
     resume_frames_dir: Path | None = None,
+    custom_script_source: str | None = None,
+    scale_wh: tuple[int, int] | None = None,
+    max_render_frames: int | None = None,
+    frame_step: int = 1,
 ) -> Path:
     """Render a TRUE Blender 5.3 Cycles 3D upward camera tilt from untouched 4K footage into a living 3D moonlit sky."""
     blender_bin = _find_blender()
@@ -620,6 +628,10 @@ def render_blender_3d_sky_tilt(
     n_frames = len(raw_frames)
     if n_frames == 0:
         raise RuntimeError(f"Empty video: {input_mp4}")
+    if max_render_frames is not None and max_render_frames > 0:
+        n_frames = min(n_frames, int(max_render_frames))
+        raw_frames = raw_frames[:n_frames]
+    out_w, out_h = scale_wh if scale_wh else (w, h)
 
     # Measure raw frame-0 top-sky pedestal so the 3D void blends invisibly BEFORE Layer 3 Colorist DI!
     import numpy as np
@@ -642,15 +654,16 @@ def render_blender_3d_sky_tilt(
             cv2.imwrite(str(plate_dir / f"plate_{i:04d}.png"), raw_frames[i])
 
         script_p = td_p / "cycles_3d_sky_tilt.py"
-        script_p.write_text(_blender_3d_sky_tilt_script(), encoding="utf-8")
+        script_p.write_text(custom_script_source or _blender_3d_sky_tilt_script(), encoding="utf-8")
         cfg = {
             "plate_dir": str(plate_dir),
             "sky_tex_path": str(sky_plate_path),
             "out_dir": str(out_dir),
-            "width": w,
-            "height": h,
+            "width": out_w,
+            "height": out_h,
             "n_frames": n_frames,
             "fps": fps,
+            "frame_step": max(1, int(frame_step)),
             "tilt_start_s": tilt_start_s,
             "tilt_dur_s": tilt_dur_s,
             "pitch_target_deg": pitch_target_deg,
@@ -686,13 +699,15 @@ def render_blender_3d_sky_tilt(
                         shutil.copy2(src, preview_out_dir / f"frame_{fi:04d}.png")
             return output_mp4
 
+        eff_fps = fps / max(1, int(frame_step))
         dur_s = n_frames / max(1.0, fps)
         tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_3dsky_noaud.mp4")
         enc = subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-framerate", f"{fps:.3f}",
+                "-framerate", f"{eff_fps:.3f}",
                 "-i", str(out_dir / "frame_%04d.png"),
+                "-vf", f"fps={fps:.3f}",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_vid),
             ],

@@ -188,5 +188,35 @@ def test_colorist_gain_wheel_preserves_slog3_face_continuity_while_anchoring_obs
     assert metrics["applied_knobs"]["gain"] == 1.55
 
 
+def test_world_captain_sandboxed_script_edits_and_review_mp4(tmp_path):
+    """3D World Captain must safely apply valid AST script patches, reject syntax errors, and build review .mp4 clips."""
+    import numpy as np
+
+    from core.node_captain import build_in_context_review_mp4
+    from nodes.vfx_foundry.world_captain_3d import apply_sandboxed_script_edits
+
+    base = "x = 0.68\ny = x + 1\n"
+    patched, notes = apply_sandboxed_script_edits(base, [
+        {"find": "x = 0.68", "replace": "x = 0.96"},
+        {"find": "y = x + 1", "replace": "y = (broken syntax"},
+    ])
+    assert "x = 0.96" in patched
+    assert "y = x + 1" in patched  # invalid syntax edit rejected cleanly!
+    assert any("applied cleanly" in n for n in notes)
+    assert any("syntax error rejected" in n for n in notes)
+
+    # Verify build_in_context_review_mp4 creates a real playable .mp4
+    frames = [np.full((120, 160, 3), 60 + i * 2, dtype=np.uint8) for i in range(12)]
+    out_mp4 = build_in_context_review_mp4(
+        master_reference_mp4=None,
+        window_start_s=10.0,
+        rendered_frames_rgb=frames,
+        output_mp4=tmp_path / "review.mp4",
+        fps=24.0,
+    )
+    assert out_mp4 is not None and out_mp4.exists() and out_mp4.stat().st_size > 1024
+
+
+
 
 

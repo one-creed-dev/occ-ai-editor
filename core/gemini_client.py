@@ -336,25 +336,47 @@ class GeminiRouter:
         raw_text = response.text or "{}"
         return response_schema.model_validate(json.loads(raw_text))
 
-    def generate_with_images(
+    def _compress_video_for_inline_review(self, video_path: Path, max_bytes: int = 10 * 1024 * 1024) -> Path:
+        """Ensure an .mp4 sent inline to Gemini Vision is lightweight (<= 10 MB, 640x360 H.264)."""
+        if video_path.stat().st_size <= max_bytes:
+            return video_path
+        import subprocess
+        out = video_path.with_name(f"{video_path.stem}_gemini360p.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(video_path),
+                "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                "-c:v", "libx264", "-crf", "26", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-an",
+                str(out),
+            ],
+            check=True,
+        )
+        return out
+
+    def generate_with_media(
         self,
         *,
         prompt: str,
-        image_paths: list[Path] | None = None,
+        media_paths: list[Path] | None = None,
         tier: ModelTier = "pro",
         temperature: float = 0.25,
     ) -> str:
-        """Invoke Vertex AI Gemini Vision with local image contact sheets and return raw JSON/text."""
+        """Invoke Vertex AI Gemini with local images AND/OR .mp4 video clips (inline bytes) and return raw JSON/text."""
         from google.genai import types
 
         client = self._get_client()
         parts: list[Any] = []
-        for path in image_paths or []:
+        for path in media_paths or []:
             if not path.exists():
                 continue
-            mime_type, _ = mimetypes.guess_type(str(path))
-            mime_type = mime_type or "image/jpeg"
-            parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
+            ext = path.suffix.lower()
+            if ext in (".mp4", ".mov", ".webm"):
+                send_p = self._compress_video_for_inline_review(path)
+                parts.append(types.Part.from_bytes(data=send_p.read_bytes(), mime_type="video/mp4"))
+            else:
+                mime_type, _ = mimetypes.guess_type(str(path))
+                mime_type = mime_type or "image/jpeg"
+                parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
         parts.append(prompt)
 
         target_model = self.model_for(tier)
@@ -367,6 +389,22 @@ class GeminiRouter:
             ),
         )
         return str(response.text or "{}")
+
+    def generate_with_images(
+        self,
+        *,
+        prompt: str,
+        image_paths: list[Path] | None = None,
+        tier: ModelTier = "pro",
+        temperature: float = 0.25,
+    ) -> str:
+        """Invoke Vertex AI Gemini Vision with local image contact sheets and return raw JSON/text."""
+        return self.generate_with_media(
+            prompt=prompt,
+            media_paths=image_paths,
+            tier=tier,
+            temperature=temperature,
+        )
 
     def analyze_clip(
         self,

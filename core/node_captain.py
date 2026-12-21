@@ -63,6 +63,7 @@ class FilmContextPack:
     window_start_s: float
     window_end_s: float
     film_palette_strip_path: Path | None = None
+    master_reference_mp4: Path | None = None
     incoming_frame_rgb: np.ndarray | None = None
     outgoing_frame_rgb: np.ndarray | None = None
     incoming_stats: dict[str, float] = field(default_factory=dict)
@@ -108,6 +109,7 @@ def build_film_context_pack(
         shot_label=shot_label,
         window_start_s=window_start_s,
         window_end_s=window_end_s,
+        master_reference_mp4=master_reference_mp4 if (master_reference_mp4 and master_reference_mp4.exists()) else None,
         lyric_context=lyric_context,
         creative_intent=creative_intent,
     )
@@ -200,6 +202,117 @@ def build_in_context_comparison_strip(
     return output_jpg
 
 
+def build_in_context_review_mp4(
+    *,
+    master_reference_mp4: Path | None,
+    window_start_s: float,
+    rendered_mp4: Path | None = None,
+    rendered_frames_rgb: list[np.ndarray] | None = None,
+    output_mp4: Path,
+    pre_roll_s: float = 1.5,
+    max_shot_s: float = 7.0,
+    fps: float = 24.0,
+    width: int = 640,
+    height: int = 360,
+) -> Path | None:
+    """Build a continuous lightweight .mp4 review clip: [1.5s INCOMING PRE-CUT | UP TO 7s RENDERED SHOT].
+
+    Gives every Node Captain and Layer 5 Blind Critic REAL 24fps video vision right across the splice cut so they
+    immediately catch 2-frame forehead/exposure flashes, clunky camera motion, dead-black gaps, or unnatural skies!
+    """
+    import subprocess
+
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    frames_bgr: list[np.ndarray] = []
+
+    if master_reference_mp4 and master_reference_mp4.exists() and window_start_s > 0.2:
+        mcap = cv2.VideoCapture(str(master_reference_mp4))
+        mfps = float(mcap.get(cv2.CAP_PROP_FPS) or fps)
+        start_f = max(0, int(round((window_start_s - pre_roll_s) * mfps)))
+        end_f = max(start_f + 1, int(round(window_start_s * mfps)))
+        mcap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+        for fi in range(start_f, end_f):
+            ok, bgr = mcap.read()
+            if not ok or bgr is None:
+                break
+            im = cv2.resize(bgr, (width, height))
+            t_abs = fi / max(1.0, mfps)
+            cv2.putText(
+                im,
+                f"INCOMING PRE-CUT {t_abs:.2f}s",
+                (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (120, 210, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            frames_bgr.append(im)
+        mcap.release()
+
+    max_rf = max(1, int(round(max_shot_s * fps)))
+    if rendered_frames_rgb:
+        for i, rgb in enumerate(rendered_frames_rgb[:max_rf]):
+            im = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), (width, height))
+            t_abs = window_start_s + i / max(1.0, fps)
+            cv2.putText(
+                im,
+                f"SHOT {t_abs:.2f}s (+{i / max(1.0, fps):.2f}s)",
+                (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (120, 255, 160),
+                1,
+                cv2.LINE_AA,
+            )
+            frames_bgr.append(im)
+    elif rendered_mp4 and rendered_mp4.exists():
+        rcap = cv2.VideoCapture(str(rendered_mp4))
+        rfps = float(rcap.get(cv2.CAP_PROP_FPS) or fps)
+        max_rf_v = max(1, int(round(max_shot_s * rfps)))
+        for i in range(max_rf_v):
+            ok, bgr = rcap.read()
+            if not ok or bgr is None:
+                break
+            im = cv2.resize(bgr, (width, height))
+            t_abs = window_start_s + i / max(1.0, rfps)
+            cv2.putText(
+                im,
+                f"SHOT {t_abs:.2f}s (+{i / max(1.0, rfps):.2f}s)",
+                (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (120, 255, 160),
+                1,
+                cv2.LINE_AA,
+            )
+            frames_bgr.append(im)
+        rcap.release()
+
+    if not frames_bgr:
+        return None
+
+    enc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", f"{width}x{height}", "-pix_fmt", "bgr24", "-r", f"{fps:.3f}",
+            "-i", "-",
+            "-c:v", "libx264", "-crf", "23", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(output_mp4),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert enc.stdin is not None
+    try:
+        for fr in frames_bgr:
+            enc.stdin.write(fr.tobytes())
+    finally:
+        enc.stdin.close()
+        enc.wait()
+    return output_mp4 if (output_mp4.exists() and output_mp4.stat().st_size > 1024) else None
+
+
 def _extract_json_obj(raw_text: str) -> dict[str, Any]:
     txt = (raw_text or "").strip()
     m = re.search(r"\{[\s\S]*\}", txt)
@@ -237,7 +350,7 @@ class NodeCaptainRuntime:
     def load_node_brain_brief(self) -> str:
         """Load this Captain's own active OCCBrain rules + winning ops_memory recipes."""
         try:
-            rules = self.brain.get_rules_for_node(self.node_id)
+            rules = self.brain.list_node_rules(self.node_id)
             ops = [e for e in self.brain.load_ops_memory().policies if e.node_id == self.node_id]
         except Exception:
             return "(No prior OCC Brain rules loaded)"
@@ -245,7 +358,7 @@ class NodeCaptainRuntime:
         if rules:
             lines.append("ACTIVE NODE RULES:")
             for r in rules[-8:]:
-                lines.append(f"  - [{r.rule_id}] {r.instruction}")
+                lines.append(f"  - [{r.rule_id}] ({r.scope}) {r.title}: {r.directive}")
         if ops:
             lines.append("WINNING PAST RECIPES (ops_memory):")
             for p in ops[-5:]:
@@ -321,16 +434,20 @@ class NodeCaptainRuntime:
         prior_passes: list[dict[str, Any]] | None = None,
         output_stats: dict[str, float] | None = None,
         entry_frame_stats: dict[str, float] | None = None,
+        rendered_video_mp4: Path | None = None,
     ) -> CaptainSelfAudit:
-        """Captain visually audits its OWN output IN CONTEXT ([Incoming | Rendered | Outgoing]) with full pass memory."""
+        """Captain visually audits its OWN output IN CONTEXT (actual 24fps .mp4 video + 6-panel strip + full pass memory)."""
         if self.gemini is None or self.settings.offline_no_llm:
             return CaptainSelfAudit(approved=True, self_score=target_bar, verdict="Offline auto-approve")
 
-        images: list[Path] = []
+        media: list[Path] = []
+        has_vid = bool(rendered_video_mp4 and rendered_video_mp4.exists())
+        if has_vid and rendered_video_mp4 is not None:
+            media.append(rendered_video_mp4)
         if context.film_palette_strip_path and context.film_palette_strip_path.exists():
-            images.append(context.film_palette_strip_path)
+            media.append(context.film_palette_strip_path)
         if rendered_context_strip.exists():
-            images.append(rendered_context_strip)
+            media.append(rendered_context_strip)
 
         prior_lines: list[str] = []
         for h in (prior_passes or []):
@@ -353,7 +470,8 @@ class NodeCaptainRuntime:
             f"YOUR MID-SHOT SCOPES (body of your shot): {json.dumps(output_stats or {})}\n\n"
             f"PRIOR PASSES THIS SESSION (ZERO AMNESIA — DO NOT OSCILLATE OR REPEAT!):\n{prior_block}\n\n"
             f"PARAMETERS YOU CAN ADJUST IF NOT GOOD ENOUGH:\n{self.param_schema_doc}\n\n"
-            "Look directly at the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
+            "Look directly at the 24fps IN-CONTEXT VIDEO CLIP (if attached — showing 1.5s INCOMING PRE-CUT right into your SHOT) "
+            "AND the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
             "- ENTRY CONTINUITY LAW (NON-NEGOTIABLE): Compare Panel 1 (INCOMING) directly against Panel 2 (your entry shot) "
             "AND compare INCOMING SCOPES `p98` vs YOUR ENTRY FRAME-0 SCOPES `p98`! "
             "If the actor/subject dims or jumps at the cut (e.g., `entry_f0 p98` dropped significantly below `incoming p98`), "
@@ -368,12 +486,20 @@ class NodeCaptainRuntime:
             '"next_params": { ... }, "generalizable_lesson": "..."}'
         )
         try:
-            raw = self.gemini.generate_with_images(
-                prompt=prompt,
-                image_paths=images,
-                tier="pro",
-                temperature=0.2,
-            )
+            if hasattr(self.gemini, "generate_with_media"):
+                raw = self.gemini.generate_with_media(
+                    prompt=prompt,
+                    media_paths=media,
+                    tier="pro",
+                    temperature=0.2,
+                )
+            else:
+                raw = self.gemini.generate_with_images(
+                    prompt=prompt,
+                    image_paths=media,
+                    tier="pro",
+                    temperature=0.2,
+                )
             data = _extract_json_obj(raw)
             sc = float(data.get("self_score", 6.5))
             approved = bool(data.get("approved", False)) and sc >= target_bar
@@ -431,6 +557,19 @@ class NodeCaptainRuntime:
                 fps=fps,
                 title_prefix=f"{self.node_id.upper()} P{p_idx}",
             )
+            review_mp4: Path | None = None
+            try:
+                review_mp4 = build_in_context_review_mp4(
+                    master_reference_mp4=context.master_reference_mp4,
+                    window_start_s=context.window_start_s,
+                    rendered_frames_rgb=frames_out,
+                    output_mp4=work_dir / f"{self.node_id}_self_audit_p{p_idx}.mp4",
+                    pre_roll_s=1.5,
+                    max_shot_s=6.5,
+                    fps=fps,
+                )
+            except Exception:
+                review_mp4 = None
             entry_f0_stats = measure_frame_tonal_stats(frames_out[0]) if frames_out else {}
             mid_out_stats = measure_frame_tonal_stats(frames_out[len(frames_out) // 2]) if frames_out else {}
             audit = self.self_audit_in_context(
@@ -442,6 +581,7 @@ class NodeCaptainRuntime:
                 prior_passes=history,
                 output_stats=mid_out_stats,
                 entry_frame_stats=entry_f0_stats,
+                rendered_video_mp4=review_mp4,
             )
             history.append({
                 "pass": p_idx,

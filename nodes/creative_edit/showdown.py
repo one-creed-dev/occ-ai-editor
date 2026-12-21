@@ -776,19 +776,30 @@ def critique_vfx_candidate(
     technique: str,
     gemini: GeminiRouter | None,
     offline: bool = False,
+    review_video_mp4: Path | None = None,
 ) -> _CandidateCriticLLM:
     if offline or gemini is None:
         return _CandidateCriticLLM(score=7.5, summary=f"Offline evaluation for {candidate_title}.")
     # TRACK A (BLIND ARTISTIC DIRECTOR): NEVER expose buzzwords/engine names ("MediaPipe", "Blender 5.3", "478-pt")
     # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels ruthlessly!
+    has_video = bool(review_video_mp4 and review_video_mp4.exists())
+    video_note = (
+        "\nIMPORTANT: You are watching the ACTUAL 24fps IN-CONTEXT VIDEO CLIP (including 1.5s of INCOMING PRE-CUT footage "
+        "immediately before the shot, labeled in the top-left corner) PLUS the 6-panel contact sheet. "
+        "WATCH THE VIDEO CAREFULLY IN MOTION: check the exact cut boundary for any 1–2 frame forehead/face brightness flash "
+        "or jump, judge whether camera motion feels smooth and motivated from start to finish (NOT flat/stiff at the bottom "
+        "or dead-black mid-tilt), and judge whether the sky, clouds, moon, or VFX feel genuinely photographed on 35mm film!\n"
+        if has_video
+        else ""
+    )
     prompt = f"""You are a ruthless Hollywood & French-Cinema Artistic Director conducting a BLIND pixel-only audit for: '{set_piece_title}'.
-You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.
+You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.{video_note}
 
 MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
 1. Floating / pasted / unintegrated overlay look (any composited element clearly hovering in front of the live footage without matching camera focus, depth, refraction, or scene lighting): HARD CAP <= 5.0.
-2. Obvious symmetrical CGI / radial protractor patterns / cheap unlit stock graphic / cheesy flash: HARD CAP <= 6.0.
-3. Sudden Frame-1 background swap or bokeh jump BEFORE camera motion begins: HARD CAP <= 5.5.
-4. Blank / empty dead seconds where action or B-roll disappears unintentionally: HARD CAP <= 5.0.
+2. Obvious symmetrical CGI / radial protractor patterns / cheap unlit stock graphic / artificial CG sphere moon / cheesy flash: HARD CAP <= 6.0.
+3. Sudden Frame-1 background swap, bokeh jump, or forehead/face luminance flash right at the INCOMING PRE-CUT -> SHOT boundary: HARD CAP <= 5.5.
+4. Blank / empty dead seconds where action, clouds, or B-roll disappear unintentionally into pure black: HARD CAP <= 5.0.
 5. Accidental AI face/identity morphing of the real performer: HARD CAP <= 2.0.
 6. Color grade jump or random subtitle font change mid-shot: DEDUCT -1.5.
 7. 8.5–9.5 is reserved STRICTLY for cinema shots where a 40-year veteran film editor genuinely couldn't tell how it was faked.
@@ -796,24 +807,29 @@ MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
 OUTPUT TWO SEPARATE TRACKS IN JSON:
 - Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Pure brutal artistic verdict on whether this looks truly Hollywood/French-cinema or amateur.
 - Track B (`tech_post_mortem`): Concrete technical diagnosis of what visual mechanism failed or succeeded so the Node Captain can upgrade its process next iteration (NEVER let Track B inflate `score`!)."""
-    media = [sheet_path] if (sheet_path and sheet_path.exists()) else None
+    media: list[Path] = []
+    if has_video and review_video_mp4 is not None:
+        media.append(review_video_mp4)
+    if sheet_path and sheet_path.exists():
+        media.append(sheet_path)
     try:
+        # Prefer reliable inline local video bytes over GCS URI (avoids Vertex IAM silent fallback to stills!)
         return gemini.generate_structured(
             capability="visual_critic",
             prompt=prompt,
             response_schema=_CandidateCriticLLM,
-            media_paths=media,
-            gcs_media_uris=[video_gcs_uri],
+            media_paths=media or None,
+            gcs_media_uris=None if has_video else ([video_gcs_uri] if video_gcs_uri else None),
             temperature=0.10,
         )
     except Exception as exc:
-        if media:
+        if sheet_path and sheet_path.exists():
             try:
                 return gemini.generate_structured(
                     capability="visual_critic",
                     prompt=prompt + f" (Fallback sheet-only: {exc})",
                     response_schema=_CandidateCriticLLM,
-                    media_paths=media,
+                    media_paths=[sheet_path],
                     temperature=0.10,
                 )
             except Exception:

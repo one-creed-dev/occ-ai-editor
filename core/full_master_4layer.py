@@ -709,13 +709,35 @@ def fast_resplice_shot_into_master(
         if lv.level in ("L1_cinema_polish", "L2_vfx_showdown"):
             lv.full_video_uri = new_uri
     if target_sd:
+        from datetime import UTC, datetime
+
+        from nodes.creative_edit.showdown import VFXCandidateResult
+
         for sd in getattr(ladder, "vfx_showdowns", []) or []:
-            if sd.set_piece_id == target_sd and getattr(sd, "top3", None):
-                c0 = sd.top3[0]
-                c0.video_uri = chosen.video_uri
-                c0.critic_score = chosen.blind_artistic_score
-                c0.critic_summary = chosen.artistic_verdict
-                if chosen.frame_uri:
-                    c0.contact_sheet_uri = chosen.frame_uri
+            if sd.set_piece_id == target_sd:
+                # Preserve previous distinct contenders in Studio L2 instead of overwriting top3[0] in place!
+                existing = list(getattr(sd, "top3", []) or [])
+                for c in existing:
+                    c.is_winner = False
+                new_cid = f"v82_{shot_id}_p{attempt}_{int(datetime.now(UTC).timestamp())}"
+                new_cand = VFXCandidateResult(
+                    candidate_id=new_cid,
+                    set_piece_id=target_sd,
+                    title=f"{shot_run.label} · Pass #{attempt} (Active)",
+                    technique="Autonomous 5-Layer Node Captains (Video Vision + Pre-Viz Loop)",
+                    engine_used="autonomous_node_captains",
+                    video_uri=chosen.video_uri,
+                    contact_sheet_uri=chosen.frame_uri or (existing[0].contact_sheet_uri if existing else ""),
+                    critic_score=chosen.blind_artistic_score,
+                    critic_summary=chosen.artistic_verdict,
+                    selected_for_top3=True,
+                    is_winner=True,
+                    params={"attempt": attempt, "kept": True},
+                )
+                # Keep the new active pass FIRST + up to 3 distinct prior versions for side-by-side comparison!
+                dedup_prev = [c for c in existing if c.video_uri != chosen.video_uri][:3]
+                sd.top3 = [new_cand, *dedup_prev]
+                sd.total_internal_candidates = max(sd.total_internal_candidates + 1, len(sd.top3))
+                sd.winner_candidate_id = new_cid
     lsvc.save(ladder)
     return new_uri

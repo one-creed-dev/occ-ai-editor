@@ -27,6 +27,12 @@ import cv2
 import numpy as np
 
 from core.config import OCCSettings
+from core.constitution import (
+    CaptainRunDebrief,
+    DepartmentProfileStore,
+    format_constitution_for_prompt,
+    format_department_profile_for_prompt,
+)
 from core.gemini_client import GeminiRouter
 from core.node_captain import (
     FilmContextPack,
@@ -35,6 +41,7 @@ from core.node_captain import (
     build_in_context_comparison_strip,
     build_in_context_review_mp4,
     measure_frame_tonal_stats,
+    measure_shot_exposure_envelope,
 )
 from core.storage import StorageBackend
 from core.tool_forge_agent import CapabilityGapRequest, ToolForgeAgent
@@ -172,7 +179,10 @@ def run_3d_world_captain_layer2(
         gemini=gemini,
         max_forges_per_session=2,
         max_invocations_per_session=max_forged_tool_invocations,
+        allow_generative_ai=False,
     )
+    profile_store = DepartmentProfileStore(settings, storage)
+    dept_prof = profile_store.load("3d_set_world")
     forged_events: list[dict[str, Any]] = []
     tool_ctx: dict[str, Any] = {
         "settings": settings,
@@ -272,7 +282,9 @@ def run_3d_world_captain_layer2(
             else ""
         )
         plan_prompt = (
-            f"You are the **3D World & Cinema Camera Captain** (`3d_set_world`) for One Creed Collective.\n"
+            f"You are the **3D World & Camera Captain** (`3d_set_world`) for One Creed Collective.\n"
+            f"{format_constitution_for_prompt()}\n\n"
+            f"{format_department_profile_for_prompt(dept_prof)}\n"
             f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
             f"DIRECTOR BRIEF (YOUR PRIMARY MISSION — SOLVE EVERY POINT HONESTLY!):\n{director_brief}\n"
             f"{l5_block}\n"
@@ -281,16 +293,13 @@ def run_3d_world_captain_layer2(
             f"INCOMING NEIGHBOR SCOPES: {json.dumps(context.incoming_stats)}\n\n"
             f"{brain_brief}\n\n"
             f"{tool_forge.describe_toolbelt('3d_set_world')}\n\n"
-            f"AVAILABLE SKY PLATES (currently on shelf — notice if these are static JPEGs or overly dramatic!): {plate_keys}\n"
+            f"AVAILABLE SKY PLATES (optional): {plate_keys}\n"
             f"RIG PARAMETERS YOU CONTROL:\n{WORLD_CAPTAIN_PARAM_SCHEMA}\n"
             f"STARTING DEFAULTS: {json.dumps(cur_params)}\n\n"
-            f"SELF-UPGRADING CAPABILITY ESCALATION:\n"
-            "If you diagnose that your current built-in tools or static image plates CANNOT genuinely deliver what the Director "
-            "or Layer 5 Critic needs (for instance, if every plate on your shelf is an overly dramatic static JPEG and you need a "
-            "reusable tool to generate/loop a calm, subtle, realistic living midnight night sky .mp4 — 0% AI on humans!), "
-            "DO NOT SETTLE! Escalate a `capability_gap` object with `needed: true` and `initial_invoke_params` so the internal "
-            "`ToolForgeAgent` builds, verifies, and runs the new tool for you right now!\n\n"
-            f"CURRENT BLENDER PYTHON SCENE SCRIPT SOURCE (YOU OWN THIS — INSPECT IT AND FIX ANY ISSUES WITH `script_edits`!):\n"
+            "YOU OWN THIS BLENDER PYTHON SCENE SCRIPT — if the current script uses dated 2D shortcuts or lacks "
+            "real Hollywood 2024 3D craft (e.g., real Cycles Principled Volume clouds, proper lighting, clean geometry), "
+            "UPGRADE YOUR OWN BLENDER PYTHON SCRIPT directly via `script_edits`!\n\n"
+            f"CURRENT BLENDER PYTHON SCENE SCRIPT SOURCE:\n"
             f"```python\n{cur_script}\n```\n\n"
             "Inspect the images, musical beat timings, and the Blender Python script carefully. Choose your exact `params`, any "
             "`script_edits`, AND optionally `capability_gap` / `invoke_forged_tool`.\n"
@@ -436,7 +445,8 @@ def run_3d_world_captain_layer2(
                 f"{musical_context_block}\n"
                 f"{tool_forge.describe_toolbelt('3d_set_world')}\n\n"
                 f"CURRENT PARAMS (Pre-Viz #{p_idx}): {json.dumps(cur_params)}\n"
-                f"ENTRY FRAME-0 SCOPES: {json.dumps(measure_frame_tonal_stats(pv_frames[0]) if pv_frames else {})}\n"
+                f"ENTRY FRAME-0 SCOPES (includes `top_p98` upper-third/forehead!): {json.dumps(measure_frame_tonal_stats(pv_frames[0]) if pv_frames else {})}\n"
+                f"FULL-SHOT EXPOSURE ENVELOPE (check peak brightness across ENTIRE shot!): {json.dumps(measure_shot_exposure_envelope(pv_frames, pv_fps) if pv_frames else {})}\n"
                 f"INCOMING SCOPES: {json.dumps(context.incoming_stats)}\n"
                 f"PRIOR PRE-VIZ PASSES (ZERO AMNESIA):\n{prior_lines}\n\n"
                 f"AVAILABLE SKY PLATES: {plate_keys}\n"
@@ -544,7 +554,7 @@ def run_3d_world_captain_layer2(
     )
     print(f"  [3D World Captain Final HD Render DONE in {time.time()-t_hd:.1f}s] -> {final_mp4}", flush=True)
 
-    # Persist winning recipe + generalizable lesson into OCCBrain!
+    # Persist winning recipe + update 3D World Captain's live Department Debrief in GCS!
     if best_score >= 6.5:
         try:
             captain.brain.record_tool_win(
@@ -556,6 +566,18 @@ def run_3d_world_captain_layer2(
             )
         except Exception:
             pass
+    try:
+        if dept_prof is not None:
+            dept_prof.last_run_debrief = CaptainRunDebrief(
+                run_status="clean" if best_score >= target_bar else "friction",
+                how_we_got_here=f"Ran {len(history)} full-tilt pre-viz pass(es) on {context.shot_label} -> {best_score}/10. {history[-1]['verdict'][:240] if history else ''}",
+                winning_take_summary=f"Winning pass ({best_score}/10): tilt={best_params.get('tilt_start_s')}s+{best_params.get('tilt_dur_s')}s, sky={win_plate}, 3d_moon={best_params.get('use_3d_moon')}",
+            )
+            if best_lesson and best_lesson not in dept_prof.principles_and_learnings:
+                dept_prof.principles_and_learnings = (dept_prof.principles_and_learnings + [best_lesson])[-15:]
+            profile_store.save(dept_prof)
+    except Exception:
+        pass
 
     final_frames, _ = _read_rgb_frames(final_mp4)
     metrics = {

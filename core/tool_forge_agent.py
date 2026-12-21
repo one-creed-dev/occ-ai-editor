@@ -28,52 +28,20 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from core.config import OCCSettings
+from core.constitution import format_constitution_for_prompt
 from core.gemini_client import GeminiRouter
 from core.occ_brain import OCCBrain
 from core.schemas import DagNodeId, ProcessImprovementProposal, utc_now
 from core.storage import StorageBackend
 
-RUNTIME_CAPABILITIES_MANIFEST = """
-AVAILABLE SANCTIONED RUNTIME PRIMITIVES INSIDE THIS WORKER CONTAINER:
-1. Vertex AI Veo Video Generation (STRICTLY BUDGET-GUARDED, ALREADY PROVEN IN THIS PROJECT):
-   ```python
-   from nodes.creative_edit.showdown import LadderService, generate_budgeted_veo_vfx_plate
-   # Signature:
-   # uri = generate_budgeted_veo_vfx_plate(
-   #     project_id=project_id, plate_id=plate_id, prompt=prompt,
-   #     settings=settings, storage=storage, ladder_svc=LadderService(settings, storage),
-   #     estimated_gbp=0.85, aspect_ratio="16:9", duration_seconds=6,  # 4, 6, or 8 seconds!
-   # )
-   # local_mp4 = storage.materialize_uri(uri, work_dir)
-   ```
-   - IMPORTANT: NEVER use generative AI on Tex's face or body! Use Veo ONLY for pure environments, atmospheric skies, clouds, mist, or abstract B-roll textures (0% humans/faces!).
-2. Vertex AI Imagen 3 High-Res Image Generation:
-   ```python
-   from google import genai
-   from google.genai import types
-   client = genai.Client(vertexai=True, project=settings.gcp_project_id, location="us-central1")
-   resp = client.models.generate_images(
-       model="imagen-3.0-generate-002",
-       prompt=prompt,
-       config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9"),
-   )
-   img_bytes = resp.generated_images[0].image.image_bytes
-   ```
-3. FFmpeg CLI (`subprocess.run(["ffmpeg", ...], check=True)`):
-   - Seamless video looping / ping-pong / crossfade extension (e.g. extending a 6s clip cleanly to 20s via reverse-pingpong or smooth xfade loop!), scaling, grain matching, frame extraction, slow-motion interpolation (`minterpolate` or `setpts`).
-4. Headless Blender 4.3.2 Cycles GPU (`/usr/local/blender/blender`, NVIDIA L4 OPTIX/CUDA) — supports `ShaderNodeTexImage` with `.mp4` `source='MOVIE'`, procedural 3D volumes, cameras, and shaders.
-5. OpenCV (`cv2`), NumPy (`numpy`), SciPy (`scipy`), Pillow (`PIL.Image`).
-6. Standard `context` dict passed to `run(params: dict, work_dir: Path, context: dict) -> dict`:
-   - `context["settings"]`: `OCCSettings`
-   - `context["storage"]`: `StorageBackend`
-   - `context["project_id"]`: `str`
-   - `context["shot_id"]`: `str`
-   - `context["window_start_s"]`: `float`
-   - `context["window_end_s"]`: `float`
-   - `context["bpm"]`: `float`
-   - `context["beat_timestamps_rel_s"]`: `list[float]`
-   - `context["lyric_phrase_cues"]`: `list[dict]`
-"""
+GENAI_BLOCKED_TOKENS = (
+    "generate_budgeted_veo_vfx_plate",
+    "generate_videos",
+    "generate_images",
+    "imagen-3",
+    "veo-3",
+    "veo-2",
+)
 
 
 class CapabilityGapRequest(BaseModel):
@@ -85,6 +53,7 @@ class CapabilityGapRequest(BaseModel):
     why_current_tools_failed: str = ""
     desired_input_schema: str = ""
     desired_output_description: str = ""
+    craft_exhaustion_report: str = ""
 
 
 class ForgedToolSpec(BaseModel):
@@ -132,6 +101,7 @@ class ToolForgeAgent:
         forge_root: Path | None = None,
         max_forges_per_session: int = 2,
         max_invocations_per_session: int = 2,
+        allow_generative_ai: bool = False,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -140,6 +110,7 @@ class ToolForgeAgent:
         self.forge_root = forge_root or (Path(__file__).resolve().parent.parent / "nodes" / "forged_tools")
         self.max_forges_per_session = max_forges_per_session
         self.max_invocations_per_session = max_invocations_per_session
+        self.allow_generative_ai = allow_generative_ai
         self._forged_this_session = 0
         self._invocations_this_session = 0
 
@@ -202,8 +173,8 @@ class ToolForgeAgent:
         return "\n".join(lines)
 
     @staticmethod
-    def validate_forged_code(code: str, module_path: Path) -> tuple[bool, str]:
-        """Validate forged tool Python code with AST safety checks + isolated module import & `run` signature check."""
+    def validate_forged_code(code: str, module_path: Path, *, allow_generative_ai: bool = False) -> tuple[bool, str]:
+        """Validate forged tool Python code with AST safety checks, Hollywood-2024 GenAI lock, and import smoke test."""
         try:
             tree = ast.parse(code)
         except SyntaxError as exc:
@@ -214,6 +185,16 @@ class ToolForgeAgent:
         for tok in forbidden_tokens:
             if tok in code:
                 return False, f"Security guardrail rejected forbidden token: {tok}"
+
+        # Hollywood 2024 Craft-First Law: block Veo/Imagen generative AI unless explicitly unlocked by Director!
+        if not allow_generative_ai:
+            low = code.lower()
+            for gtok in GENAI_BLOCKED_TOKENS:
+                if gtok in low:
+                    return False, (
+                        f"HOLLYWOOD 2024 CRAFT-FIRST LAW BLOCKED `{gtok}`: Generative AI is LOCKED (last resort only). "
+                        "Build this tool with real craft (Blender Cycles 3D volumetrics/shaders, OpenCV, SciPy, FFmpeg) instead!"
+                    )
 
         has_run = any(isinstance(n, ast.FunctionDef) and n.name == "run" for n in tree.body)
         if not has_run:
@@ -269,21 +250,20 @@ class ToolForgeAgent:
                 f"DESIRED INPUTS: {gap.desired_input_schema}\n"
                 f"DESIRED OUTPUTS: {gap.desired_output_description}\n"
                 f"PREVIOUS BUILD ERROR (if retrying): {last_err or 'First attempt.'}\n\n"
-                f"{RUNTIME_CAPABILITIES_MANIFEST}\n\n"
+                f"{format_constitution_for_prompt()}\n\n"
+                "Choose the best real-craft libraries/tools installed in this Python/Linux worker environment "
+                "(e.g., Blender CLI, OpenCV, NumPy, SciPy, Pillow, FFmpeg) based on the problem — DO NOT rely on a "
+                "pre-baked capability script list or generative AI shortcuts unless explicitly unlocked with justification.\n\n"
                 "STRICT CONTRACT FOR YOUR MODULE:\n"
                 "1. Define `def run(params: dict[str, Any], work_dir: Path, context: dict[str, Any]) -> dict[str, Any]:`.\n"
                 "2. Always accept `work_dir` as `Path(work_dir)` and create it cleanly.\n"
                 "3. Return a dict with at least:\n"
                 '   `{"status": "ok", "output_path": "<absolute Path string to generated .mp4/.jpg/.png if media>", '
                 '"asset_kind": "video" | "image" | "data", "asset_key": "<short key>", "notes": "...", "data": {...}}`.\n'
-                "4. If generating video/image plates via Veo or Imagen:\n"
-                "   - ALWAYS use `generate_budgeted_veo_vfx_plate` (NEVER bypass the £20 budget guard!) and NEVER put humans/faces in prompts.\n"
-                "   - ALWAYS compute a deterministic `plate_id` (e.g. `hashlib.sha256(prompt.strip().lower().encode()).hexdigest()[:10]`) "
-                "instead of random UUIDs so retries hit the GCS cache and NEVER double-spend Veo credits!\n"
-                "   - ALWAYS convert directory/file strings via `Path(...)` before using the `/` operator (`str / str` raises TypeError!).\n"
-                "   - If the shot needs >6s of calm continuous sky/environment video, use FFmpeg smooth ping-pong/xfade looping "
-                "(e.g., forward + reversed clip or crossfaded loop) so the returned `.mp4` covers the full requested `duration_s` seamlessly with ZERO jump cuts!\n"
-                "5. Keep the module 100% self-contained, resilient, cleanly typed, and fast to import.\n\n"
+                "4. HOLLYWOOD 2024 CRAFT-FIRST LAW: Build with real craft (Blender Cycles 3D geometry/volumetrics, "
+                "physical shaders, OpenCV/SciPy optical math, FFmpeg) — ZERO generative AI (Veo/Imagen is LOCKED!).\n"
+                "5. ALWAYS convert directory/file strings via `Path(...)` before using the `/` operator (`str / str` raises TypeError!).\n"
+                "6. Keep the module 100% self-contained, resilient, cleanly typed, and fast to import.\n\n"
                 "Return ONLY valid JSON:\n"
                 '{"description": "1-sentence description of what this tool does", '
                 '"input_schema": "concise param docs", "python_code": "...full python module source..."}'
@@ -295,7 +275,7 @@ class ToolForgeAgent:
                 if not code:
                     last_err = "Empty python_code returned."
                     continue
-                ok, msg = self.validate_forged_code(code, mod_path)
+                ok, msg = self.validate_forged_code(code, mod_path, allow_generative_ai=self.allow_generative_ai)
                 if not ok:
                     last_err = msg
                     print(f"  [ToolForge Attempt {attempt}/{max_build_attempts}] Validation failed: {msg}", flush=True)
@@ -360,6 +340,17 @@ class ToolForgeAgent:
         if match is None:
             return False
         mp = Path(match.module_path)
+        if not self.allow_generative_ai and mp.exists():
+            low_src = mp.read_text(encoding="utf-8", errors="ignore").lower()
+            for gtok in GENAI_BLOCKED_TOKENS:
+                if gtok in low_src:
+                    return {
+                        "status": "blocked_by_hollywood_2024_law",
+                        "notes": (
+                            f"Tool `{tool_name}` calls generative AI (`{gtok}`), which is LOCKED by the Hollywood 2024 "
+                            "Craft-First Law! Solve this with native Blender 3D / real craft first!"
+                        ),
+                    }
         if not mp.exists():
             return False
         broken_code = mp.read_text(encoding="utf-8")
@@ -370,7 +361,7 @@ class ToolForgeAgent:
             f"PARAMS THAT TRIGGERED THE ERROR: {json.dumps(params_used)}\n\n"
             f"EXACT RUNTIME TRACEBACK:\n```\n{error_traceback[-2000:]}\n```\n\n"
             f"CURRENT BROKEN PYTHON MODULE:\n```python\n{broken_code}\n```\n\n"
-            f"{RUNTIME_CAPABILITIES_MANIFEST}\n\n"
+            f"{format_constitution_for_prompt()}\n\n"
             "Fix the exact root cause cleanly (e.g., ensure `Path(...)` is always used instead of `str / str`, "
             "use deterministic prompt-hashed `plate_id` for Veo so retries hit GCS cache cleanly, and verify all return keys).\n"
             "Return ONLY valid JSON:\n"
@@ -382,7 +373,7 @@ class ToolForgeAgent:
             fixed_code = str(data.get("python_code") or "").strip()
             if not fixed_code:
                 return False
-            ok, msg = self.validate_forged_code(fixed_code, mp)
+            ok, msg = self.validate_forged_code(fixed_code, mp, allow_generative_ai=self.allow_generative_ai)
             if not ok:
                 print(f"  [ToolForge Repair FAILED validation] {msg}", flush=True)
                 return False
@@ -420,6 +411,17 @@ class ToolForgeAgent:
         if match is None:
             return {"status": "error", "notes": f"Forged tool '{tool_name}' not found for node '{node_id}'."}
         mp = Path(match.module_path)
+        if not self.allow_generative_ai and mp.exists():
+            low_src = mp.read_text(encoding="utf-8", errors="ignore").lower()
+            for gtok in GENAI_BLOCKED_TOKENS:
+                if gtok in low_src:
+                    return {
+                        "status": "blocked_by_hollywood_2024_law",
+                        "notes": (
+                            f"Tool `{tool_name}` calls generative AI (`{gtok}`), which is LOCKED by the Hollywood 2024 "
+                            "Craft-First Law! Solve this with native Blender 3D / real craft first!"
+                        ),
+                    }
         last_err = ""
         for attempt in range(max_auto_repairs + 1):
             try:

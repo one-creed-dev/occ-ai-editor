@@ -299,6 +299,31 @@ def test_tool_forge_agent_autonomously_forges_verifies_and_invokes_tool(tmp_path
     assert healed["status"] == "ok"
     assert Path(healed["output_path"]).read_text() == "healed"
 
+    # 4. Verify Hollywood 2024 Craft-First Law blocks Veo/Imagen by default (allow_generative_ai=False)
+    ok_veo, msg_veo = forge.validate_forged_code(
+        "from nodes.creative_edit.showdown import generate_budgeted_veo_vfx_plate\n"
+        "def run(params, work_dir, context):\n    return {'status': 'ok'}\n",
+        tmp_path / "veo_blocked.py",
+        allow_generative_ai=False,
+    )
+    assert not ok_veo and "hollywood 2024" in msg_veo.lower()
+
+    # 5. Verify Studio Constitution & 7-day weekly tech-check logic
+    from core.constitution import STUDIO_CONSTITUTION, DepartmentProfile, needs_weekly_tech_check
+
+    assert len(STUDIO_CONSTITUTION) == 5
+    p_old = DepartmentProfile(
+        node_id="3d_set_world",
+        captain_title="3D World & Camera Captain",
+        layer_id="int_vfx_foundry",
+        layer_title="Layer 2 · VFX & 3D World",
+        last_tech_check_date="2026-01-01",
+    )
+    assert needs_weekly_tech_check(p_old) is True
+    p_fresh = p_old.model_copy(update={"last_tech_check_date": "2026-12-21"})
+    assert needs_weekly_tech_check(p_fresh) is False
+
+
 
 
 

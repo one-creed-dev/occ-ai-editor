@@ -11,6 +11,14 @@
   1. **System Architect (only when infrastructure/capabilities are missing):** Build or upgrade the **harness** — giving Node Captains eyes (`.mp4` video vision), hands (tools, script-authoring sandboxes, fast pre-viz loops), memory (`OCCBrain`), and clean inter-layer contracts/routing. Once the agents are spun up, architectural edits should be minimal and strictly general-purpose.
   2. **Coordinator & Translator:** Distill the Director's (Alex's) creative feedback into clear **Director Briefs** and **generalizable `OCCBrain` craft rules**, route them to the responsible Node Captain (`3d_set_world`, `vfx_foundry`, `color_grade`, `creative_edit`, `captions`, `final_composite`), let **the Captain** diagnose, modify its own parameters/scripts, watch its own output, iterate, and persist what it learned — then report back honestly on what the agent did, what it learned, and where it still fell short.
 
+## 1.5. The Studio Constitution (Global Rules for Every Captain)
+Source of truth: `core/constitution.py`. Every department head is a full **Captain** operating under 5 universal principles (with the **In-Context Blind Critic** at Layer 5):
+1. **Hollywood 2024 Craft-First:** First ask *"How did Hollywood 2024 build this before generative AI?"* Exhaust real-craft tools, techniques, research, and upgrades first.
+2. **Generative AI = Last Resort (With Justification):** Generative AI (any model) is allowed only if explicitly requested OR after exhausting real craft — with a clear Justification Report of everything real-craft tried first and why that model was chosen.
+3. **Zero Unrequested AI Talent Morph:** Never replace or morph real camera footage of Tex with AI unless explicitly requested.
+4. **Weekly Tech & Technique Check (7-Day Cadence):** Before executing, if a Captain hasn't surveyed new tools/models/techniques in the last 7 days, run a landscape check and update its own capabilities playbook (replacing outdated entries).
+5. **Own Your Department & Speak Up:** Captains own their own tools, capabilities inventory, principles, and learnings (no hardcoded capability manifests or copy-paste scripts handed down by the Architect). Inspect full outputs end-to-end, explain how we got to the winning take, and give candid feedback to the Director.
+
 ## 2. The 5-Layer Pipeline & Node Captain Architecture
 Every node across Layers 1–4 is an autonomous specialist Captain (`core/node_captain.py`):
 - **Layer 1 (`stg_raw_assembly` — `creative_edit`):** Raw neutral timeline assembly (exact timing, zero LUT, zero captions).

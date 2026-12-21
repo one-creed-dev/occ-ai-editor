@@ -28,6 +28,12 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from core.config import OCCSettings
+from core.constitution import (
+    CaptainRunDebrief,
+    DepartmentProfileStore,
+    format_constitution_for_prompt,
+    format_department_profile_for_prompt,
+)
 from core.gemini_client import GeminiRouter
 from core.occ_brain import OCCBrain
 from core.schemas import DagNodeId
@@ -76,10 +82,13 @@ class FilmContextPack:
 
 
 def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
-    """Measure key luminance & texture stats on a single RGB frame for Captain context."""
+    """Measure full-frame + spatial-zone (top/forehead, mid, bottom) luminance & grain stats for Captain context."""
     if rgb is None or rgb.size == 0:
         return {}
     g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    h = g.shape[0]
+    t_end = max(1, h // 3)
+    m_end = max(t_end + 1, (2 * h) // 3)
     hp = g - cv2.GaussianBlur(g, (5, 5), 1.2)
     return {
         "p05": round(float(np.percentile(g, 5)), 4),
@@ -91,7 +100,37 @@ def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
         "p90": round(float(np.percentile(g, 90)), 4),
         "p95": round(float(np.percentile(g, 95)), 4),
         "p98": round(float(np.percentile(g, 98)), 4),
+        "top_p98": round(float(np.percentile(g[:t_end, :], 98)), 4),
+        "mid_p98": round(float(np.percentile(g[t_end:m_end, :], 98)), 4),
+        "bot_p98": round(float(np.percentile(g[m_end:, :], 98)), 4),
         "grain_std": round(float(np.std(hp)), 4),
+    }
+
+
+def measure_shot_exposure_envelope(frames_rgb: list[np.ndarray], fps: float = 24.0) -> dict[str, float]:
+    """Measure exposure envelope across the ENTIRE shot (catches mid-shot sky blowouts / 'gates of heaven'!)."""
+    if not frames_rgb:
+        return {}
+    step = max(1, len(frames_rgb) // 24)
+    peak_p98 = -1.0
+    peak_t_s = 0.0
+    peak_p75 = 0.0
+    p98_vals: list[float] = []
+    for idx in range(0, len(frames_rgb), step):
+        g = cv2.cvtColor(frames_rgb[idx], cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        p98 = float(np.percentile(g, 98))
+        p75 = float(np.percentile(g, 75))
+        p98_vals.append(p98)
+        if p98 > peak_p98:
+            peak_p98 = p98
+            peak_p75 = p75
+            peak_t_s = idx / max(1.0, fps)
+    return {
+        "shot_peak_p98": round(peak_p98, 4),
+        "shot_peak_p75": round(peak_p75, 4),
+        "shot_peak_t_s": round(peak_t_s, 2),
+        "shot_median_p98": round(float(np.median(p98_vals)), 4),
+        "shot_min_p98": round(float(np.min(p98_vals)), 4),
     }
 
 
@@ -426,6 +465,7 @@ class NodeCaptainRuntime:
         self.storage = storage
         self.gemini = gemini
         self.brain = OCCBrain(settings, storage)
+        self.profile_store = DepartmentProfileStore(settings, storage)
 
     def load_node_brain_brief(self) -> str:
         """Load this Captain's own active OCCBrain rules + winning ops_memory recipes."""
@@ -458,6 +498,8 @@ class NodeCaptainRuntime:
             return CaptainPlanDecision(rationale="Offline deterministic fallback", params=dict(default_params))
 
         brain_brief = self.load_node_brain_brief()
+        dept_prof = self.profile_store.load(self.node_id)
+        dept_brief = format_department_profile_for_prompt(dept_prof)
         images: list[Path] = []
         if context.film_palette_strip_path and context.film_palette_strip_path.exists():
             images.append(context.film_palette_strip_path)
@@ -467,6 +509,8 @@ class NodeCaptainRuntime:
         prompt = (
             f"You are the **{self.captain_role}** (`{self.node_id}`) for One Creed Collective.\n"
             f"Domain expertise: {self.domain_expertise}\n\n"
+            f"{format_constitution_for_prompt()}\n\n"
+            f"{dept_brief}\n"
             f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
             f"CREATIVE INTENT: {context.creative_intent or 'Seamless feature-film integration.'}\n"
             f"LYRIC / BEAT CUE: {context.lyric_context or 'N/A'}\n"
@@ -514,6 +558,7 @@ class NodeCaptainRuntime:
         prior_passes: list[dict[str, Any]] | None = None,
         output_stats: dict[str, float] | None = None,
         entry_frame_stats: dict[str, float] | None = None,
+        shot_envelope_stats: dict[str, float] | None = None,
         rendered_video_mp4: Path | None = None,
     ) -> CaptainSelfAudit:
         """Captain visually audits its OWN output IN CONTEXT (actual 24fps .mp4 video + 6-panel strip + full pass memory)."""
@@ -547,17 +592,20 @@ class NodeCaptainRuntime:
             f"PARAMETERS YOU JUST APPLIED (Pass #{pass_num}): {json.dumps(applied_params)}\n"
             f"INCOMING NEIGHBOR SCOPES (immediately before this shot): {json.dumps(context.incoming_stats)}\n"
             f"YOUR ENTRY FRAME-0 SCOPES (start of your shot): {json.dumps(entry_frame_stats or {})}\n"
+            f"YOUR FULL-SHOT EXPOSURE ENVELOPE (peak across whole shot): {json.dumps(shot_envelope_stats or {})}\n"
             f"YOUR MID-SHOT SCOPES (body of your shot): {json.dumps(output_stats or {})}\n\n"
             f"PRIOR PASSES THIS SESSION (ZERO AMNESIA — DO NOT OSCILLATE OR REPEAT!):\n{prior_block}\n\n"
             f"PARAMETERS YOU CAN ADJUST IF NOT GOOD ENOUGH:\n{self.param_schema_doc}\n\n"
             "Look directly at the 24fps IN-CONTEXT VIDEO CLIP (if attached — showing 1.5s INCOMING PRE-CUT right into your SHOT) "
             "AND the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
-            "- ENTRY CONTINUITY LAW (NON-NEGOTIABLE): Compare Panel 1 (INCOMING) directly against Panel 2 (your entry shot) "
-            "AND compare INCOMING SCOPES (`p75`, `p85`, `p90`, `p95`, `p98`) vs YOUR ENTRY FRAME-0 SCOPES! "
-            "Do NOT match ONLY `p98` highlights while crushing `p75/p85/p90` shadows (jackets, hair, eye sockets) to pure digital black! "
-            "If the performer's face, jacket, or shadow rolloff dims/crushes OR jumps at the cut, that is an AUTOMATIC FAIL — "
-            "balance `black_floor`, `shadow_toe`, `midtone_gamma`, and `gain` together so BOTH shadows (`p75/p85/p90`) AND highlights (`p98`) match Panel 1 smoothly!\n"
-            "- Does the rest of your shot (Panels 3–5) ALSO live in the EXACT SAME WORLD as Panel 1 and the Film Palette?\n"
+            "- ENTRY & FOREHEAD CONTINUITY LAW (NON-NEGOTIABLE): Compare Panel 1 (INCOMING) directly against Panel 2 (your entry shot) "
+            "AND compare INCOMING SCOPES (`p75`, `p85`, `p90`, `p95`, `p98`, AND `top_p98` upper-third/forehead!) vs YOUR ENTRY FRAME-0 SCOPES! "
+            "If `top_p98` drops >15% at the cut (forehead dimming!) OR `p75/p85/p90` shadows crush to digital black OR highlights jump, that is an AUTOMATIC FAIL!\n"
+            "- FULL-SHOT NOCTURNAL EXPOSURE BALANCE LAW (NON-NEGOTIABLE): Check `shot_peak_p98` across the ENTIRE shot! "
+            "In a dark/nocturnal film world where the incoming performer is lit at `p98 ~ 0.35-0.42`, NEVER let a night sky, cloud, "
+            "or background blow out to blinding white (`shot_peak_p98 > 0.55` — 'gates of heaven' blowout!). Use `highlight_ceiling` / `highlight_knee` "
+            "or flag the sky exposure cleanly so the night sky stays genuinely dark, calm, and understated — NEVER brighter than the subject's lit face!\n"
+            "- HOLLYWOOD 2024 CRAFT STANDARD: Judge this ruthlessly like a feature-film DI / VFX Supervisor!\n"
             "- CONVERGENCE RULE (CRITICAL): If an earlier pass was too dark/crushed and another pass was too grey/milky, "
             "BISECT cleanly halfway between those exact parameter sets instead of overshooting!\n"
             "- Be BRUTALLY HONEST. Approve ONLY if BOTH entry continuity AND overall look truly clear cinema standards (score >= "
@@ -653,6 +701,7 @@ class NodeCaptainRuntime:
                 review_mp4 = None
             entry_f0_stats = measure_frame_tonal_stats(frames_out[0]) if frames_out else {}
             mid_out_stats = measure_frame_tonal_stats(frames_out[len(frames_out) // 2]) if frames_out else {}
+            shot_env_stats = measure_shot_exposure_envelope(frames_out, fps=fps) if frames_out else {}
             audit = self.self_audit_in_context(
                 context=context,
                 rendered_context_strip=audit_strip,
@@ -662,6 +711,7 @@ class NodeCaptainRuntime:
                 prior_passes=history,
                 output_stats=mid_out_stats,
                 entry_frame_stats=entry_f0_stats,
+                shot_envelope_stats=shot_env_stats,
                 rendered_video_mp4=review_mp4,
             )
             history.append({
@@ -700,7 +750,7 @@ class NodeCaptainRuntime:
             if audit.next_params:
                 cur_params = dict(audit.next_params)
 
-        # Persist winning node recipe into OCCBrain ops_memory.json so this Captain gets smarter every run!
+        # Persist winning node recipe & update Captain's live Department Run Debrief in GCS!
         if tool_name and best_score >= 6.5:
             try:
                 self.brain.record_tool_win(
@@ -712,6 +762,22 @@ class NodeCaptainRuntime:
                 )
             except Exception:
                 pass
+        try:
+            prof = self.profile_store.load(self.node_id)
+            if prof is not None:
+                prof.last_run_debrief = CaptainRunDebrief(
+                    run_status="clean" if best_score >= target_bar else "friction",
+                    how_we_got_here=(
+                        f"Ran {len(history)} pass(es) on {context.shot_label} and converged to {best_score}/10. "
+                        f"{best_metrics.get('captain_verdict', '')}"
+                    ),
+                    winning_take_summary=f"Winning pass ({best_score}/10) with params {json.dumps(best_params)[:240]}",
+                )
+                if best_lesson and best_lesson not in prof.principles_and_learnings:
+                    prof.principles_and_learnings = (prof.principles_and_learnings + [best_lesson])[-15:]
+                self.profile_store.save(prof)
+        except Exception:
+            pass
 
         assert best_frames is not None
         return best_frames, best_metrics, history

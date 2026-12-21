@@ -2382,11 +2382,11 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         data["macro_dag_layers"] = [
             {
                 "layer_id": "sources",
-                "title": "Inputs · Audio & Clips",
+                "title": "Inputs · Audio & Footage",
                 "dbt_kind": "source",
                 "nodes": [
-                    {"id": "sync_audio", "label": "Song Intel & Sync", "role": "Beats, lyrics, ad-lib guards & sample-locked master audio"},
-                    {"id": "catalog_manager", "label": "Footage Catalog", "role": "Raw 4K GCS clips, performance takes & tagged B-roll pool"},
+                    {"id": "sync_audio", "label": "Song Intel & Sync Captain", "role": "Beats, tempo grids, lyric timing & musical phrasing intel"},
+                    {"id": "catalog_manager", "label": "Footage Catalog Captain", "role": "Raw 4K GCS clips, deduplicated takes & objective B-roll tags"},
                 ],
             },
             {
@@ -2394,7 +2394,8 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 "title": "Layer 1 · Assembly",
                 "dbt_kind": "staging",
                 "nodes": [
-                    {"id": "creative_edit", "label": "Assembly & Timeline", "role": "1-clip 30s reel OR multi-clip music video · raw ungraded frames, zero LUT, zero captions"},
+                    {"id": "base_take", "label": "Performance Take Captain", "role": "Hero performance take selection, lip-sync accuracy & natural holds"},
+                    {"id": "creative_edit", "label": "Assembly & Timeline Captain", "role": "30s reel or multi-clip music video · clean raw cuts, zero LUT, zero captions"},
                 ],
             },
             {
@@ -2402,36 +2403,93 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 "title": "Layer 2 · VFX & 3D World",
                 "dbt_kind": "intermediate",
                 "nodes": [
-                    {"id": "3d_set_world", "label": "3D World & Camera Rig Captain", "role": "Blender 5.3 Cycles 3D sets & physical 50mm camera rigs with Film-Wide Context & Vision Self-Audit"},
-                    {"id": "vfx_foundry", "label": "VFX Foundry Captain", "role": "Bullet shatter, single-clip skull peel & matte-grids strictly on raw Layer 1 frames with Vision Self-Audit"},
+                    {"id": "set_matte", "label": "Matte & Rotoscope Captain", "role": "Performer mattes, hair/hood edge integrity & spill-free keying"},
+                    {"id": "3d_set_world", "label": "3D World & Camera Captain", "role": "Real 3D environments, atmospheric skies, volumetrics & cinema camera rigs"},
+                    {"id": "vfx_foundry", "label": "VFX Foundry Captain", "role": "Physical VFX set pieces, tracking & optical compositing on raw frames"},
                 ],
             },
             {
                 "layer_id": "int_color_di",
-                "title": "Layer 3 · Thinking Colorist DI",
+                "title": "Layer 3 · Color DI",
                 "dbt_kind": "intermediate",
                 "nodes": [
-                    {"id": "color_grade", "label": "Senior DI Colorist Captain", "role": "Sees Film-Wide Palette + [Incoming | Shot | Outgoing] neighbors, drives 10-knob 35mm DI & self-audits in context"},
+                    {"id": "color_grade", "label": "Color DI Captain", "role": "Cohesive film-wide DI grading, cut continuity & full-shot exposure balance"},
                 ],
             },
             {
                 "layer_id": "mart_captions_qc",
-                "title": "Layer 4 · Unified Captions",
+                "title": "Layer 4 · Captions",
                 "dbt_kind": "mart",
                 "nodes": [
-                    {"id": "captions", "label": "Unified Captions Captain", "role": "Single-pass typography burned once on graded Layer 3 footage (zero ad-lib clutter)"},
+                    {"id": "captions", "label": "Captions & Typography Captain", "role": "Editorial typography, custom typefaces & single-pass lyric burn-in"},
                 ],
             },
             {
                 "layer_id": "mart_blind_critic",
-                "title": "Layer 5 · Blind Critic & Router",
+                "title": "Layer 5 · Blind Critic",
                 "dbt_kind": "mart",
                 "nodes": [
-                    {"id": "final_composite", "label": "In-Context Blind Critic", "role": "Judges [Incoming | 4x Shot | Outgoing] strictly at the end · routes fixes back upstream through full downstream chain"},
+                    {"id": "final_composite", "label": "In-Context Blind Critic", "role": "Independent judge watching full rendered video in context · routes fixes back upstream"},
                 ],
             },
         ]
         return data
+
+    @app.get("/api/studio/constitution-and-departments")
+    def get_studio_constitution_and_departments() -> dict[str, Any]:
+        """Return the Global Studio Constitution + live Captain-authored Department Profiles."""
+        from core.constitution import (
+            STUDIO_CONSTITUTION,
+            DepartmentProfileStore,
+            needs_weekly_tech_check,
+        )
+
+        orch = get_orch()
+        store = DepartmentProfileStore(cfg, orch.storage)
+        profiles = store.load_all()
+        return {
+            "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
+            "departments": [
+                {
+                    **p.model_dump(mode="json"),
+                    "tech_check_due": needs_weekly_tech_check(p),
+                }
+                for p in profiles
+            ],
+        }
+
+    @app.post("/api/studio/departments/audit")
+    def trigger_studio_department_audit(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run an autonomous Department Audit for one Captain (`node_id`) or the entire studio."""
+        from core.constitution import (
+            STUDIO_CAPTAIN_ROSTER,
+            STUDIO_CONSTITUTION,
+            needs_weekly_tech_check,
+        )
+        from core.department_audit import audit_single_department, run_full_studio_audit
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        payload = body or {}
+        gem = GeminiRouter(cfg)
+        target_node = str(payload.get("node_id") or "").strip()
+        if target_node:
+            entry = next((r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] == target_node), None)
+            if entry is None:
+                raise HTTPException(status_code=404, detail=f"Unknown department '{target_node}'.")
+            prof = audit_single_department(roster_entry=entry, settings=cfg, storage=orch.storage, gemini=gem)
+            return {
+                "audited_count": 1,
+                "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
+                "profile": {**prof.model_dump(mode="json"), "tech_check_due": needs_weekly_tech_check(prof)},
+            }
+        res = run_full_studio_audit(settings=cfg, storage=orch.storage, gemini=gem, clean_legacy_first=False)
+        return {
+            "audited_count": res["audited_count"],
+            "errors": res["errors"],
+            "constitution": [r.model_dump(mode="json") for r in STUDIO_CONSTITUTION],
+            "departments": res["profiles"],
+        }
 
     @app.post("/api/projects/{project_id}/lineage/{shot_id}/select-pass")
     def select_lineage_pass(project_id: str, shot_id: str, body: dict[str, Any]) -> dict[str, Any]:

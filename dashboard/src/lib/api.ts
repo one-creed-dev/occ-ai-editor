@@ -780,6 +780,53 @@ export interface MacroDagLayer {
   nodes: { id: string; label: string; role: string }[];
 }
 
+export interface ConstitutionRule {
+  rule_id: string;
+  title: string;
+  summary: string;
+  directive: string;
+}
+
+export interface DepartmentToolItem {
+  name: string;
+  kind: string;
+  status: "active" | "needs_upgrade" | "deprecated";
+  summary: string;
+  file_path: string;
+}
+
+export interface CaptainRunDebrief {
+  run_status: "clean" | "friction" | "audited" | "idle";
+  updated_at: string;
+  how_we_got_here: string;
+  winning_take_summary: string;
+  genai_justification: string;
+}
+
+export interface DepartmentProfile {
+  node_id: string;
+  captain_title: string;
+  layer_id: string;
+  layer_title: string;
+  is_critic: boolean;
+  mission: string;
+  last_tech_check_date: string;
+  tech_check_summary: string;
+  tech_check_due?: boolean;
+  tools_and_capabilities: DepartmentToolItem[];
+  techniques: string[];
+  principles_and_learnings: string[];
+  last_run_debrief: CaptainRunDebrief;
+  feedback_for_director: string[];
+  audit_summary: string;
+  updated_at: string;
+}
+
+export interface StudioDepartmentsResponse {
+  constitution: ConstitutionRule[];
+  departments: DepartmentProfile[];
+}
+
 export interface ProjectLineageResponse {
   project_id: string;
   architecture_version: string;
@@ -1562,6 +1609,13 @@ export const api = {
     apiFetch<VfxFoundryResponse>(`/api/projects/${encodeURIComponent(projectId)}/vfx-foundry`),
   getLineage: (projectId: string) =>
     apiFetch<ProjectLineageResponse>(`/api/projects/${encodeURIComponent(projectId)}/lineage`),
+  getStudioDepartments: () =>
+    apiFetch<StudioDepartmentsResponse>("/api/studio/constitution-and-departments"),
+  runDepartmentAudit: (nodeId?: string) =>
+    apiFetch<{ audited_count: number; constitution: ConstitutionRule[]; departments?: DepartmentProfile[]; profile?: DepartmentProfile }>(
+      "/api/studio/departments/audit",
+      { method: "POST", body: JSON.stringify(nodeId ? { node_id: nodeId } : {}) }
+    ),
   selectLineagePass: (projectId: string, shotId: string, attempt: number) =>
     apiFetch<ProjectLineageResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/lineage/${encodeURIComponent(shotId)}/select-pass`,

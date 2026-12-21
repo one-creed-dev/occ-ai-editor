@@ -39,6 +39,7 @@ import {
   ProjectDetail,
   ProjectHead,
   ProjectLineageResponse,
+  ProvingGroundResponse,
   ShotLineageRun,
   StudioStandupReport,
 } from "@/lib/api";
@@ -132,6 +133,8 @@ export function PipelineRoom({
   const [data, setData] = useState<ProjectLineageResponse | null>(null);
   const [constitution, setConstitution] = useState<ConstitutionRule[]>([]);
   const [standup, setStandup] = useState<StudioStandupReport | null>(null);
+  const [provingGround, setProvingGround] = useState<ProvingGroundResponse | null>(null);
+  const [showProvingGround, setShowProvingGround] = useState(false);
   const [departments, setDepartments] = useState<DepartmentProfile[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string>("3d_set_world");
   const [loading, setLoading] = useState(false);
@@ -160,13 +163,15 @@ export function PipelineRoom({
     setLoading(true);
     setError(null);
     try {
-      const [linRes, studioRes] = await Promise.all([
+      const [linRes, studioRes, pgRes] = await Promise.all([
         api.getLineage(pid),
         api.getStudioDepartments(),
+        api.getStudioProvingGround().catch(() => null),
       ]);
       setData(linRes);
       setConstitution(studioRes.constitution || []);
       setStandup(studioRes.standup || null);
+      setProvingGround(pgRes);
       setDepartments(studioRes.departments || []);
       if (linRes.runs.length > 0) {
         setActiveShotId((prev) =>
@@ -354,6 +359,15 @@ export function PipelineRoom({
             </button>
             <button
               type="button"
+              onClick={() => setShowProvingGround((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 transition"
+            >
+              <Wrench className="h-3.5 w-3.5 text-cyan-400" />
+              Workshop ({provingGround && provingGround.total_count > 0 ? `${provingGround.passed_count}/${provingGround.total_count} Verified` : "Not Run"})
+              {showProvingGround ? <ChevronDown className="h-3.5 w-3.5 text-cyan-400" /> : <ChevronRight className="h-3.5 w-3.5 text-cyan-400" />}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowStandup((v) => !v)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition"
             >
@@ -402,6 +416,60 @@ export function PipelineRoom({
             </button>
           </div>
         </div>
+
+        {/* VERIFIED WORKSHOP CAPABILITIES & PROVING GROUND */}
+        {showProvingGround && provingGround && provingGround.tests.length > 0 && (
+          <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/[0.04] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                <Wrench className="h-3.5 w-3.5" />
+                Hollywood 2024 Cloud GPU Workshop · Verified Proving Ground ({provingGround.passed_count}/{provingGround.total_count} Passed)
+              </div>
+              <div className="flex flex-wrap gap-2 text-[10px] font-mono text-zinc-400">
+                <span>VDBs: {Object.keys(provingGround.workshop_manifest?.vdbs || {}).length}</span>
+                <span>· HDRIs: {Object.keys(provingGround.workshop_manifest?.hdris || {}).length}</span>
+                <span>· PBRs: {Object.keys(provingGround.workshop_manifest?.pbr_materials || {}).length}</span>
+                {provingGround.elapsed_s ? <span>· Total: {provingGround.elapsed_s}s on L4 GPU</span> : null}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+              {provingGround.tests.map((t) => (
+                <div
+                  key={t.test_id}
+                  className={`rounded-lg border p-3 space-y-2 ${
+                    t.status === "passed"
+                      ? "border-emerald-500/25 bg-zinc-950/80"
+                      : "border-rose-500/35 bg-rose-950/20"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[10px] font-mono uppercase text-zinc-500">{t.node_id}</div>
+                      <div className="text-xs font-semibold text-zinc-100">{t.title}</div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                        t.status === "passed"
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                      }`}
+                    >
+                      {t.status === "passed" ? "PASS" : "FAIL"} · {t.elapsed_s}s
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono text-zinc-400 break-words">{t.details}</p>
+                  {t.proof_url && (
+                    <img
+                      src={mediaUrl(t.proof_url) || undefined}
+                      alt={t.title}
+                      className="w-full h-28 object-cover rounded-md border border-zinc-800 bg-black"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* GLOBAL STUDIO CONSTITUTION (TIER 1) */}
         {showConstitution && constitution.length > 0 && (

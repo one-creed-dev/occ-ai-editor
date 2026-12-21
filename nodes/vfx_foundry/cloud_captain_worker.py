@@ -299,6 +299,11 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
 
 
 def main() -> None:
+    if os.environ.get("OCC_PROVING_GROUND_MODE", "").strip().lower() in ("1", "true", "yes"):
+        from core.studio_proving_ground import run_studio_proving_ground
+
+        run_studio_proving_ground()
+        return
     job_uri = os.environ.get("OCC_CAPTAIN_JOB_URI", "").strip()
     if not job_uri:
         raise SystemExit("OCC_CAPTAIN_JOB_URI env var is required.")

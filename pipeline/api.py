@@ -2445,6 +2445,20 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         ]
         return data
 
+    @app.get("/api/studio/proving-ground")
+    def get_studio_proving_ground() -> dict[str, Any]:
+        """Return the latest Cloud Run L4 GPU Workshop Vault manifest & 10-Captain Proving Ground micro-test results."""
+        from core.studio_proving_ground import PROVING_RESULT_KEY
+
+        orch = get_orch()
+        if not orch.storage.exists(cfg.bucket_proxies, PROVING_RESULT_KEY):
+            return {"status": "not_run", "passed_count": 0, "total_count": 0, "tests": [], "workshop_manifest": {}}
+        data = orch.storage.get_json(cfg.bucket_proxies, PROVING_RESULT_KEY)
+        ver = str(data.get("updated_at") or "")
+        for t in data.get("tests") or []:
+            t["proof_url"] = uri_to_media_url(t.get("proof_uri"), ver)
+        return data
+
     @app.get("/api/studio/constitution-and-departments")
     def get_studio_constitution_and_departments() -> dict[str, Any]:
         """Return the Global Studio Constitution + live Captain Profiles + latest Captains' Standup."""

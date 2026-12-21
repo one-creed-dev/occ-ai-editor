@@ -824,6 +824,32 @@ export interface DirectorFeedbackItem {
   updated_at: string;
 }
 
+export interface ProvingGroundTestItem {
+  test_id: string;
+  node_id: string;
+  title: string;
+  status: "passed" | "failed";
+  elapsed_s: number;
+  details: string;
+  metrics?: Record<string, unknown>;
+  proof_uri?: string | null;
+  proof_url?: string | null;
+  tested_at?: string;
+}
+
+export interface ProvingGroundResponse {
+  updated_at?: string;
+  elapsed_s?: number;
+  passed_count: number;
+  total_count: number;
+  workshop_manifest?: {
+    vdbs?: Record<string, { uri: string; bytes?: number; source?: string }>;
+    hdris?: Record<string, { uri: string; bytes?: number; source?: string }>;
+    pbr_materials?: Record<string, Record<string, string>>;
+  };
+  tests: ProvingGroundTestItem[];
+}
+
 export interface StudioStandupReport {
   updated_at: string;
   total_handoffs: number;
@@ -1647,6 +1673,8 @@ export const api = {
     apiFetch<ProjectLineageResponse>(`/api/projects/${encodeURIComponent(projectId)}/lineage`),
   getStudioDepartments: () =>
     apiFetch<StudioDepartmentsResponse>("/api/studio/constitution-and-departments"),
+  getStudioProvingGround: () =>
+    apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>
     apiFetch<{ audited_count: number; constitution: ConstitutionRule[]; standup?: StudioStandupReport | null; departments?: DepartmentProfile[]; profile?: DepartmentProfile }>(
       "/api/studio/departments/audit",

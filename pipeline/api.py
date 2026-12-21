@@ -165,14 +165,21 @@ class UpdateBrainRuleRequest(BaseModel):
     project_id: str | None = None
 
 
-def uri_to_media_url(uri: str | None) -> str | None:
-    """Convert `local://bucket/key` or `gs://bucket/key` into a streamable `/api/media/...` URL."""
+def uri_to_media_url(uri: str | None, version_tag: str | None = None) -> str | None:
+    """Convert `local://bucket/key` or `gs://bucket/key` into a streamable `/api/media/...` URL.
+    When `version_tag` is provided, appends `?v=<tag>` so browsers NEVER play stale Range-cached videos!
+    """
     if not uri:
         return None
     for scheme in ("local://", "gs://"):
         if uri.startswith(scheme):
             rest = uri[len(scheme) :]
-            return f"/api/media/{rest}"
+            base = f"/api/media/{rest}"
+            if version_tag:
+                clean = "".join(ch for ch in str(version_tag) if ch.isalnum() or ch in ("-", "_"))[:32]
+                if clean:
+                    return f"{base}?v={clean}"
+            return base
     return None
 
 
@@ -1089,21 +1096,23 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     # --- v4.2 Differentiation Ladder (L0-L5), Top-3 VFX Showdown & L4 Blender Gothic Suite ---
     def _decorate_ladder(state_dict: dict[str, Any]) -> dict[str, Any]:
+        ladder_ver = str(state_dict.get("updated_at") or "")
         for lv in state_dict.get("levels") or []:
-            lv["full_video_url"] = uri_to_media_url(lv.get("full_video_uri"))
-            lv["preview_sheet_url"] = uri_to_media_url(lv.get("preview_sheet_uri"))
+            lv["full_video_url"] = uri_to_media_url(lv.get("full_video_uri"), ladder_ver)
+            lv["preview_sheet_url"] = uri_to_media_url(lv.get("preview_sheet_uri"), ladder_ver)
             for ch in lv.get("chapter_renders") or []:
-                ch["video_url"] = uri_to_media_url(ch.get("video_uri"))
-                ch["sheet_url"] = uri_to_media_url(ch.get("sheet_uri"))
+                ch["video_url"] = uri_to_media_url(ch.get("video_uri"), ladder_ver)
+                ch["sheet_url"] = uri_to_media_url(ch.get("sheet_uri"), ladder_ver)
         for sd in state_dict.get("vfx_showdowns") or []:
             for cand in sd.get("top3") or []:
-                cand["video_url"] = uri_to_media_url(cand.get("video_uri"))
-                cand["contact_sheet_url"] = uri_to_media_url(cand.get("contact_sheet_uri"))
+                c_ver = str(cand.get("created_at") or cand.get("candidate_id") or ladder_ver)
+                cand["video_url"] = uri_to_media_url(cand.get("video_uri"), c_ver)
+                cand["contact_sheet_url"] = uri_to_media_url(cand.get("contact_sheet_uri"), c_ver)
         for b in state_dict.get("blender_l4_suite") or []:
-            b["flythrough_video_url"] = uri_to_media_url(b.get("flythrough_video_uri"))
-            b["composited_tex_video_url"] = uri_to_media_url(b.get("composited_tex_video_uri"))
-            b["still_plate_url"] = uri_to_media_url(b.get("still_plate_uri"))
-            b["proof_sheet_url"] = uri_to_media_url(b.get("proof_sheet_uri"))
+            b["flythrough_video_url"] = uri_to_media_url(b.get("flythrough_video_uri"), ladder_ver)
+            b["composited_tex_video_url"] = uri_to_media_url(b.get("composited_tex_video_uri"), ladder_ver)
+            b["still_plate_url"] = uri_to_media_url(b.get("still_plate_uri"), ladder_ver)
+            b["proof_sheet_url"] = uri_to_media_url(b.get("proof_sheet_uri"), ladder_ver)
         return state_dict
 
     @app.get("/api/projects/{project_id}/vfx-foundry")
@@ -2361,19 +2370,20 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         )
 
         for run in data.get("runs", []):
-            run["final_video_url"] = uri_to_media_url(run.get("final_video_uri"))
-            run["proof_strip_url"] = uri_to_media_url(run.get("proof_strip_uri"))
+            r_ver = str(run.get("updated_at") or "")
+            run["final_video_url"] = uri_to_media_url(run.get("final_video_uri"), r_ver)
+            run["proof_strip_url"] = uri_to_media_url(run.get("proof_strip_uri"), r_ver)
             for stg in run.get("stages", []):
-                stg["frame_url"] = uri_to_media_url(stg.get("frame_uri"))
-                stg["video_url"] = uri_to_media_url(stg.get("video_uri"))
+                stg["frame_url"] = uri_to_media_url(stg.get("frame_uri"), r_ver)
+                stg["video_url"] = uri_to_media_url(stg.get("video_uri"), r_ver)
             # Ensure kept_as_contender is populated cleanly for legacy runs too
             atts = run.get("critic_loop", [])
             best_sc = max((float(a.get("blind_artistic_score") or 0.0) for a in atts), default=0.0)
             best_att = int(run.get("best_attempt") or 1)
             keep_floor = max(4.5, best_sc - 1.5) if best_sc >= 5.0 else max(0.0, best_sc - 0.5)
             for att in atts:
-                att["frame_url"] = uri_to_media_url(att.get("frame_uri"))
-                att["video_url"] = uri_to_media_url(att.get("video_uri"))
+                att["frame_url"] = uri_to_media_url(att.get("frame_uri"), r_ver)
+                att["video_url"] = uri_to_media_url(att.get("video_uri"), r_ver)
                 if "kept_as_contender" not in att:
                     att["kept_as_contender"] = (int(att.get("attempt") or 0) == best_att) or (
                         float(att.get("blind_artistic_score") or 0.0) >= keep_floor
@@ -2687,7 +2697,11 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Media not found: {bucket}/{key}") from exc
 
         media_type, _ = mimetypes.guess_type(str(local_path))
-        headers = {"Cache-Control": "no-cache, must-revalidate"} if bucket != "occ-raw-footage" else {}
+        headers = (
+            {"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"}
+            if bucket != "occ-raw-footage"
+            else {}
+        )
         return FileResponse(path=local_path, media_type=media_type or "application/octet-stream", headers=headers)
 
     return app

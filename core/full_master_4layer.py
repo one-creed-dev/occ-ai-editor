@@ -655,6 +655,96 @@ def run_full_301_master_4layer_rebake(
     return master_run
 
 
+_SHOT_TO_SHOWDOWN_MAP: dict[str, str] = {
+    "proof_018_tattoo": "tattoo_zoom_018",
+    "proof_021_matte_grid": "matte_grid_021",
+    "proof_038_homeless_split": "homeless_split_038",
+    "proof_044_police_split": "police_reverse_044",
+    "proof_110_bullet_shatter": "bullet_shatter_110",
+    "proof_141_skull_peel": "skull_peel_141",
+    "proof_242_outro_sky": "outro_sky_tilt_242",
+}
+
+
+def sync_shot_contenders_to_l2_showdown(
+    *,
+    project_id: str,
+    shot_id: str,
+    settings: OCCSettings,
+    storage: StorageBackend | None = None,
+    mark_active_attempt: int | None = None,
+) -> bool:
+    """Always publish the latest run's contender passes (P1..P3) into Studio L2 (`ladder.vfx_showdowns`),
+    even when the Blind Critic regression gate holds L1 Master from being overwritten!
+    """
+    from datetime import UTC, datetime
+
+    from nodes.creative_edit.showdown import VFXCandidateResult
+
+    storage = storage or build_storage(settings)
+    target_sd = _SHOT_TO_SHOWDOWN_MAP.get(shot_id)
+    if not target_sd:
+        return False
+    store = load_project_lineage(project_id, settings, storage)
+    shot_run = next((r for r in store.runs if r.shot_id == shot_id), None)
+    if not shot_run or not shot_run.critic_loop:
+        return False
+
+    lsvc = LadderService(settings, storage)
+    ladder = lsvc.load(project_id)
+    matched = False
+    active_att = mark_active_attempt or shot_run.best_attempt
+    now_ts = int(datetime.now(UTC).timestamp())
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    # Sort latest run's passes: active/best attempt first, then highest score, then newest attempt
+    ordered_atts = sorted(
+        [a for a in shot_run.critic_loop if a.video_uri],
+        key=lambda a: (
+            1 if a.attempt == active_att else 0,
+            float(a.blind_artistic_score or 0.0),
+            int(a.attempt or 0),
+        ),
+        reverse=True,
+    )
+    if not ordered_atts:
+        return False
+
+    for sd in getattr(ladder, "vfx_showdowns", []) or []:
+        if sd.set_piece_id != target_sd:
+            continue
+        matched = True
+        new_cands: list[VFXCandidateResult] = []
+        for idx, att in enumerate(ordered_atts[:3]):
+            cid = f"v87_{shot_id}_p{att.attempt}_{now_ts}"
+            tag = "Best" if att.attempt == active_att else f"Contender #{idx + 1}"
+            new_cands.append(
+                VFXCandidateResult(
+                    candidate_id=cid,
+                    set_piece_id=target_sd,
+                    title=f"{shot_run.label} · Pass #{att.attempt} ({tag})",
+                    technique="Autonomous 5-Layer Node Captains (Hollywood 2024 Craft · 0% AI)",
+                    engine_used="autonomous_node_captains",
+                    video_uri=att.video_uri,
+                    contact_sheet_uri=att.frame_uri or "",
+                    critic_score=float(att.blind_artistic_score or 0.0),
+                    critic_summary=att.artistic_verdict or "",
+                    selected_for_top3=True,
+                    is_winner=(att.attempt == active_att),
+                    params={"attempt": att.attempt, "kept": True, "run_updated_at": shot_run.updated_at},
+                    created_at=now_iso,
+                )
+            )
+        sd.top3 = new_cands
+        sd.total_internal_candidates = max(sd.total_internal_candidates, len(shot_run.critic_loop))
+        sd.winner_candidate_id = new_cands[0].candidate_id
+
+    if matched:
+        ladder.updated_at = now_iso
+        lsvc.save(ladder)
+    return matched
+
+
 def fast_resplice_shot_into_master(
     *,
     project_id: str,
@@ -666,6 +756,8 @@ def fast_resplice_shot_into_master(
     """Fast ~12-second Splice-Only Re-Export: swaps one newly selected pass directly into `full_301_layer4_final_master.mp4`
     without re-rendering the entire 3:01 film!
     """
+    from datetime import UTC, datetime
+
     storage = storage or build_storage(settings)
     store = load_project_lineage(project_id, settings, storage)
     master_run = next((r for r in store.runs if r.shot_id == "full_301_master"), None)
@@ -691,53 +783,21 @@ def fast_resplice_shot_into_master(
     new_uri = storage.upload_file(out_mp4, settings.bucket_proxies, gcs_key)
     # Refresh local cached master copy so subsequent fast resplices stack cleanly!
     import shutil
+
     shutil.copy2(out_mp4, master_loc)
     # Keep Studio L1/L2 master AND matching L2 showdown card synced immediately
     lsvc = LadderService(settings, storage)
     ladder = lsvc.load(project_id)
-    shot_to_showdown = {
-        "proof_018_tattoo": "tattoo_zoom_018",
-        "proof_021_matte_grid": "matte_grid_021",
-        "proof_038_homeless_split": "homeless_split_038",
-        "proof_044_police_split": "police_reverse_044",
-        "proof_110_bullet_shatter": "bullet_shatter_110",
-        "proof_141_skull_peel": "skull_peel_141",
-        "proof_242_outro_sky": "outro_sky_tilt_242",
-    }
-    target_sd = shot_to_showdown.get(shot_id)
     for lv in ladder.levels:
         if lv.level in ("L1_cinema_polish", "L2_vfx_showdown"):
             lv.full_video_uri = new_uri
-    if target_sd:
-        from datetime import UTC, datetime
-
-        from nodes.creative_edit.showdown import VFXCandidateResult
-
-        for sd in getattr(ladder, "vfx_showdowns", []) or []:
-            if sd.set_piece_id == target_sd:
-                # Preserve previous distinct contenders in Studio L2 instead of overwriting top3[0] in place!
-                existing = list(getattr(sd, "top3", []) or [])
-                for c in existing:
-                    c.is_winner = False
-                new_cid = f"v82_{shot_id}_p{attempt}_{int(datetime.now(UTC).timestamp())}"
-                new_cand = VFXCandidateResult(
-                    candidate_id=new_cid,
-                    set_piece_id=target_sd,
-                    title=f"{shot_run.label} · Pass #{attempt} (Active)",
-                    technique="Autonomous 5-Layer Node Captains (Video Vision + Pre-Viz Loop)",
-                    engine_used="autonomous_node_captains",
-                    video_uri=chosen.video_uri,
-                    contact_sheet_uri=chosen.frame_uri or (existing[0].contact_sheet_uri if existing else ""),
-                    critic_score=chosen.blind_artistic_score,
-                    critic_summary=chosen.artistic_verdict,
-                    selected_for_top3=True,
-                    is_winner=True,
-                    params={"attempt": attempt, "kept": True},
-                )
-                # Keep the new active pass FIRST + up to 3 distinct prior versions for side-by-side comparison!
-                dedup_prev = [c for c in existing if c.video_uri != chosen.video_uri][:3]
-                sd.top3 = [new_cand, *dedup_prev]
-                sd.total_internal_candidates = max(sd.total_internal_candidates + 1, len(sd.top3))
-                sd.winner_candidate_id = new_cid
+    ladder.updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     lsvc.save(ladder)
+    sync_shot_contenders_to_l2_showdown(
+        project_id=project_id,
+        shot_id=shot_id,
+        settings=settings,
+        storage=storage,
+        mark_active_attempt=attempt,
+    )
     return new_uri

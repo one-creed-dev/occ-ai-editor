@@ -19,7 +19,10 @@ from typing import Any
 from dotenv import load_dotenv
 
 from core.config import OCCSettings
-from core.full_master_4layer import fast_resplice_shot_into_master
+from core.full_master_4layer import (
+    fast_resplice_shot_into_master,
+    sync_shot_contenders_to_l2_showdown,
+)
 from core.gemini_client import GeminiRouter
 from core.layer_pipeline import _read_video_frames, run_strict_4stage_shot_pipeline
 from core.node_captain import build_film_context_pack, measure_frame_tonal_stats
@@ -199,6 +202,14 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     f12_stats = measure_frame_tonal_stats(fr4[min(12, len(fr4) - 1)]) if fr4 else {}
 
     t_sp = time.time()
+    # ALWAYS publish P1..P3 contenders into Studio L2 Showdown even when L1 Master gate holds!
+    sync_shot_contenders_to_l2_showdown(
+        project_id=project_id,
+        shot_id=shot_id,
+        settings=s,
+        storage=st,
+        mark_active_attempt=run.best_attempt,
+    )
     min_splice_score = float(job.get("min_splice_score", 6.5))
     if run.final_score >= min_splice_score:
         new_master_uri = fast_resplice_shot_into_master(
@@ -212,7 +223,7 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         new_master_uri = None
         print(
             f"[Cloud GPU Captain Worker GATE] Score {run.final_score}/10 < {min_splice_score}/10 — "
-            "NOT overwriting L1 Master (kept safely in L2 contenders for review).",
+            "NOT overwriting L1 Master (synced all P1..P3 contenders safely into Studio L2 for review).",
             flush=True,
         )
 

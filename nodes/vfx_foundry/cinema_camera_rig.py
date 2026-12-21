@@ -104,15 +104,8 @@ else:
         pass
     scene.cycles.samples = samples
     # Avoid slow CPU OpenImageDenoise stalls on low-sample cinema plates (Layer 3 DI adds filmic 35mm grain);
-    # when higher samples are requested on NVIDIA OPTIX, use hardware GPU OptiX denoising!
-    if active_gpu_type == "OPTIX":
-        scene.cycles.use_denoising = True
-        try:
-            scene.cycles.denoiser = "OPTIX"
-        except Exception:
-            pass
-    else:
-        scene.cycles.use_denoising = False
+    # Cloud Run's headless nvidia/cuda image supports fast OPTIX raytracing but does NOT ship the OptiX denoiser library.
+    scene.cycles.use_denoising = False
     scene.cycles.max_bounces = 1
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
@@ -851,7 +844,7 @@ except Exception:
     pass
 
 scene.cycles.samples = samples
-scene.cycles.use_denoising = True
+scene.cycles.use_denoising = False
 scene.render.resolution_x = w
 scene.render.resolution_y = h
 scene.render.fps = int(round(fps))

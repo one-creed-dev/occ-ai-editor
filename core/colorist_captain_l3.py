@@ -29,13 +29,14 @@ from core.storage import StorageBackend
 
 COLORIST_PARAM_SCHEMA_DOC = """
 - black_floor (float, 0.00 to 0.30): Input luminance level anchored to pure #000000 black (higher = deeper crushed shadows / removes grey wash on night skies or lifted S-Log3 blacks).
-- shadow_toe (float, 0.70 to 2.80): Power curve applied preferentially to dark/shadow tones (< 0.45). Values > 1.3 deepen dark grey clouds/voids toward pure obsidian black while preserving bright silver highlights (moon/rims/faces).
+- gain (float, 0.65 to 2.60): True DaVinci Resolve Gain wheel (linear exposure multiplier AFTER anchoring black_floor). CRITICAL for continuous-take continuity: boosts raw S-Log3 performer faces up to match the incoming shot's `p98` highlight level WITHOUT lifting `#000000` blacks!
+- shadow_toe (float, 0.70 to 2.80): Power curve applied preferentially to dark/shadow tones (< 0.45). Values > 1.25 deepen dark grey clouds/voids toward pure obsidian black while preserving bright silver highlights (faces/rims/moon).
 - midtone_gamma (float, 0.65 to 2.20): Overall midtone gamma (> 1.0 darkens midtones into moody nocturnal density; < 1.0 lifts midtones).
 - highlight_ceiling (float, 0.50 to 1.00): Maximum peak brightness ceiling (keeps bright faces/moons/sky highlights filmic and never blown out).
 - highlight_knee (float, 0.45 to 0.88): Filmic soft-shoulder rolloff start point.
 - contrast_s_curve (float, 0.00 to 0.90): Classic Kodak Tri-X 35mm S-curve contrast punch.
 - micro_contrast (float, 0.00 to 0.70): Subtle local texture carve (e.g. cloud rims, tattoo ink, skin pores).
-- vignette (float, 0.00 to 0.40): Optional edge lens falloff (use 0.0 on split-screens or full-frame city backgrounds; 0.12-0.25 works well on sky/void shots).
+- vignette (float, 0.00 to 0.40): Optional edge lens falloff (use 0.0 on split-screens or full-frame city backgrounds; 0.08-0.20 works well on sky/void shots).
 - film_grain (float, 0.004 to 0.022): Authentic 35mm silver-halide grain matching the film's sensor texture.
 """
 
@@ -44,6 +45,7 @@ def apply_parametric_bw_di(
     frames_rgb: list[np.ndarray],
     *,
     black_floor: float = 0.08,
+    gain: float = 1.15,
     shadow_toe: float = 1.25,
     midtone_gamma: float = 1.15,
     highlight_ceiling: float = 0.88,
@@ -62,6 +64,7 @@ def apply_parametric_bw_di(
         return [], {}
 
     bf = float(np.clip(black_floor, 0.0, 0.35))
+    gn = float(np.clip(gain, 0.55, 2.80))
     toe = float(np.clip(shadow_toe, 0.65, 3.20))
     gam = float(np.clip(midtone_gamma, 0.55, 2.60))
     ceil = float(np.clip(highlight_ceiling, 0.40, 1.00))
@@ -87,8 +90,13 @@ def apply_parametric_bw_di(
         # Classic cinema panchromatic B&W luminance weighting
         y = 0.22 * f[..., 0] + 0.58 * f[..., 1] + 0.20 * f[..., 2]
 
-        # 1. Anchor exact black floor -> #000000
+        # 1. Anchor exact black floor -> #000000 & apply DaVinci Gain wheel (boosts highlights without lifting #000000!)
         y = np.clip((y - bf) / max(0.25, 1.0 - bf), 0.0, 1.0)
+        if abs(gn - 1.0) > 0.005:
+            y = y * gn
+            # Filmic highlight compression when gain > 1.0 so bright moons/lights roll off smoothly without hard clipping
+            y = y / (1.0 + np.maximum(0.0, y - 0.85) * 0.85)
+            y = np.clip(y, 0.0, 1.0)
 
         # 2. Shadow toe (deepens dark grey shadows/skies smoothly without flattening silver highlights!)
         shadow_w = np.clip(1.0 - y / 0.55, 0.0, 1.0)
@@ -144,6 +152,7 @@ def apply_parametric_bw_di(
         "top15_black_after": after_stats.get("p05", 0.0),
         "applied_knobs": {
             "black_floor": round(bf, 3),
+            "gain": round(gn, 2),
             "shadow_toe": round(toe, 2),
             "midtone_gamma": round(gam, 2),
             "highlight_ceiling": round(ceil, 2),
@@ -198,21 +207,22 @@ def run_thinking_colorist_captain_layer3(
     )
 
     init_p = {
-        "black_floor": 0.10,
-        "shadow_toe": 1.35,
-        "midtone_gamma": 1.18,
+        "black_floor": 0.105,
+        "gain": 1.55,
+        "shadow_toe": 1.25,
+        "midtone_gamma": 1.08,
         "highlight_ceiling": 0.88,
         "highlight_knee": 0.64,
-        "contrast_s_curve": 0.38,
+        "contrast_s_curve": 0.35,
         "micro_contrast": 0.16,
-        "vignette": 0.08,
+        "vignette": 0.06,
         "film_grain": 0.012,
         **(default_params or {}),
     }
 
     def _exec(params: dict[str, Any], pass_i: int) -> tuple[list[np.ndarray], dict[str, Any]]:
         valid_keys = {
-            "black_floor", "shadow_toe", "midtone_gamma", "highlight_ceiling",
+            "black_floor", "gain", "shadow_toe", "midtone_gamma", "highlight_ceiling",
             "highlight_knee", "contrast_s_curve", "micro_contrast", "vignette", "film_grain",
         }
         clean_p = {k: float(v) for k, v in params.items() if k in valid_keys}

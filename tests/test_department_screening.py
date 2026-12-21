@@ -156,6 +156,37 @@ def test_node_captain_zero_amnesia_passes_prior_history_and_5layer_schema(tmp_pa
     assert "Pass #1" in seen_prompts[2]
     assert '"black_floor": 0.22' in seen_prompts[2]
     assert "Too dark" in seen_prompts[2]
+    # Entry Frame-0 continuity scopes MUST be reported alongside incoming scopes
+    assert "YOUR ENTRY FRAME-0 SCOPES" in seen_prompts[1]
+
+
+def test_colorist_gain_wheel_preserves_slog3_face_continuity_while_anchoring_obsidian_void():
+    """DaVinci Gain wheel must lift raw S-Log3 face (0.34 -> ~0.40) while dropping raw S-Log3 void (0.094 -> #000)."""
+    import numpy as np
+
+    from core.colorist_captain_l3 import apply_parametric_bw_di
+
+    # Simulate raw S-Log3 C0666 frame: void=0.094 (24/255), Tex lit cheek=0.34 (87/255)
+    fr = np.full((64, 96, 3), 24, dtype=np.uint8)
+    fr[16:48, 36:60, :] = 87
+    out, metrics = apply_parametric_bw_di(
+        [fr],
+        black_floor=0.105,
+        gain=1.55,
+        shadow_toe=1.20,
+        midtone_gamma=1.05,
+        highlight_ceiling=0.90,
+        contrast_s_curve=0.30,
+        micro_contrast=0.10,
+        vignette=0.0,
+        film_grain=0.0,
+    )
+    void_luma = float(out[0][5, 5, 0]) / 255.0
+    face_luma = float(out[0][32, 48, 0]) / 255.0
+    assert void_luma < 0.02, f"Expected pure obsidian void, got {void_luma:.3f}"
+    assert face_luma >= 0.36, f"Expected preserved/lifted Tex cheek (>=0.36), got {face_luma:.3f}"
+    assert metrics["applied_knobs"]["gain"] == 1.55
+
 
 
 

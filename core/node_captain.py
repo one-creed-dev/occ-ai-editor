@@ -320,6 +320,7 @@ class NodeCaptainRuntime:
         target_bar: float = 8.0,
         prior_passes: list[dict[str, Any]] | None = None,
         output_stats: dict[str, float] | None = None,
+        entry_frame_stats: dict[str, float] | None = None,
     ) -> CaptainSelfAudit:
         """Captain visually audits its OWN output IN CONTEXT ([Incoming | Rendered | Outgoing]) with full pass memory."""
         if self.gemini is None or self.settings.offline_no_llm:
@@ -336,8 +337,9 @@ class NodeCaptainRuntime:
             prior_lines.append(
                 f"  - Pass #{h.get('pass')}: score={h.get('self_score')}/10 | "
                 f"params={json.dumps(h.get('params', {}))} | "
-                f"out_stats={json.dumps(h.get('output_stats', {}))} | "
-                f"verdict={str(h.get('verdict', ''))[:160]}"
+                f"entry_f0={json.dumps(h.get('entry_frame_stats', {}))} | "
+                f"mid_out={json.dumps(h.get('output_stats', {}))} | "
+                f"verdict={str(h.get('verdict', ''))[:150]}"
             )
         prior_block = "\n".join(prior_lines) if prior_lines else "  (None — this is Pass #1)"
 
@@ -346,17 +348,20 @@ class NodeCaptainRuntime:
             f"(Pass #{pass_num}) BEFORE handing your work to the next department.\n"
             f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
             f"PARAMETERS YOU JUST APPLIED (Pass #{pass_num}): {json.dumps(applied_params)}\n"
-            f"MEASURED OUTPUT SCOPES (Pass #{pass_num}): {json.dumps(output_stats or {})}\n"
-            f"INCOMING NEIGHBOR SCOPES: {json.dumps(context.incoming_stats)}\n\n"
+            f"INCOMING NEIGHBOR SCOPES (immediately before this shot): {json.dumps(context.incoming_stats)}\n"
+            f"YOUR ENTRY FRAME-0 SCOPES (start of your shot): {json.dumps(entry_frame_stats or {})}\n"
+            f"YOUR MID-SHOT SCOPES (body of your shot): {json.dumps(output_stats or {})}\n\n"
             f"PRIOR PASSES THIS SESSION (ZERO AMNESIA — DO NOT OSCILLATE OR REPEAT!):\n{prior_block}\n\n"
             f"PARAMETERS YOU CAN ADJUST IF NOT GOOD ENOUGH:\n{self.param_schema_doc}\n\n"
             "Look directly at the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
-            "- Does your shot truly belong in the EXACT SAME WORLD as the incoming shot and Film Palette?\n"
-            "- Check black floor, shadow density, midtone cloud/subject sculpting, contrast, highlight balance, perspective feel, and seams.\n"
+            "- ENTRY CONTINUITY LAW (NON-NEGOTIABLE): Compare Panel 1 (INCOMING) directly against Panel 2 (your entry shot) "
+            "AND compare INCOMING SCOPES `p98` vs YOUR ENTRY FRAME-0 SCOPES `p98`! "
+            "If the actor/subject dims or jumps at the cut (e.g., `entry_f0 p98` dropped significantly below `incoming p98`), "
+            "that is an AUTOMATIC FAIL — boost `gain` or ease `midtone_gamma` so the performer's face matches Panel 1 within ±0.03!\n"
+            "- Does the rest of your shot (Panels 3–5) ALSO live in the EXACT SAME WORLD as Panel 1 and the Film Palette?\n"
             "- CONVERGENCE RULE (CRITICAL): If an earlier pass was too dark/crushed and another pass was too grey/milky, "
-            "you HAVE BRACKETED THE SWEET SPOT — BISECT cleanly halfway between those exact parameter sets! "
-            "Never overshoot past an earlier pass you already rejected.\n"
-            "- Be BRUTALLY HONEST. Approve ONLY if it truly clears cinema standards (score >= "
+            "BISECT cleanly halfway between those exact parameter sets instead of overshooting!\n"
+            "- Be BRUTALLY HONEST. Approve ONLY if BOTH entry continuity AND overall look truly clear cinema standards (score >= "
             f"{target_bar:.1f}/10). Otherwise set approved=false and provide concrete improved `next_params`!\n"
             "Return ONLY valid JSON:\n"
             '{"approved": false, "self_score": 6.5, "defects_spotted": ["..."], "verdict": "...", '
@@ -426,6 +431,7 @@ class NodeCaptainRuntime:
                 fps=fps,
                 title_prefix=f"{self.node_id.upper()} P{p_idx}",
             )
+            entry_f0_stats = measure_frame_tonal_stats(frames_out[0]) if frames_out else {}
             mid_out_stats = measure_frame_tonal_stats(frames_out[len(frames_out) // 2]) if frames_out else {}
             audit = self.self_audit_in_context(
                 context=context,
@@ -435,11 +441,13 @@ class NodeCaptainRuntime:
                 target_bar=target_bar,
                 prior_passes=history,
                 output_stats=mid_out_stats,
+                entry_frame_stats=entry_f0_stats,
             )
             history.append({
                 "pass": p_idx,
                 "plan_rationale": plan.rationale if p_idx == 1 else "Self-audit refinement",
                 "params": dict(cur_params),
+                "entry_frame_stats": entry_f0_stats,
                 "output_stats": mid_out_stats,
                 "self_score": audit.self_score,
                 "approved": audit.approved,

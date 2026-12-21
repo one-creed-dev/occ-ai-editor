@@ -4,7 +4,6 @@ from pathlib import Path
 
 import cv2
 import librosa
-import mediapipe as mp
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -26,43 +25,67 @@ def run_proving_challenge(*, challenge: dict, work_dir: Path, workshop_assets: d
     # 2. Video Analysis (Face/Mouth Motion)
     cap = cv2.VideoCapture(str(video_path))
     
-    mp_face_mesh = mp.solutions.face_mesh
-    face_mesh = mp_face_mesh.FaceMesh(
-        static_image_mode=False,
-        max_num_faces=1,
-        refine_landmarks=True,
-        min_detection_confidence=0.5
-    )
+    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
     frames = []
     mouth_energies = []
-    
-    # Mouth landmarks (upper and lower inner lips)
-    UPPER_LIP = 13
-    LOWER_LIP = 14
+    prev_gray = None
+    prev_face_box = None
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8,8))
 
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
             break
         
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        gray_clahe = clahe.apply(gray)
+        faces = face_cascade.detectMultiScale(gray_clahe, 1.3, 5)
+        
+        if len(faces) > 0:
+            curr_face = faces[0]
+            if prev_face_box is not None:
+                alpha = 0.2
+                prev_face_box = (
+                    int(alpha * curr_face[0] + (1 - alpha) * prev_face_box[0]),
+                    int(alpha * curr_face[1] + (1 - alpha) * prev_face_box[1]),
+                    int(alpha * curr_face[2] + (1 - alpha) * prev_face_box[2]),
+                    int(alpha * curr_face[3] + (1 - alpha) * prev_face_box[3])
+                )
+            else:
+                prev_face_box = curr_face
+        else:
+            if prev_face_box is None:
+                h_img, w_img = gray.shape
+                prev_face_box = (int(w_img*0.32), int(h_img*0.12), int(w_img*0.36), int(h_img*0.58))
+        
+        fx, fy, fw, fh = prev_face_box
+        mx = fx + int(fw * 0.25)
+        my = fy + int(fh * 0.6)
+        mw = int(fw * 0.5)
+        mh = int(fh * 0.4)
+        
+        cv2.rectangle(rgb_frame, (mx, my), (mx+mw, my+mh), (0, 255, 0), 2)
         frames.append(rgb_frame)
         
-        results = face_mesh.process(rgb_frame)
         energy = 0.0
-        if results.multi_face_landmarks:
-            landmarks = results.multi_face_landmarks[0].landmark
-            dy = landmarks[LOWER_LIP].y - landmarks[UPPER_LIP].y
-            dx = landmarks[LOWER_LIP].x - landmarks[UPPER_LIP].x
-            energy = np.sqrt(dx**2 + dy**2)
+        if prev_gray is not None:
+            prev_roi = prev_gray[my:my+mh, mx:mx+mw]
+            curr_roi = gray[my:my+mh, mx:mx+mw]
+            if prev_roi.shape == curr_roi.shape and prev_roi.size > 0:
+                flow = cv2.calcOpticalFlowFarneback(prev_roi, curr_roi, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                mag, _ = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+                energy = float(np.mean(mag))
+        
         mouth_energies.append(energy)
+        prev_gray = gray
         
         if len(frames) >= 300:  # Safety limit
             break
             
     cap.release()
-    face_mesh.close()
 
     if not frames:
         return _generate_fallback_proof(work_dir)
@@ -116,8 +139,9 @@ def run_proving_challenge(*, challenge: dict, work_dir: Path, workshop_assets: d
         "Hollywood 2024 Craft-First Approach: "
         "Instead of relying on generative AI to guess lip-sync, we deterministically "
         "extract the vocal RMS envelope using librosa and correlate it with physical "
-        "mouth motion energy tracked via MediaPipe FaceMesh. This provides a mathematical "
-        "foundation for ranking takes by true sync accuracy."
+        "mouth motion energy tracked via OpenCV dense optical flow (Farneback) inside "
+        "a Haar-detected lower-face ROI. This provides a mathematical foundation for "
+        "ranking takes by true sync accuracy without legacy dependencies."
     )
 
     return {

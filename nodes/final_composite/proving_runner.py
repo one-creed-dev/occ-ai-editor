@@ -39,12 +39,13 @@ def run_proving_challenge(*, challenge: dict, work_dir: Path, workshop_assets: d
     flagged_indices = []
     metrics_log = {}
 
+    last_clean_gray = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY)
+
     for i, frame in enumerate(frames):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         mean_luma = np.mean(gray)
 
-        prev_gray = cv2.cvtColor(frames[max(0, i-1)], cv2.COLOR_BGR2GRAY)
-        current_ssim = ssim(prev_gray, gray, data_range=255)
+        current_ssim = ssim(last_clean_gray, gray, data_range=255)
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float() / 255.0
@@ -60,6 +61,8 @@ def run_proving_challenge(*, challenge: dict, work_dir: Path, workshop_assets: d
 
         if is_flagged:
             flagged_indices.append(i)
+        else:
+            last_clean_gray = gray
 
         metrics_log[f"frame_{i}"] = {
             "luma": float(mean_luma),

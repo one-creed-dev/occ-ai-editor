@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -272,11 +273,26 @@ def run_studio_proving_ground(
     workshop_assets["sample_audio"] = sample_audio_p
 
     active_suite = suite or CHALLENGE_SUITE_1
+    only_failed = os.environ.get("OCC_PROVING_ONLY_FAILED", "").strip().lower() in ("1", "true", "yes")
+    prev_by_id: dict[str, dict[str, Any]] = {}
+    if only_failed and st.exists(s.bucket_proxies, PROVING_RESULT_KEY):
+        try:
+            prev_rep = st.get_json(s.bucket_proxies, PROVING_RESULT_KEY)
+            for pt in prev_rep.get("tests") or []:
+                if pt.get("test_id") and pt.get("status") == "passed":
+                    prev_by_id[str(pt["test_id"])] = pt
+        except Exception:
+            pass
+
     results: list[dict[str, Any]] = []
-    print(f"=== [CAPTAIN PROVING GROUND] PHASE 2: DISPATCHING {len(active_suite)} CAPTAIN CHALLENGES ===", flush=True)
+    print(f"=== [CAPTAIN PROVING GROUND] PHASE 2: DISPATCHING {len(active_suite)} CAPTAIN CHALLENGES (skipping {len(prev_by_id)} already passed) ===", flush=True)
 
     for ch in active_suite:
         cid = ch["challenge_id"]
+        if cid in prev_by_id:
+            results.append(prev_by_id[cid])
+            print(f"  [KEPT PASS] {ch['node_id']}/{cid} ({prev_by_id[cid].get('critic_score')}/10)", flush=True)
+            continue
         nid = ch["node_id"]
         title = ch["title"]
         mod_name = CAPTAIN_RUNNER_MODULES.get(nid)

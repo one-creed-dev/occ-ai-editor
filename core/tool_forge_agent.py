@@ -21,6 +21,7 @@ import ast
 import importlib.util
 import json
 import re
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +275,9 @@ class ToolForgeAgent:
                 '"asset_kind": "video" | "image" | "data", "asset_key": "<short key>", "notes": "...", "data": {...}}`.\n'
                 "4. If generating video/image plates via Veo or Imagen:\n"
                 "   - ALWAYS use `generate_budgeted_veo_vfx_plate` (NEVER bypass the £20 budget guard!) and NEVER put humans/faces in prompts.\n"
+                "   - ALWAYS compute a deterministic `plate_id` (e.g. `hashlib.sha256(prompt.strip().lower().encode()).hexdigest()[:10]`) "
+                "instead of random UUIDs so retries hit the GCS cache and NEVER double-spend Veo credits!\n"
+                "   - ALWAYS convert directory/file strings via `Path(...)` before using the `/` operator (`str / str` raises TypeError!).\n"
                 "   - If the shot needs >6s of calm continuous sky/environment video, use FFmpeg smooth ping-pong/xfade looping "
                 "(e.g., forward + reversed clip or crossfaded loop) so the returned `.mp4` covers the full requested `duration_s` seamlessly with ZERO jump cuts!\n"
                 "5. Keep the module 100% self-contained, resilient, cleanly typed, and fast to import.\n\n"
@@ -337,6 +341,58 @@ class ToolForgeAgent:
                 print(f"  [ToolForge Attempt {attempt}/{max_build_attempts}] Exception: {exc}", flush=True)
         return None
 
+    def repair_forged_tool(
+        self,
+        *,
+        node_id: DagNodeId,
+        tool_name: str,
+        error_traceback: str,
+        params_used: dict[str, Any],
+    ) -> bool:
+        """Autonomously self-heal a forged tool when it throws a runtime error (feeds exact traceback back to ToolForge!)."""
+        if self.gemini is None or self.settings.offline_no_llm:
+            return False
+        specs = self.list_forged_tools(node_id)
+        match = next((s for s in specs if s.tool_name == tool_name), None)
+        if match is None:
+            return False
+        mp = Path(match.module_path)
+        if not mp.exists():
+            return False
+        broken_code = mp.read_text(encoding="utf-8")
+
+        prompt = (
+            "You are the **OCC Internal Tool Forge Engineer** repairing a runtime bug in a tool you previously forged.\n"
+            f"TOOL: `{tool_name}` (node `{node_id}`)\n"
+            f"PARAMS THAT TRIGGERED THE ERROR: {json.dumps(params_used)}\n\n"
+            f"EXACT RUNTIME TRACEBACK:\n```\n{error_traceback[-2000:]}\n```\n\n"
+            f"CURRENT BROKEN PYTHON MODULE:\n```python\n{broken_code}\n```\n\n"
+            f"{RUNTIME_CAPABILITIES_MANIFEST}\n\n"
+            "Fix the exact root cause cleanly (e.g., ensure `Path(...)` is always used instead of `str / str`, "
+            "use deterministic prompt-hashed `plate_id` for Veo so retries hit GCS cache cleanly, and verify all return keys).\n"
+            "Return ONLY valid JSON:\n"
+            '{"root_cause": "...", "python_code": "...complete fixed python module..."}'
+        )
+        try:
+            raw = self.gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.15)
+            data = _extract_json(raw)
+            fixed_code = str(data.get("python_code") or "").strip()
+            if not fixed_code:
+                return False
+            ok, msg = self.validate_forged_code(fixed_code, mp)
+            if not ok:
+                print(f"  [ToolForge Repair FAILED validation] {msg}", flush=True)
+                return False
+            try:
+                self.storage.upload_file(mp, self.settings.bucket_brain, f"forged_tools/{node_id}/{tool_name}.py")
+            except Exception:
+                pass
+            print(f"  [ToolForge SELF-HEALED] Repaired `{tool_name}` ({str(data.get('root_cause', ''))[:140]})", flush=True)
+            return True
+        except Exception as exc:
+            print(f"  [ToolForge Repair exception]: {exc}", flush=True)
+            return False
+
     def invoke_forged_tool(
         self,
         *,
@@ -345,22 +401,38 @@ class ToolForgeAgent:
         params: dict[str, Any],
         work_dir: Path,
         context: dict[str, Any],
+        max_auto_repairs: int = 2,
     ) -> dict[str, Any]:
-        """Load and execute a verified forged tool from the node's dynamic toolbelt."""
+        """Load and execute a verified forged tool — automatically self-healing via ToolForge if a runtime bug occurs!"""
         specs = self.list_forged_tools(node_id)
         match = next((s for s in specs if s.tool_name == tool_name), None)
         if match is None:
             return {"status": "error", "notes": f"Forged tool '{tool_name}' not found for node '{node_id}'."}
         mp = Path(match.module_path)
-        try:
-            spec = importlib.util.spec_from_file_location(f"occ_forged_{tool_name}", str(mp))
-            if spec is None or spec.loader is None:
-                return {"status": "error", "notes": f"Could not load module spec for {mp}"}
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            out_dir = work_dir / f"forged_{tool_name}"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            res = mod.run(params=params, work_dir=out_dir, context=context)
-            return res if isinstance(res, dict) else {"status": "ok", "data": res}
-        except Exception as exc:
-            return {"status": "error", "notes": f"Forged tool '{tool_name}' execution failed: {exc}"}
+        last_err = ""
+        for attempt in range(max_auto_repairs + 1):
+            try:
+                spec = importlib.util.spec_from_file_location(f"occ_forged_{tool_name}_{attempt}", str(mp))
+                if spec is None or spec.loader is None:
+                    return {"status": "error", "notes": f"Could not load module spec for {mp}"}
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                out_dir = work_dir / f"forged_{tool_name}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                res = mod.run(params=params, work_dir=out_dir, context=context)
+                return res if isinstance(res, dict) else {"status": "ok", "data": res}
+            except Exception as exc:
+                tb = traceback.format_exc()
+                last_err = str(exc)
+                print(f"  [ToolForge Runtime Error on `{tool_name}` attempt {attempt + 1}] {last_err}", flush=True)
+                if attempt < max_auto_repairs:
+                    repaired = self.repair_forged_tool(
+                        node_id=node_id,
+                        tool_name=tool_name,
+                        error_traceback=tb,
+                        params_used=params,
+                    )
+                    if repaired:
+                        continue
+                break
+        return {"status": "error", "notes": f"Forged tool '{tool_name}' execution failed: {last_err}"}

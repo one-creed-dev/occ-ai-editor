@@ -220,6 +220,7 @@ def test_world_captain_sandboxed_script_edits_and_review_mp4(tmp_path):
 def test_tool_forge_agent_autonomously_forges_verifies_and_invokes_tool(tmp_path):
     """ToolForgeAgent must validate AST/safety, smoke-test, register, and invoke a newly forged node tool."""
     import json
+    from pathlib import Path
 
     from core.config import OCCSettings
     from core.storage import LocalStorageBackend
@@ -268,6 +269,36 @@ def test_tool_forge_agent_autonomously_forges_verifies_and_invokes_tool(tmp_path
     )
     assert res["status"] == "ok"
     assert (tmp_path / "run_out" / "forged_calm_sky_generator" / "hello.txt").read_text() == "midnight_calm"
+
+    # 3. Verify ToolForgeAgent automatically self-heals a runtime bug (e.g. str / str) via repair_forged_tool!
+    class _RepairMockGemini:
+        def generate_with_media(self, *, prompt: str, media_paths=None, tier="pro", temperature=0.2):
+            if "EXACT RUNTIME TRACEBACK" in prompt:
+                return json.dumps({
+                    "root_cause": "Used str / str instead of Path(work_dir) / name",
+                    "python_code": (
+                        "from pathlib import Path\n"
+                        "def run(params, work_dir, context):\n"
+                        "    out = Path(work_dir) / 'fixed.txt'\n"
+                        "    out.write_text('healed', encoding='utf-8')\n"
+                        "    return {'status': 'ok', 'output_path': str(out), 'asset_kind': 'data'}\n"
+                    ),
+                })
+            return json.dumps({
+                "description": "Buggy tool that divides str by str.",
+                "input_schema": "x: str",
+                "python_code": "def run(params, work_dir, context):\n    bad = 'a' / 'b'\n    return {'status': 'ok', 'data': bad}\n",
+            })
+
+    forge2 = ToolForgeAgent(
+        settings=s, storage=st, gemini=_RepairMockGemini(), forge_root=tmp_path / "forged2",  # type: ignore[arg-type]
+    )
+    sp2 = forge2.forge_and_verify_tool(CapabilityGapRequest(node_id="3d_set_world", desired_tool_name="buggy_tool", problem_statement="test"))
+    assert sp2 is not None
+    healed = forge2.invoke_forged_tool(node_id="3d_set_world", tool_name="buggy_tool", params={}, work_dir=tmp_path / "r2", context={})
+    assert healed["status"] == "ok"
+    assert Path(healed["output_path"]).read_text() == "healed"
+
 
 
 

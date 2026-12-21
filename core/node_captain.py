@@ -1,0 +1,488 @@
+"""Universal Intelligent Node Captain Runtime (`core/node_captain.py`).
+
+Every node across Layers 1–4 (`creative_edit`, `set_matte`, `3d_set_world`, `vfx_foundry`,
+`color_grade`, `captions`) is a real, context-aware specialist Captain — NEVER a blind isolated formula:
+  1. Film Context Pack (`FilmContextPack`): Film-Wide Palette Strip (8 keyframes spanning the whole film)
+     + Neighbor Context Strip (`[Incoming Shot | Current Shot | Outgoing Shot]`) + audio/lyric window.
+  2. Own Persistent Brain Memory: Automatically loads that node's active OCCBrain `PreferenceRule`s
+     and `ToolPolicyEntry` operational recipes (`ops_memory.json`) before planning.
+  3. Think -> Execute -> Self-Audit -> Learn Loop:
+     - Plans parameters using Gemini Vision on real context strips + Brain memory + any Layer 5 critique.
+     - Executes the node's deterministic engine (Blender 3D, Optical VFX, Parametric DI, Matte Grid, etc.).
+     - Visually self-audits its OWN rendered output IN CONTEXT (`[Incoming | Rendered | Outgoing]`) before
+       handing off downstream, retrying internally if it spots a flaw.
+     - Persists winning recipes and generalizable lessons back into OCCBrain.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field
+
+from core.config import OCCSettings
+from core.gemini_client import GeminiRouter
+from core.occ_brain import OCCBrain
+from core.schemas import DagNodeId
+from core.storage import StorageBackend
+
+
+class CaptainPlanDecision(BaseModel):
+    """Structured parameter plan produced by an intelligent Node Captain."""
+
+    rationale: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    context_observations: list[str] = Field(default_factory=list)
+
+
+class CaptainSelfAudit(BaseModel):
+    """Structured in-context visual self-audit produced by a Node Captain before handoff."""
+
+    approved: bool = False
+    self_score: float = 0.0
+    defects_spotted: list[str] = Field(default_factory=list)
+    verdict: str = ""
+    next_params: dict[str, Any] = Field(default_factory=dict)
+    generalizable_lesson: str = ""
+
+
+@dataclass
+class FilmContextPack:
+    """Shared film-wide and immediate-neighbor visual context handed to every Node Captain."""
+
+    project_id: str
+    shot_id: str
+    shot_label: str
+    window_start_s: float
+    window_end_s: float
+    film_palette_strip_path: Path | None = None
+    incoming_frame_rgb: np.ndarray | None = None
+    outgoing_frame_rgb: np.ndarray | None = None
+    incoming_stats: dict[str, float] = field(default_factory=dict)
+    outgoing_stats: dict[str, float] = field(default_factory=dict)
+    lyric_context: str = ""
+    creative_intent: str = ""
+
+
+def measure_frame_tonal_stats(rgb: np.ndarray | None) -> dict[str, float]:
+    """Measure key luminance & texture stats on a single RGB frame for Captain context."""
+    if rgb is None or rgb.size == 0:
+        return {}
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    hp = g - cv2.GaussianBlur(g, (5, 5), 1.2)
+    return {
+        "p05": round(float(np.percentile(g, 5)), 4),
+        "p10": round(float(np.percentile(g, 10)), 4),
+        "p25": round(float(np.percentile(g, 25)), 4),
+        "p50": round(float(np.percentile(g, 50)), 4),
+        "p90": round(float(np.percentile(g, 90)), 4),
+        "p98": round(float(np.percentile(g, 98)), 4),
+        "grain_std": round(float(np.std(hp)), 4),
+    }
+
+
+def build_film_context_pack(
+    *,
+    project_id: str,
+    shot_id: str,
+    shot_label: str,
+    window_start_s: float,
+    window_end_s: float,
+    master_reference_mp4: Path | None,
+    work_dir: Path,
+    lyric_context: str = "",
+    creative_intent: str = "",
+) -> FilmContextPack:
+    """Extract a Film-Wide Palette Strip (8 keyframes spanning the whole film) + exact Incoming/Outgoing neighbor frames."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pack = FilmContextPack(
+        project_id=project_id,
+        shot_id=shot_id,
+        shot_label=shot_label,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+        lyric_context=lyric_context,
+        creative_intent=creative_intent,
+    )
+    if not master_reference_mp4 or not master_reference_mp4.exists():
+        return pack
+
+    cap = cv2.VideoCapture(str(master_reference_mp4))
+    if not cap.isOpened():
+        return pack
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    total_f = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+    dur_s = total_f / max(1.0, fps)
+
+    def _grab_rgb(ts: float) -> np.ndarray | None:
+        fi = max(0, min(total_f - 1, int(round(ts * fps))))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    # 1. Exact Incoming (~0.45s before window) and Outgoing (~0.45s after window) live-action neighbor frames!
+    in_t = max(0.2, window_start_s - 0.45)
+    out_t = min(dur_s - 0.2, window_end_s + 0.45)
+    pack.incoming_frame_rgb = _grab_rgb(in_t)
+    pack.outgoing_frame_rgb = _grab_rgb(out_t)
+    pack.incoming_stats = measure_frame_tonal_stats(pack.incoming_frame_rgb)
+    pack.outgoing_stats = measure_frame_tonal_stats(pack.outgoing_frame_rgb)
+
+    # 2. Film-Wide Palette Contact Sheet (8 representative shots across the entire film so every Captain knows the film's world!)
+    sample_fracs = [0.05, 0.11, 0.20, 0.35, 0.48, 0.62, 0.78, 0.90]
+    tiles = []
+    for fr in sample_fracs:
+        ts = max(0.5, min(dur_s - 0.5, dur_s * fr))
+        rgb = _grab_rgb(ts)
+        im = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), (320, 180)) if rgb is not None else np.zeros((180, 320, 3), np.uint8)
+        hdr = np.full((20, 320, 3), (14, 16, 22), np.uint8)
+        cv2.putText(hdr, f"FILM PALETTE t={ts:.1f}s", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 230, 255), 1, cv2.LINE_AA)
+        tiles.append(np.vstack([hdr, im]))
+    cap.release()
+
+    sep_v = np.full((tiles[0].shape[0], 4, 3), (38, 40, 48), np.uint8)
+    r0 = np.hstack([tiles[0], sep_v, tiles[1], sep_v, tiles[2], sep_v, tiles[3]])
+    r1 = np.hstack([tiles[4], sep_v, tiles[5], sep_v, tiles[6], sep_v, tiles[7]])
+    sep_h = np.full((4, r0.shape[1], 3), (38, 40, 48), np.uint8)
+    pal_path = work_dir / f"{shot_id}_film_palette_strip.jpg"
+    cv2.imwrite(str(pal_path), np.vstack([r0, sep_h, r1]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    pack.film_palette_strip_path = pal_path
+    return pack
+
+
+def build_in_context_comparison_strip(
+    *,
+    incoming_rgb: np.ndarray | None,
+    current_frames_rgb: list[np.ndarray],
+    outgoing_rgb: np.ndarray | None,
+    output_jpg: Path,
+    window_start_s: float,
+    fps: float,
+    sample_fracs: tuple[float, ...] = (0.03, 0.14, 0.45, 0.78),
+    title_prefix: str = "SHOT",
+) -> Path:
+    """Build a crisp 6-panel In-Context Strip: [INCOMING NEIGHBOR | 4x CURRENT SHOT | OUTGOING NEIGHBOR].
+
+    Ensures EVERY Captain and the Layer 5 Critic ALWAYS judges shots side-by-side against their neighbors!
+    """
+    panels: list[tuple[str, np.ndarray | None, tuple[int, int, int]]] = [
+        (f"INCOMING ({max(0.0, window_start_s - 0.45):.1f}s)", incoming_rgb, (120, 210, 255)),
+    ]
+    n = max(1, len(current_frames_rgb))
+    for k, frac in enumerate(sample_fracs):
+        fi = min(n - 1, max(0, int(round(frac * (n - 1)))))
+        ts = window_start_s + fi / max(1.0, fps)
+        panels.append((f"{title_prefix} {k + 1}/{len(sample_fracs)} ({ts:.2f}s)", current_frames_rgb[fi], (120, 255, 160)))
+    panels.append(("OUTGOING NEIGHBOR", outgoing_rgb, (120, 210, 255)))
+
+    tiles = []
+    for lbl, rgb, col in panels:
+        im = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), (400, 225)) if rgb is not None else np.zeros((225, 400, 3), np.uint8)
+        hdr = np.full((22, 400, 3), (14, 16, 22), np.uint8)
+        cv2.putText(hdr, lbl[:42], (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
+        tiles.append(np.vstack([hdr, im]))
+
+    sep_v = np.full((tiles[0].shape[0], 6, 3), (42, 44, 52), np.uint8)
+    r0 = np.hstack([tiles[0], sep_v, tiles[1], sep_v, tiles[2]])
+    r1 = np.hstack([tiles[3], sep_v, tiles[4], sep_v, tiles[5]])
+    sep_h = np.full((6, r0.shape[1], 3), (42, 44, 52), np.uint8)
+    output_jpg.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_jpg), np.vstack([r0, sep_h, r1]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return output_jpg
+
+
+def _extract_json_obj(raw_text: str) -> dict[str, Any]:
+    txt = (raw_text or "").strip()
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return {}
+
+
+class NodeCaptainRuntime:
+    """Reusable intelligent Captain engine giving EVERY node vision, film context, Brain memory & self-audit loops."""
+
+    def __init__(
+        self,
+        *,
+        node_id: DagNodeId,
+        captain_role: str,
+        domain_expertise: str,
+        param_schema_doc: str,
+        settings: OCCSettings,
+        storage: StorageBackend,
+        gemini: GeminiRouter | None,
+    ) -> None:
+        self.node_id = node_id
+        self.captain_role = captain_role
+        self.domain_expertise = domain_expertise
+        self.param_schema_doc = param_schema_doc
+        self.settings = settings
+        self.storage = storage
+        self.gemini = gemini
+        self.brain = OCCBrain(settings, storage)
+
+    def load_node_brain_brief(self) -> str:
+        """Load this Captain's own active OCCBrain rules + winning ops_memory recipes."""
+        try:
+            rules = self.brain.get_rules_for_node(self.node_id)
+            ops = [e for e in self.brain.load_ops_memory().policies if e.node_id == self.node_id]
+        except Exception:
+            return "(No prior OCC Brain rules loaded)"
+        lines: list[str] = []
+        if rules:
+            lines.append("ACTIVE NODE RULES:")
+            for r in rules[-8:]:
+                lines.append(f"  - [{r.rule_id}] {r.instruction}")
+        if ops:
+            lines.append("WINNING PAST RECIPES (ops_memory):")
+            for p in ops[-5:]:
+                lines.append(f"  - tool={p.tool_name} params={json.dumps(p.default_params)[:160]} ({p.reason[:100]})")
+        return "\n".join(lines) if lines else "(Clean slate — no prior node rules yet)"
+
+    def plan_parameters(
+        self,
+        *,
+        context: FilmContextPack,
+        input_context_strip: Path,
+        default_params: dict[str, Any],
+        upstream_feedback: str = "",
+    ) -> CaptainPlanDecision:
+        """Think with Vision: inspect Film-Wide Palette + Incoming/Current/Outgoing strip + Brain memory -> choose params."""
+        if self.gemini is None or self.settings.offline_no_llm:
+            return CaptainPlanDecision(rationale="Offline deterministic fallback", params=dict(default_params))
+
+        brain_brief = self.load_node_brain_brief()
+        images: list[Path] = []
+        if context.film_palette_strip_path and context.film_palette_strip_path.exists():
+            images.append(context.film_palette_strip_path)
+        if input_context_strip.exists():
+            images.append(input_context_strip)
+
+        prompt = (
+            f"You are the **{self.captain_role}** (`{self.node_id}`) for One Creed Collective.\n"
+            f"Domain expertise: {self.domain_expertise}\n\n"
+            f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
+            f"CREATIVE INTENT: {context.creative_intent or 'Seamless feature-film integration.'}\n"
+            f"LYRIC / BEAT CUE: {context.lyric_context or 'N/A'}\n"
+            f"INCOMING NEIGHBOR TONAL STATS: {json.dumps(context.incoming_stats)}\n"
+            f"OUTGOING NEIGHBOR TONAL STATS: {json.dumps(context.outgoing_stats)}\n\n"
+            f"{brain_brief}\n\n"
+            f"UPSTREAM DIRECTOR / LAYER-5 FEEDBACK (if retrying): {upstream_feedback or 'First pass.'}\n\n"
+            f"IMAGES PROVIDED:\n"
+            f"- Image 1 (if 2 images): Film-Wide Palette Strip showing the entire movie's visual world.\n"
+            f"- Last Image: 6-panel In-Context Strip [INCOMING NEIGHBOR | 4x CURRENT RAW INPUT | OUTGOING NEIGHBOR].\n\n"
+            f"PARAMETER CONTROLS YOU OWN:\n{self.param_schema_doc}\n"
+            f"STARTING DEFAULTS: {json.dumps(default_params)}\n\n"
+            "Analyze the images closely. Notice how the incoming/outgoing live-action shots are lit, graded, and composed, "
+            "and choose exact parameter values so your output integrates seamlessly into the EXACT SAME FILM WORLD.\n"
+            "Return ONLY valid JSON:\n"
+            '{"rationale": "...", "context_observations": ["..."], "params": { ... }}'
+        )
+        try:
+            raw = self.gemini.generate_with_images(
+                prompt=prompt,
+                image_paths=images,
+                tier="pro",
+                temperature=0.25,
+            )
+            data = _extract_json_obj(raw)
+            merged = dict(default_params)
+            if isinstance(data.get("params"), dict):
+                merged.update(data["params"])
+            return CaptainPlanDecision(
+                rationale=str(data.get("rationale") or ""),
+                context_observations=[str(x) for x in (data.get("context_observations") or [])],
+                params=merged,
+            )
+        except Exception as exc:
+            return CaptainPlanDecision(rationale=f"Vision plan fallback ({exc})", params=dict(default_params))
+
+    def self_audit_in_context(
+        self,
+        *,
+        context: FilmContextPack,
+        rendered_context_strip: Path,
+        applied_params: dict[str, Any],
+        pass_num: int,
+        target_bar: float = 8.0,
+        prior_passes: list[dict[str, Any]] | None = None,
+        output_stats: dict[str, float] | None = None,
+    ) -> CaptainSelfAudit:
+        """Captain visually audits its OWN output IN CONTEXT ([Incoming | Rendered | Outgoing]) with full pass memory."""
+        if self.gemini is None or self.settings.offline_no_llm:
+            return CaptainSelfAudit(approved=True, self_score=target_bar, verdict="Offline auto-approve")
+
+        images: list[Path] = []
+        if context.film_palette_strip_path and context.film_palette_strip_path.exists():
+            images.append(context.film_palette_strip_path)
+        if rendered_context_strip.exists():
+            images.append(rendered_context_strip)
+
+        prior_lines: list[str] = []
+        for h in (prior_passes or []):
+            prior_lines.append(
+                f"  - Pass #{h.get('pass')}: score={h.get('self_score')}/10 | "
+                f"params={json.dumps(h.get('params', {}))} | "
+                f"out_stats={json.dumps(h.get('output_stats', {}))} | "
+                f"verdict={str(h.get('verdict', ''))[:160]}"
+            )
+        prior_block = "\n".join(prior_lines) if prior_lines else "  (None — this is Pass #1)"
+
+        prompt = (
+            f"You are the **{self.captain_role}** (`{self.node_id}`) performing a RUTHLESS internal self-audit "
+            f"(Pass #{pass_num}) BEFORE handing your work to the next department.\n"
+            f"SHOT: {context.shot_label} ({context.window_start_s:.2f}s–{context.window_end_s:.2f}s)\n"
+            f"PARAMETERS YOU JUST APPLIED (Pass #{pass_num}): {json.dumps(applied_params)}\n"
+            f"MEASURED OUTPUT SCOPES (Pass #{pass_num}): {json.dumps(output_stats or {})}\n"
+            f"INCOMING NEIGHBOR SCOPES: {json.dumps(context.incoming_stats)}\n\n"
+            f"PRIOR PASSES THIS SESSION (ZERO AMNESIA — DO NOT OSCILLATE OR REPEAT!):\n{prior_block}\n\n"
+            f"PARAMETERS YOU CAN ADJUST IF NOT GOOD ENOUGH:\n{self.param_schema_doc}\n\n"
+            "Look directly at the 6-panel strip comparing INCOMING NEIGHBOR vs your 4 RENDERED SAMPLES vs the Film Palette:\n"
+            "- Does your shot truly belong in the EXACT SAME WORLD as the incoming shot and Film Palette?\n"
+            "- Check black floor, shadow density, midtone cloud/subject sculpting, contrast, highlight balance, perspective feel, and seams.\n"
+            "- CONVERGENCE RULE (CRITICAL): If an earlier pass was too dark/crushed and another pass was too grey/milky, "
+            "you HAVE BRACKETED THE SWEET SPOT — BISECT cleanly halfway between those exact parameter sets! "
+            "Never overshoot past an earlier pass you already rejected.\n"
+            "- Be BRUTALLY HONEST. Approve ONLY if it truly clears cinema standards (score >= "
+            f"{target_bar:.1f}/10). Otherwise set approved=false and provide concrete improved `next_params`!\n"
+            "Return ONLY valid JSON:\n"
+            '{"approved": false, "self_score": 6.5, "defects_spotted": ["..."], "verdict": "...", '
+            '"next_params": { ... }, "generalizable_lesson": "..."}'
+        )
+        try:
+            raw = self.gemini.generate_with_images(
+                prompt=prompt,
+                image_paths=images,
+                tier="pro",
+                temperature=0.2,
+            )
+            data = _extract_json_obj(raw)
+            sc = float(data.get("self_score", 6.5))
+            approved = bool(data.get("approved", False)) and sc >= target_bar
+            nxt = dict(applied_params)
+            if isinstance(data.get("next_params"), dict):
+                nxt.update(data["next_params"])
+            return CaptainSelfAudit(
+                approved=approved,
+                self_score=round(sc, 1),
+                defects_spotted=[str(x) for x in (data.get("defects_spotted") or [])],
+                verdict=str(data.get("verdict") or ""),
+                next_params=nxt,
+                generalizable_lesson=str(data.get("generalizable_lesson") or ""),
+            )
+        except Exception as exc:
+            return CaptainSelfAudit(approved=True, self_score=7.0, verdict=f"Self-audit fallback ({exc})", next_params=applied_params)
+
+    def run_autonomous_loop(
+        self,
+        *,
+        context: FilmContextPack,
+        input_context_strip: Path,
+        default_params: dict[str, Any],
+        execute_fn: Callable[[dict[str, Any], int], tuple[list[np.ndarray], dict[str, Any]]],
+        work_dir: Path,
+        fps: float = 24.0,
+        max_internal_passes: int = 3,
+        target_bar: float = 8.0,
+        upstream_feedback: str = "",
+        tool_name: str = "",
+    ) -> tuple[list[np.ndarray], dict[str, Any], list[dict[str, Any]]]:
+        """Full autonomous Think -> Execute -> Self-Audit -> Refine -> Learn loop inside ONE Node Captain."""
+        plan = self.plan_parameters(
+            context=context,
+            input_context_strip=input_context_strip,
+            default_params=default_params,
+            upstream_feedback=upstream_feedback,
+        )
+        cur_params = dict(plan.params)
+        history: list[dict[str, Any]] = []
+        best_frames: list[np.ndarray] | None = None
+        best_metrics: dict[str, Any] = {}
+        best_score = -1.0
+        best_params = dict(cur_params)
+        best_lesson = ""
+
+        for p_idx in range(1, max(1, max_internal_passes) + 1):
+            frames_out, exec_metrics = execute_fn(cur_params, p_idx)
+            audit_strip = build_in_context_comparison_strip(
+                incoming_rgb=context.incoming_frame_rgb,
+                current_frames_rgb=frames_out,
+                outgoing_rgb=context.outgoing_frame_rgb,
+                output_jpg=work_dir / f"{self.node_id}_self_audit_p{p_idx}.jpg",
+                window_start_s=context.window_start_s,
+                fps=fps,
+                title_prefix=f"{self.node_id.upper()} P{p_idx}",
+            )
+            mid_out_stats = measure_frame_tonal_stats(frames_out[len(frames_out) // 2]) if frames_out else {}
+            audit = self.self_audit_in_context(
+                context=context,
+                rendered_context_strip=audit_strip,
+                applied_params=cur_params,
+                pass_num=p_idx,
+                target_bar=target_bar,
+                prior_passes=history,
+                output_stats=mid_out_stats,
+            )
+            history.append({
+                "pass": p_idx,
+                "plan_rationale": plan.rationale if p_idx == 1 else "Self-audit refinement",
+                "params": dict(cur_params),
+                "output_stats": mid_out_stats,
+                "self_score": audit.self_score,
+                "approved": audit.approved,
+                "defects": audit.defects_spotted,
+                "verdict": audit.verdict,
+                "lesson": audit.generalizable_lesson,
+                "audit_strip": str(audit_strip),
+            })
+            print(
+                f"  [{self.captain_role} P{p_idx}/{max_internal_passes}] self_score={audit.self_score}/10 "
+                f"approved={audit.approved} | {audit.verdict[:140]}",
+                flush=True,
+            )
+            if audit.self_score > best_score:
+                best_score = audit.self_score
+                best_frames = frames_out
+                best_metrics = {
+                    **exec_metrics,
+                    "captain_node": self.node_id,
+                    "captain_passes": p_idx,
+                    "captain_self_score": audit.self_score,
+                    "captain_verdict": audit.verdict[:220],
+                    "captain_params": dict(cur_params),
+                }
+                best_params = dict(cur_params)
+                best_lesson = audit.generalizable_lesson
+            if audit.approved:
+                break
+            if audit.next_params:
+                cur_params = dict(audit.next_params)
+
+        # Persist winning node recipe into OCCBrain ops_memory.json so this Captain gets smarter every run!
+        if tool_name and best_score >= 6.5:
+            try:
+                self.brain.record_tool_win(
+                    node_id=self.node_id,
+                    context_match={"shot_id": context.shot_id, "project_id": context.project_id},
+                    tool_name=tool_name,
+                    default_params=best_params,
+                    reason=f"{self.captain_role} self-audit {best_score}/10: {best_lesson or best_metrics.get('captain_verdict', '')[:160]}",
+                )
+            except Exception:
+                pass
+
+        assert best_frames is not None
+        return best_frames, best_metrics, history

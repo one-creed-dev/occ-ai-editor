@@ -336,6 +336,38 @@ class GeminiRouter:
         raw_text = response.text or "{}"
         return response_schema.model_validate(json.loads(raw_text))
 
+    def generate_with_images(
+        self,
+        *,
+        prompt: str,
+        image_paths: list[Path] | None = None,
+        tier: ModelTier = "pro",
+        temperature: float = 0.25,
+    ) -> str:
+        """Invoke Vertex AI Gemini Vision with local image contact sheets and return raw JSON/text."""
+        from google.genai import types
+
+        client = self._get_client()
+        parts: list[Any] = []
+        for path in image_paths or []:
+            if not path.exists():
+                continue
+            mime_type, _ = mimetypes.guess_type(str(path))
+            mime_type = mime_type or "image/jpeg"
+            parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
+        parts.append(prompt)
+
+        target_model = self.model_for(tier)
+        response = client.models.generate_content(
+            model=target_model,
+            contents=parts,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                response_mime_type="application/json",
+            ),
+        )
+        return str(response.text or "{}")
+
     def analyze_clip(
         self,
         *,

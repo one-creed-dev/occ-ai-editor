@@ -689,11 +689,33 @@ def fast_resplice_shot_into_master(
     )
     gcs_key = f"creative_edit/{project_id}/lineage/full_301_master/full_301_layer4_final_master.mp4"
     new_uri = storage.upload_file(out_mp4, settings.bucket_proxies, gcs_key)
-    # Keep Studio L1/L2 synced immediately
+    # Refresh local cached master copy so subsequent fast resplices stack cleanly!
+    import shutil
+    shutil.copy2(out_mp4, master_loc)
+    # Keep Studio L1/L2 master AND matching L2 showdown card synced immediately
     lsvc = LadderService(settings, storage)
     ladder = lsvc.load(project_id)
+    shot_to_showdown = {
+        "proof_018_tattoo": "tattoo_zoom_018",
+        "proof_021_matte_grid": "matte_grid_021",
+        "proof_038_homeless_split": "homeless_split_038",
+        "proof_044_police_split": "police_reverse_044",
+        "proof_110_bullet_shatter": "bullet_shatter_110",
+        "proof_141_skull_peel": "skull_peel_141",
+        "proof_242_outro_sky": "outro_sky_tilt_242",
+    }
+    target_sd = shot_to_showdown.get(shot_id)
     for lv in ladder.levels:
         if lv.level in ("L1_cinema_polish", "L2_vfx_showdown"):
             lv.full_video_uri = new_uri
+    if target_sd:
+        for sd in getattr(ladder, "vfx_showdowns", []) or []:
+            if sd.set_piece_id == target_sd and getattr(sd, "top3", None):
+                c0 = sd.top3[0]
+                c0.video_uri = chosen.video_uri
+                c0.critic_score = chosen.blind_artistic_score
+                c0.critic_summary = chosen.artistic_verdict
+                if chosen.frame_uri:
+                    c0.contact_sheet_uri = chosen.frame_uri
     lsvc.save(ladder)
     return new_uri

@@ -2402,25 +2402,32 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 "title": "Layer 2 · VFX & 3D World",
                 "dbt_kind": "intermediate",
                 "nodes": [
-                    {"id": "3d_set_world", "label": "3D World & Matte", "role": "Real 3D Blender sets (Tube Station / Arch) & clean green-screen matting"},
-                    {"id": "vfx_foundry", "label": "VFX Foundry", "role": "Bullet shatter, single-clip skull peel, matte-grids & sky extensions strictly on raw Layer 1 frames"},
+                    {"id": "3d_set_world", "label": "3D World & Camera Rig Captain", "role": "Blender 5.3 Cycles 3D sets & physical 50mm camera rigs with Film-Wide Context & Vision Self-Audit"},
+                    {"id": "vfx_foundry", "label": "VFX Foundry Captain", "role": "Bullet shatter, single-clip skull peel & matte-grids strictly on raw Layer 1 frames with Vision Self-Audit"},
                 ],
             },
             {
                 "layer_id": "int_color_di",
-                "title": "Layer 3 · Color DI",
+                "title": "Layer 3 · Thinking Colorist DI",
                 "dbt_kind": "intermediate",
                 "nodes": [
-                    {"id": "color_grade", "label": "Colorist Captain", "role": "Per-frame auto-exposure, filmic highlight recovery, black-floor lock & shared film grain AFTER VFX"},
+                    {"id": "color_grade", "label": "Senior DI Colorist Captain", "role": "Sees Film-Wide Palette + [Incoming | Shot | Outgoing] neighbors, drives 10-knob 35mm DI & self-audits in context"},
                 ],
             },
             {
                 "layer_id": "mart_captions_qc",
-                "title": "Layer 4 · Finish & Critic",
+                "title": "Layer 4 · Unified Captions",
                 "dbt_kind": "mart",
                 "nodes": [
-                    {"id": "captions", "label": "Unified Captions", "role": "Single-pass typography burned once at the very end"},
-                    {"id": "final_composite", "label": "Blind Critic Gate", "role": "Ruthless defect-first audit · Tend-Towards-10 loop (up to 5 passes) feeding fixes back to Layers 2 & 3"},
+                    {"id": "captions", "label": "Unified Captions Captain", "role": "Single-pass typography burned once on graded Layer 3 footage (zero ad-lib clutter)"},
+                ],
+            },
+            {
+                "layer_id": "mart_blind_critic",
+                "title": "Layer 5 · Blind Critic & Router",
+                "dbt_kind": "mart",
+                "nodes": [
+                    {"id": "final_composite", "label": "In-Context Blind Critic", "role": "Judges [Incoming | 4x Shot | Outgoing] strictly at the end · routes fixes back upstream through full downstream chain"},
                 ],
             },
         ]

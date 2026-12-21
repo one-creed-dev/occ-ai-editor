@@ -61,6 +61,12 @@ const STAGE_ACCENTS: Record<
     pill: "bg-emerald-500/10 text-emerald-300",
     dbtLabel: "mart_captions_qc",
   },
+  mart_blind_critic: {
+    badge: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+    border: "border-rose-500/30",
+    pill: "bg-rose-500/10 text-rose-300",
+    dbtLabel: "mart_blind_critic",
+  },
 };
 
 function scoreBadgeClass(score: number): string {
@@ -369,7 +375,7 @@ export function PipelineLineageTab({
                 {/* 4-Stage Horizontal Materialized Cards with Directional Edges */}
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-4">
                   {activeRun.stages.map((stage, idx) => {
-                    const accent = STAGE_ACCENTS[stage.stage_id];
+                    const accent = STAGE_ACCENTS[stage.stage_id] ?? STAGE_ACCENTS.mart_captions_qc;
                     const isPlaying = playingStageId === `${activeRun.shot_id}:${stage.stage_id}`;
                     const stageImg = mediaUrl(stage.frame_url);
                     const stageVid = mediaUrl(stage.video_url);

@@ -724,7 +724,7 @@ export interface OCCTimelineData {
 }
 
 export interface LineageStageArtifact {
-  stage_id: "stg_raw_assembly" | "int_vfx_foundry" | "int_color_di" | "mart_captions_qc";
+  stage_id: "stg_raw_assembly" | "int_vfx_foundry" | "int_color_di" | "mart_captions_qc" | "mart_blind_critic";
   node_owner: string;
   title: string;
   upstream_stage?: string | null;

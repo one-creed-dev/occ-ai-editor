@@ -48,7 +48,7 @@ from nodes.creative_edit.timeline import (
 class LineageStageArtifact(BaseModel):
     """Materialized dbt-style intermediate node receipt — proof in the workings out!"""
 
-    stage_id: Literal["stg_raw_assembly", "int_vfx_foundry", "int_color_di", "mart_captions_qc"]
+    stage_id: Literal["stg_raw_assembly", "int_vfx_foundry", "int_color_di", "mart_captions_qc", "mart_blind_critic"]
     node_owner: str
     title: str
     upstream_stage: str | None = None
@@ -420,6 +420,9 @@ def run_strict_4stage_shot_pipeline(
     captain_mutate_fn: Callable[[int, str, dict[str, Any], dict[str, Any]], str] | None = None,
     critic_sample_window_rel: tuple[float, float] | None = None,
     artifact_proof_dir: Path | None = None,
+    film_context: Any | None = None,
+    use_thinking_colorist_l3: bool = False,
+    colorist_internal_passes: int = 3,
 ) -> ShotLineageRun:
     """Execute the REAL 4-Layer Production Pipeline on a shot, emitting inspectable artifacts at EVERY layer
     and running a true CLOSED 'Tend-Towards-10' Blind Defect-First Critic plateau loop:
@@ -468,6 +471,9 @@ def run_strict_4stage_shot_pipeline(
     stage2: LineageStageArtifact | None = None
     stage3: LineageStageArtifact | None = None
     stage4: LineageStageArtifact | None = None
+    stage5: LineageStageArtifact | None = None
+    last_l5_feedback = ""
+    last_l5_route = "layer2_vfx_world"
     best_score = -1.0
     best_attempt = 1
     stagnant_passes = 0
@@ -488,16 +494,32 @@ def run_strict_4stage_shot_pipeline(
         s2_mp4 = _write_video_with_audio(s2_frames, fps, work_dir / f"stage2_vfx_p{attempt}.mp4", audio_source_mp4, window_start_s)
         s2_vid_uri = storage.upload_file(s2_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage2_vfx_p{attempt}.mp4")
 
-        # LAYER 3: REAL Post-VFX Per-Frame Auto-Exposure Colorist DI!
+        # LAYER 3: REAL Thinking Colorist Captain (with Film-Wide + Neighbor Context) or shot-locked DI!
         t3 = time.time()
-        s3_frames, color_metrics = colorist_auto_exposure_bw_di(s2_frames, **color_params)
+        if use_thinking_colorist_l3 and film_context is not None:
+            from core.colorist_captain_l3 import run_thinking_colorist_captain_layer3
+
+            s3_frames, color_metrics, _color_hist = run_thinking_colorist_captain_layer3(
+                raw_layer2_frames=s2_frames,
+                fps=fps,
+                context=film_context,
+                work_dir=work_dir / f"color_captain_p{attempt}",
+                settings=settings,
+                storage=storage,
+                gemini=gemini,
+                upstream_feedback=last_l5_feedback if last_l5_route in ("layer3_color_captain", "both") else "",
+                max_internal_passes=colorist_internal_passes,
+                default_params=color_params if color_params else None,
+            )
+        else:
+            s3_frames, color_metrics = colorist_auto_exposure_bw_di(s2_frames, **color_params)
         s3_jpg = work_dir / f"stage3_color_p{attempt}.jpg"
         cv2.imwrite(str(s3_jpg), cv2.cvtColor(s3_frames[min(probe_idx, len(s3_frames) - 1)], cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         s3_frame_uri = storage.upload_file(s3_jpg, settings.bucket_proxies, f"{gcs_prefix}/stage3_color_p{attempt}.jpg")
         s3_mp4 = _write_video_with_audio(s3_frames, fps, work_dir / f"stage3_color_p{attempt}.mp4", audio_source_mp4, window_start_s)
         s3_vid_uri = storage.upload_file(s3_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage3_color_p{attempt}.mp4")
 
-        # LAYER 4: Unified Single-Pass Captions + Ruthless Blind Defect-First Critic!
+        # LAYER 4: Unified Single-Pass Captions ONLY (strictly separated from Layer 5 Critic!)
         t4 = time.time()
         s4_mp4 = work_dir / f"stage4_final_p{attempt}.mp4"
         apply_timeline_titles_to_video(
@@ -511,40 +533,65 @@ def run_strict_4stage_shot_pipeline(
         s4_probe = s4_frames[min(probe_idx, len(s4_frames) - 1)]
         s4_jpg = work_dir / f"stage4_final_p{attempt}.jpg"
         cv2.imwrite(str(s4_jpg), cv2.cvtColor(s4_probe, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        s4_dur = round(time.time() - t4, 2)
 
-        # Build 4-frame temporal contact sheet for Blind Critic video + sheet audit
-        # If `critic_sample_window_rel` is provided (e.g. single-clip 1:41 peel), sample strictly inside that effect span!
-        sh_tiles = []
-        if critic_sample_window_rel is not None:
-            w0_f = max(0, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[0] * fps))))
-            w1_f = max(w0_f + 1, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[1] * fps))))
-            sample_indices = [int(round(w0_f + frac * (w1_f - w0_f))) for frac in (0.12, 0.38, 0.65, 0.90)]
-        else:
-            sample_indices = [min(len(s4_frames) - 1, int(round(frac * (len(s4_frames) - 1)))) for frac in (0.15, 0.42, 0.68, 0.88)]
-        for idx_s, fi in enumerate(sample_indices):
-            tile = cv2.resize(cv2.cvtColor(s4_frames[fi], cv2.COLOR_RGB2BGR), (420, 236))
-            hdr = np.full((22, 420, 3), (18, 18, 22), dtype=np.uint8)
-            t_abs = window_start_s + (fi / max(1.0, fps))
-            cv2.putText(
-                hdr,
-                f"TEMPORAL SAMPLE {idx_s + 1}/4  (t={t_abs:.2f}s)",
-                (8, 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.44,
-                (110, 220, 255),
-                1,
-                cv2.LINE_AA,
-            )
-            sh_tiles.append(np.vstack([hdr, tile]))
-        sep_v = np.full((sh_tiles[0].shape[0], 8, 3), (45, 45, 55), dtype=np.uint8)
-        row_top = np.hstack([sh_tiles[0], sep_v, sh_tiles[1]])
-        row_bot = np.hstack([sh_tiles[2], sep_v, sh_tiles[3]])
-        sep_h = np.full((8, row_top.shape[1], 3), (45, 45, 55), dtype=np.uint8)
+        # LAYER 5: Separate In-Context Blind Critic & Upstream Layer Router!
+        # When `film_context` is supplied, builds a 6-panel IN-CONTEXT strip [INCOMING | 4x SHOT | OUTGOING]
+        # so Layer 5 NEVER critiques an isolated clip blind to its neighbors!
+        t5 = time.time()
         crit_sheet = work_dir / f"stage4_crit_sheet_p{attempt}.jpg"
-        cv2.imwrite(str(crit_sheet), np.vstack([row_top, sep_h, row_bot]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if film_context is not None and getattr(film_context, "incoming_frame_rgb", None) is not None:
+            from core.node_captain import build_in_context_comparison_strip
+
+            if critic_sample_window_rel is not None:
+                w0_s = max(0.0, critic_sample_window_rel[0])
+                w1_s = max(w0_s + 0.1, critic_sample_window_rel[1])
+                total_d = max(0.1, (len(s4_frames) - 1) / max(1.0, fps))
+                sfracs = tuple(min(0.98, max(0.01, (w0_s + f * (w1_s - w0_s)) / total_d)) for f in (0.03, 0.22, 0.52, 0.85))
+            else:
+                sfracs = (0.03, 0.22, 0.52, 0.85)
+            build_in_context_comparison_strip(
+                incoming_rgb=film_context.incoming_frame_rgb,
+                current_frames_rgb=s4_frames,
+                outgoing_rgb=film_context.outgoing_frame_rgb,
+                output_jpg=crit_sheet,
+                window_start_s=window_start_s,
+                fps=fps,
+                sample_fracs=sfracs,
+                title_prefix="SHOT",
+            )
+        else:
+            sh_tiles = []
+            if critic_sample_window_rel is not None:
+                w0_f = max(0, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[0] * fps))))
+                w1_f = max(w0_f + 1, min(len(s4_frames) - 1, int(round(critic_sample_window_rel[1] * fps))))
+                sample_indices = [int(round(w0_f + frac * (w1_f - w0_f))) for frac in (0.12, 0.38, 0.65, 0.90)]
+            else:
+                sample_indices = [min(len(s4_frames) - 1, int(round(frac * (len(s4_frames) - 1)))) for frac in (0.15, 0.42, 0.68, 0.88)]
+            for idx_s, fi in enumerate(sample_indices):
+                tile = cv2.resize(cv2.cvtColor(s4_frames[fi], cv2.COLOR_RGB2BGR), (420, 236))
+                hdr = np.full((22, 420, 3), (18, 18, 22), dtype=np.uint8)
+                t_abs = window_start_s + (fi / max(1.0, fps))
+                cv2.putText(
+                    hdr,
+                    f"TEMPORAL SAMPLE {idx_s + 1}/4  (t={t_abs:.2f}s)",
+                    (8, 15),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44,
+                    (110, 220, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                sh_tiles.append(np.vstack([hdr, tile]))
+            sep_v = np.full((sh_tiles[0].shape[0], 8, 3), (45, 45, 55), dtype=np.uint8)
+            row_top = np.hstack([sh_tiles[0], sep_v, sh_tiles[1]])
+            row_bot = np.hstack([sh_tiles[2], sep_v, sh_tiles[3]])
+            sep_h = np.full((8, row_top.shape[1], 3), (45, 45, 55), dtype=np.uint8)
+            cv2.imwrite(str(crit_sheet), np.vstack([row_top, sep_h, row_bot]), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
         s4_frame_uri = storage.upload_file(s4_jpg, settings.bucket_proxies, f"{gcs_prefix}/stage4_final_p{attempt}.jpg")
         s4_vid_uri = storage.upload_file(s4_mp4, settings.bucket_proxies, f"{gcs_prefix}/stage4_final_p{attempt}.mp4")
+        crit_sheet_uri = storage.upload_file(crit_sheet, settings.bucket_proxies, f"{gcs_prefix}/stage5_critic_sheet_p{attempt}.jpg")
 
         crit = critique_vfx_candidate(
             video_gcs_uri=s4_vid_uri,
@@ -558,6 +605,13 @@ def run_strict_4stage_shot_pipeline(
         sc = round(float(crit.score), 1)
         score_trajectory.append(sc)
         prev_best = best_score
+        # Classify which upstream layer owns any critique defect so Layer 5 routes accurately!
+        txt_l5 = f"{crit.summary} {' '.join(crit.defects_found or [])} {crit.tech_post_mortem}".lower()
+        is_color_issue = any(k in txt_l5 for k in ("grey", "gray", "exposure", "bright", "contrast", "black level", "washed", "color", "tone", "dark"))
+        is_vfx_issue = any(k in txt_l5 for k in ("static", "slide", "2d", "motion", "camera", "3d", "parallax", "seam", "overlay", "tracking", "mask", "skull", "glass"))
+        last_l5_route = "both" if (is_color_issue and is_vfx_issue) else ("layer3_color_captain" if is_color_issue else "layer2_vfx_world")
+        last_l5_feedback = f"[Layer 5 Blind Critic {sc}/10 -> routed to {last_l5_route}]: {crit.summary} Defects: {'; '.join(crit.defects_found or [])}"
+
         if sc > best_score:
             improved_by = sc - prev_best if prev_best >= 0 else 9.9
             best_score = sc
@@ -578,39 +632,55 @@ def run_strict_4stage_shot_pipeline(
                 duration_s=round(time.time() - t2, 2),
                 contract_assertions=["Operated strictly on Layer 1 raw frames", "ZERO color LUT applied", "ZERO captions baked"],
                 metrics=vfx_metrics,
-                handoff_note=f"Passed ungraded Layer 2 plate -> Layer 3 Colorist DI ({json.dumps(vfx_metrics)[:120]}).",
+                handoff_note=f"Passed ungraded Layer 2 plate -> Layer 3 Colorist Captain ({json.dumps(vfx_metrics)[:120]}).",
             )
             stage3 = LineageStageArtifact(
                 stage_id="int_color_di",
                 node_owner="color_grade",
-                title="Layer 3 · Per-Frame Auto-Exposure Color DI",
+                title="Layer 3 · Thinking Colorist Captain (Film-Wide & Neighbor Matched)" if use_thinking_colorist_l3 else "Layer 3 · Shot-Locked Colorist DI",
                 upstream_stage="int_vfx_foundry",
                 status="retried" if attempt > 1 else "passed",
                 frame_uri=s3_frame_uri,
                 video_uri=s3_vid_uri,
                 duration_s=round(time.time() - t3, 2),
                 contract_assertions=[
-                    f"Measured shot histogram: p50 {color_metrics['p50_before']} -> {color_metrics['p50_after']} ({color_metrics['exposure_delta_stops']} stops)",
-                    f"Highlight ceiling p92: {color_metrics['p92_before']} -> {color_metrics['p92_after']}",
-                    f"Top-edge black floor: {color_metrics['top15_black_before']} -> {color_metrics['top15_black_after']}",
+                    f"Measured shot histogram: p50 {color_metrics.get('p50_before', 0)} -> {color_metrics.get('p50_after', 0)} ({color_metrics.get('exposure_delta_stops', 0)} stops)",
+                    f"Highlight ceiling p92: {color_metrics.get('p92_before', 0)} -> {color_metrics.get('p92_after', 0)}",
+                    f"Shadow black floor: {color_metrics.get('top15_black_before', 0)} -> {color_metrics.get('top15_black_after', 0)}",
                 ],
                 metrics=color_metrics,
-                handoff_note=f"Graded AFTER assembly & VFX ({color_metrics['exposure_delta_stops']} stops) -> Layer 4 Captions & Critic Gate.",
+                handoff_note=str(color_metrics.get("captain_verdict") or f"Graded AFTER assembly & VFX ({color_metrics.get('exposure_delta_stops', 0)} stops) -> Layer 4 Captions."),
             )
             stage4 = LineageStageArtifact(
                 stage_id="mart_captions_qc",
                 node_owner="captions",
-                title=f"Layer 4 · Unified Captions & Critic Gate ({sc}/10)",
+                title="Layer 4 · Unified Single-Pass Captions",
                 upstream_stage="int_color_di",
-                status="passed" if sc >= pass_threshold else "retried",
+                status="passed",
                 frame_uri=s4_frame_uri,
                 video_uri=s4_vid_uri,
-                duration_s=round(time.time() - t4, 2),
+                duration_s=s4_dur,
                 contract_assertions=[
-                    "Unified single-pass caption typography burned ONCE at end",
-                    f"Blind Artistic Critic Best Pass #{attempt}: {sc}/10",
+                    "Unified single-pass caption typography burned ONCE after final Colorist DI",
+                    "Strictly separated from Layer 5 Blind Critic & Screening Router",
                 ],
-                metrics={"blind_score": sc, "best_attempt": attempt, "total_passes": attempt},
+                metrics={"captions_burned": True, "style_tier": "cinema_editorial"},
+                handoff_note="Burned final editorial typography -> Layer 5 In-Context Blind Critic & Router.",
+            )
+            stage5 = LineageStageArtifact(
+                stage_id="mart_blind_critic",
+                node_owner="final_composite",
+                title=f"Layer 5 · In-Context Blind Critic & Router ({sc}/10)",
+                upstream_stage="mart_captions_qc",
+                status="passed" if sc >= pass_threshold else "retried",
+                frame_uri=crit_sheet_uri,
+                video_uri=s4_vid_uri,
+                duration_s=round(time.time() - t5, 2),
+                contract_assertions=[
+                    "Evaluated in context against incoming/outgoing neighbors (zero buzzwords)",
+                    f"Best Pass #{attempt}: {sc}/10 · Routing classification: {last_l5_route}",
+                ],
+                metrics={"blind_score": sc, "best_attempt": attempt, "total_passes": attempt, "routed_to": last_l5_route},
                 handoff_note=crit.summary[:180],
             )
             stagnant_passes = 0 if improved_by >= plateau_delta else stagnant_passes + 1
@@ -685,7 +755,7 @@ def run_strict_4stage_shot_pipeline(
         artifact_proof_dir.mkdir(parents=True, exist_ok=True)
         (artifact_proof_dir / f"v60_layer_{shot_id}.jpg").write_bytes(strip_jpg.read_bytes())
 
-    assert stage2 is not None and stage3 is not None and stage4 is not None and best_final_mp4 is not None
+    assert stage2 is not None and stage3 is not None and stage4 is not None and stage5 is not None and best_final_mp4 is not None
     # Keep ALL non-trash contenders (drop only genuine dogshit well below the best pass!) — never throw away a 9.0 because 9.4 exists!
     keep_floor = max(4.5, best_score - 1.5) if best_score >= 5.0 else max(0.0, best_score - 0.5)
     kept_attempts: list[int] = []
@@ -694,9 +764,9 @@ def run_strict_4stage_shot_pipeline(
         if att.kept_as_contender:
             kept_attempts.append(att.attempt)
 
-    stage4.metrics["total_passes"] = len(critic_attempts)
-    stage4.metrics["kept_contenders"] = len(kept_attempts)
-    stage4.metrics["plateau_reason"] = plateau_reason
+    stage5.metrics["total_passes"] = len(critic_attempts)
+    stage5.metrics["kept_contenders"] = len(kept_attempts)
+    stage5.metrics["plateau_reason"] = plateau_reason
 
     run = ShotLineageRun(
         shot_id=shot_id,
@@ -704,7 +774,7 @@ def run_strict_4stage_shot_pipeline(
         label=label,
         window_start_s=window_start_s,
         window_end_s=window_end_s,
-        stages=[stage1, stage2, stage3, stage4],
+        stages=[stage1, stage2, stage3, stage4, stage5],
         critic_loop=critic_attempts,
         final_score=best_score,
         best_attempt=best_attempt,

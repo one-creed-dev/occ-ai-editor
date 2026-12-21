@@ -60,3 +60,102 @@ def test_matte_grid_46_54_proportions() -> None:
     assert y0_bot - y1_top == 6
     assert y1_bot == 720
 
+
+def test_parametric_colorist_captain_l3_deepens_grey_sky_to_obsidian() -> None:
+    """Layer 3 Thinking Colorist parametric DI engine must pull lifted grey night clouds to obsidian #000 while keeping bright moon/rims."""
+    from core.colorist_captain_l3 import apply_parametric_bw_di
+
+    # Simulate a lifted grey night sky (0.28 background) with a bright moon (0.95)
+    img = np.full((64, 96, 3), int(0.28 * 255), dtype=np.uint8)
+    img[10:18, 60:68, :] = 242
+    out, metrics = apply_parametric_bw_di(
+        [img, img],
+        black_floor=0.22,
+        shadow_toe=1.9,
+        midtone_gamma=1.45,
+        highlight_ceiling=0.90,
+        film_grain=0.0,
+    )
+    assert len(out) == 2
+    assert metrics["lock_per_shot"] is True
+    # Background shadows pulled deep into obsidian (< 0.08) while moon stays luminous (> 0.55)
+    bg_luma = float(out[0][45, 20, 0]) / 255.0
+    moon_luma = float(out[0][14, 64, 0]) / 255.0
+    assert bg_luma < 0.08, f"Expected obsidian shadow floor, got {bg_luma:.3f}"
+    assert moon_luma > 0.55, f"Expected luminous moon highlight, got {moon_luma:.3f}"
+
+
+def test_node_captain_zero_amnesia_passes_prior_history_and_5layer_schema(tmp_path):
+    """Universal NodeCaptainRuntime must pass prior_passes + output_stats on Pass 2+ (zero amnesia) & 5-layer schema."""
+    import json
+
+    import numpy as np
+
+    from core.config import OCCSettings
+    from core.layer_pipeline import LineageStageArtifact
+    from core.node_captain import FilmContextPack, NodeCaptainRuntime
+    from core.storage import LocalStorageBackend
+
+    # 1. Verify Layer 4 (captions) and Layer 5 (blind critic) are cleanly separated stage IDs
+    l4 = LineageStageArtifact(stage_id="mart_captions_qc", node_owner="captions", title="Layer 4 Captions")
+    l5 = LineageStageArtifact(stage_id="mart_blind_critic", node_owner="final_composite", title="Layer 5 Blind Critic")
+    assert l4.stage_id == "mart_captions_qc"
+    assert l5.stage_id == "mart_blind_critic"
+
+    # 2. Verify NodeCaptainRuntime passes prior_passes into self_audit_in_context (zero amnesia!)
+    seen_prompts: list[str] = []
+
+    class _MockGemini:
+        def generate_with_images(self, *, prompt: str, image_paths, tier="pro", temperature=0.2):
+            seen_prompts.append(prompt)
+            if len(seen_prompts) == 1:
+                return json.dumps({"rationale": "init", "params": {"black_floor": 0.22}})
+            if len(seen_prompts) == 2:
+                return json.dumps({
+                    "approved": False, "self_score": 4.5, "defects_spotted": ["Too crushed"],
+                    "verdict": "Too dark", "next_params": {"black_floor": 0.12},
+                })
+            return json.dumps({
+                "approved": True, "self_score": 8.4, "defects_spotted": [],
+                "verdict": "Balanced obsidian sky", "next_params": {"black_floor": 0.12},
+                "generalizable_lesson": "Bisect shadow floor cleanly",
+            })
+
+    s = OCCSettings(workspace_dir=tmp_path / "ws", offline_no_llm=False)
+    st = LocalStorageBackend(tmp_path / "store")
+    cap = NodeCaptainRuntime(
+        node_id="color_grade",
+        captain_role="Senior DI Colorist Captain",
+        domain_expertise="DI color",
+        param_schema_doc="black_floor: float",
+        settings=s,
+        storage=st,
+        gemini=_MockGemini(),  # type: ignore[arg-type]
+    )
+    frame = np.full((64, 96, 3), 40, dtype=np.uint8)
+    ctx = FilmContextPack(
+        project_id="test_proj", shot_id="s1", shot_label="Test", window_start_s=0.0, window_end_s=2.0,
+        incoming_frame_rgb=frame, outgoing_frame_rgb=frame, incoming_stats={"p50": 0.01},
+    )
+    in_strip = tmp_path / "in.jpg"
+    in_strip.write_bytes(b"\xff\xd8\xff\xd9")
+
+    frames_out, metrics, history = cap.run_autonomous_loop(
+        context=ctx,
+        input_context_strip=in_strip,
+        default_params={"black_floor": 0.10},
+        execute_fn=lambda p, i: ([frame], {"p": p}),
+        work_dir=tmp_path / "cap_work",
+        max_internal_passes=3,
+        target_bar=8.0,
+    )
+    assert len(frames_out) == 1
+    assert len(history) == 2
+    assert metrics["captain_self_score"] == 8.4
+    # Pass 2's self-audit prompt MUST contain Pass 1's params & verdict (zero amnesia!)
+    assert "Pass #1" in seen_prompts[2]
+    assert '"black_floor": 0.22' in seen_prompts[2]
+    assert "Too dark" in seen_prompts[2]
+
+
+

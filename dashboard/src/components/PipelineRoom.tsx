@@ -63,7 +63,12 @@ const LAYER_STYLES: Record<
   mart_captions_qc: {
     badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
     border: "border-emerald-500/30",
-    label: "Layer 4 · Finish & Critic",
+    label: "Layer 4 · Captions",
+  },
+  mart_blind_critic: {
+    badge: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+    border: "border-rose-500/30",
+    label: "Layer 5 · Blind Critic",
   },
 };
 
@@ -367,10 +372,10 @@ export function PipelineRoom({
                   </div>
                 </div>
 
-                {/* 4 Layer Cards */}
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-4">
+                {/* 4 or 5 Layer Cards */}
+                <div className={`grid grid-cols-1 gap-4 lg:grid-cols-2 ${activeRun.stages.length >= 5 ? "2xl:grid-cols-5" : "2xl:grid-cols-4"}`}>
                   {activeRun.stages.map((stage, idx) => {
-                    const st = LAYER_STYLES[stage.stage_id];
+                    const st = LAYER_STYLES[stage.stage_id] ?? LAYER_STYLES.mart_captions_qc;
                     const isPlaying = playingStageId === `${activeRun.shot_id}:${stage.stage_id}`;
                     const img = mediaUrl(stage.frame_url);
                     const vid = mediaUrl(stage.video_url);

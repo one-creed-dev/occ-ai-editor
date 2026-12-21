@@ -103,9 +103,9 @@ else:
     except Exception:
         pass
     scene.cycles.samples = samples
-    # Avoid slow CPU OpenImageDenoise stalls on low-sample cinema plates (Layer 3 DI adds filmic 35mm grain);
-    # Cloud Run's headless nvidia/cuda image supports fast OPTIX raytracing but does NOT ship the OptiX denoiser library.
-    scene.cycles.use_denoising = False
+    # Enable OpenImageDenoise to fix TV static snow in volumetric clouds
+    scene.cycles.use_denoising = True
+    scene.cycles.denoiser = "OPENIMAGEDENOISE"
     scene.cycles.max_bounces = 1
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
@@ -121,9 +121,9 @@ scene.render.resolution_percentage = 100
 scene.render.fps = int(round(fps))
 scene.render.use_motion_blur = True
 scene.render.motion_blur_shutter = shutter_blur
-scene.render.image_settings.file_format = "OPEN_EXR"
-scene.render.image_settings.color_depth = "32"
-scene.render.image_settings.exr_codec = "ZIP"
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_depth = "16"
+scene.render.image_settings.color_mode = "RGBA"
 
 # Standard 1:1 view transform so raw 4K footage passes through UNGRADED into Layer 3 Colorist Captain!
 scene.view_settings.view_transform = "Standard"
@@ -227,124 +227,8 @@ tnt.links.new(t_em.outputs["Emission"], t_mix.inputs[2])
 tnt.links.new(t_mix.outputs["Shader"], t_out.inputs["Surface"])
 tex_obj.data.materials.append(tex_mat)
 
-# --- 1C. REAL 3D PHYSICALLY-LIT CRATERED MOON SPHERE (R = 46m, BEHIND THE TRANSLUCENT 3D CLOUDS!) ---
-# Realistic 50mm telephoto-cinema scale (radius=0.88m at 46m), subtle authentic lunar maria/craters,
-# dramatic grazing solar phase terminator, soft atmospheric limb halation, veiled by live 3D drifting clouds!
-if use_3d_moon:
-    R_moon = 46.0
-    m_az = math.radians(15.0)
-    m_el = math.radians(46.0)
-    mx = R_moon * math.cos(m_el) * math.sin(m_az)
-    my = R_moon * math.sin(m_el)
-    mz = -R_moon * math.cos(m_el) * math.cos(m_az)
-
-    bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=0.88, location=(mx, my, mz))
-    moon_o = bpy.context.active_object
-    moon_o.name = "Physical3DMoon"
-    for p in moon_o.data.polygons:
-        p.use_smooth = True
-
-    m_mat = bpy.data.materials.new("LunarSurfaceMat")
-    m_mat.use_nodes = True
-    mnt = m_mat.node_tree
-    mnt.nodes.clear()
-    m_out = mnt.nodes.new("ShaderNodeOutputMaterial")
-    m_bsdf = mnt.nodes.new("ShaderNodeBsdfDiffuse")
-    m_bsdf.inputs["Roughness"].default_value = 1.0
-
-    # Authentic lunar maria (subtle dark basalt seas vs brighter highlands — filmic, not overly CGI-bumpy!)
-    m_tc = mnt.nodes.new("ShaderNodeTexCoord")
-    m_maria = mnt.nodes.new("ShaderNodeTexNoise")
-    m_maria.inputs["Scale"].default_value = 2.4
-    m_maria.inputs["Detail"].default_value = 6.0
-    m_maria.inputs["Roughness"].default_value = 0.58
-    m_maria.inputs["Distortion"].default_value = 0.25
-
-    m_crater = mnt.nodes.new("ShaderNodeTexVoronoi")
-    m_crater.inputs["Scale"].default_value = 11.0
-    m_crater.feature = "F1"
-
-    m_mix_albedo = mnt.nodes.new("ShaderNodeMix")
-    m_mix_albedo.data_type = "FLOAT"
-    m_mix_albedo.inputs["Factor"].default_value = 0.20
-
-    m_ramp = mnt.nodes.new("ShaderNodeValToRGB")
-    m_ramp.color_ramp.elements[0].position = 0.30
-    m_ramp.color_ramp.elements[0].color = (0.36, 0.36, 0.38, 1.0)
-    m_ramp.color_ramp.elements[1].position = 0.70
-    m_ramp.color_ramp.elements[1].color = (0.92, 0.92, 0.94, 1.0)
-
-    m_bump = mnt.nodes.new("ShaderNodeBump")
-    m_bump.inputs["Strength"].default_value = 0.16
-    m_bump.inputs["Distance"].default_value = 0.02
-
-    mnt.links.new(m_tc.outputs["Object"], m_maria.inputs["Vector"])
-    mnt.links.new(m_tc.outputs["Object"], m_crater.inputs["Vector"])
-    mnt.links.new(m_maria.outputs["Fac"], m_mix_albedo.inputs["A"])
-    mnt.links.new(m_crater.outputs["Distance"], m_mix_albedo.inputs["B"])
-    mnt.links.new(m_mix_albedo.outputs["Result"], m_ramp.inputs["Fac"])
-    mnt.links.new(m_ramp.outputs["Color"], m_bsdf.inputs["Color"])
-    mnt.links.new(m_crater.outputs["Distance"], m_bump.inputs["Height"])
-    mnt.links.new(m_bump.outputs["Normal"], m_bsdf.inputs["Normal"])
-
-    # Very subtle earthshine + realistic atmospheric soft limb bleed (no crisp CG sticker cutout edge!)
-    m_add = mnt.nodes.new("ShaderNodeAddShader")
-    m_earth = mnt.nodes.new("ShaderNodeEmission")
-    m_earth.inputs["Color"].default_value = (0.008, 0.008, 0.009, 1.0)
-    m_earth.inputs["Strength"].default_value = 1.0
-    mnt.links.new(m_bsdf.outputs["BSDF"], m_add.inputs[0])
-    mnt.links.new(m_earth.outputs["Emission"], m_add.inputs[1])
-    mnt.links.new(m_add.outputs["Shader"], m_out.inputs["Surface"])
-    moon_o.data.materials.append(m_mat)
-
-    # Grazing Sun Lamp creating a dramatic, poetic ~55% quarter-to-gibbous phase with real shadow depth!
-    sun_d = bpy.data.lights.new("LunarSunLight", type="SUN")
-    sun_d.energy = 1.95
-    sun_d.angle = math.radians(1.5)
-    sun_o = bpy.data.objects.new("LunarSunLight", sun_d)
-    sun_o.rotation_euler = (math.radians(32.0), math.radians(-78.0), math.radians(-18.0))
-    scene.collection.objects.link(sun_o)
-
-    # Broad filmic 35mm optical Mie-scatter atmospheric halation around the 3D Moon (softens limb into real night air!)
-    R_h = 44.5
-    hx = R_h * math.cos(m_el) * math.sin(m_az)
-    hy = R_h * math.sin(m_el)
-    hz = -R_h * math.cos(m_el) * math.cos(m_az)
-    bpy.ops.mesh.primitive_plane_add(size=20.0, location=(hx, hy, hz))
-    halo_o = bpy.context.active_object
-    halo_o.name = "LunarAtmosphereHalo"
-    halo_o.rotation_euler = (m_el, -m_az, 0.0)
-    h_mat = bpy.data.materials.new("LunarHaloMat")
-    h_mat.use_nodes = True
-    hnt = h_mat.node_tree
-    hnt.nodes.clear()
-    h_out = hnt.nodes.new("ShaderNodeOutputMaterial")
-    h_mix = hnt.nodes.new("ShaderNodeMixShader")
-    h_tr = hnt.nodes.new("ShaderNodeBsdfTransparent")
-    h_em = hnt.nodes.new("ShaderNodeEmission")
-    h_em.inputs["Color"].default_value = (0.36, 0.37, 0.39, 1.0)
-    h_em.inputs["Strength"].default_value = 1.0
-    h_tc = hnt.nodes.new("ShaderNodeTexCoord")
-    h_map = hnt.nodes.new("ShaderNodeMapping")
-    h_map.inputs["Location"].default_value = (-1.0, -1.0, 0.0)
-    h_map.inputs["Scale"].default_value = (2.0, 2.0, 1.0)
-    h_grad = hnt.nodes.new("ShaderNodeTexGradient")
-    h_grad.gradient_type = "QUADRATIC_SPHERE"
-    h_pow = hnt.nodes.new("ShaderNodeMath")
-    h_pow.operation = "POWER"
-    h_pow.inputs[1].default_value = 2.6
-    h_mul = hnt.nodes.new("ShaderNodeMath")
-    h_mul.operation = "MULTIPLY"
-    h_mul.inputs[1].default_value = 0.24
-    hnt.links.new(h_tc.outputs["UV"], h_map.inputs["Vector"])
-    hnt.links.new(h_map.outputs["Vector"], h_grad.inputs["Vector"])
-    hnt.links.new(h_grad.outputs["Fac"], h_pow.inputs[0])
-    hnt.links.new(h_pow.outputs["Value"], h_mul.inputs[0])
-    hnt.links.new(h_mul.outputs["Value"], h_mix.inputs["Fac"])
-    hnt.links.new(h_tr.outputs["BSDF"], h_mix.inputs[1])
-    hnt.links.new(h_em.outputs["Emission"], h_mix.inputs[2])
-    hnt.links.new(h_mix.outputs["Shader"], h_out.inputs["Surface"])
-    halo_o.data.materials.append(h_mat)
+# --- 1C. REAL 3D PHYSICALLY-LIT CRATERED MOON SPHERE (REMOVED) ---
+# Replaced with clean photographic dark night sky dome to avoid artificial CG moon dots.
 
 # --- 2. FAR 3D CURVED CELESTIAL SKY DOME — EXACT 16:9 ANGULAR ASPECT (128° AZ x 72° EL) ---
 # Starts at el_min=2° so sculpted nocturnal clouds emerge immediately as the camera lifts off Tex!
@@ -419,9 +303,7 @@ else:
     else:
         d_tex.image = img_sky
 
-# Luminance-coupled cloud opacity + gentle bottom-edge fade (v=0.0..0.16) so:
-# - Deep #000000 sky breaks are optically transparent (revealing the real 3D Cratered Moon behind!),
-# - Sculpted silver storm clouds softly veil and frame the moon with authentic backlit cinema depth!
+# Clean photographic dark night sky dome with gentle bottom-edge fade (v=0.0..0.16)
 d_uv = dnt.nodes.new("ShaderNodeTexCoord")
 d_map = dnt.nodes.new("ShaderNodeMapping")
 d_map.name = "SkyDriftMap"
@@ -432,25 +314,12 @@ d_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
 d_ramp.color_ramp.elements[1].position = 0.16
 d_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
 
-d_bw = dnt.nodes.new("ShaderNodeRGBToBW")
-d_cloud_alpha = dnt.nodes.new("ShaderNodeValToRGB")
-d_cloud_alpha.color_ramp.elements[0].position = 0.015
-d_cloud_alpha.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-d_cloud_alpha.color_ramp.elements[1].position = 0.24
-d_cloud_alpha.color_ramp.elements[1].color = (0.94, 0.94, 0.94, 1.0)
-d_mul = dnt.nodes.new("ShaderNodeMath")
-d_mul.operation = "MULTIPLY"
-
 dnt.links.new(d_uv.outputs["UV"], d_map.inputs["Vector"])
 dnt.links.new(d_map.outputs["Vector"], d_tex.inputs["Vector"])
 dnt.links.new(d_uv.outputs["UV"], d_sep.inputs["Vector"])
 dnt.links.new(d_sep.outputs["Y"], d_ramp.inputs["Fac"])
 dnt.links.new(d_tex.outputs["Color"], d_em.inputs["Color"])
-dnt.links.new(d_tex.outputs["Color"], d_bw.inputs["Color"])
-dnt.links.new(d_bw.outputs["Val"], d_cloud_alpha.inputs["Fac"])
-dnt.links.new(d_ramp.outputs["Color"], d_mul.inputs[0])
-dnt.links.new(d_cloud_alpha.outputs["Color"], d_mul.inputs[1])
-dnt.links.new(d_mul.outputs["Value"], d_mix.inputs["Fac"])
+dnt.links.new(d_ramp.outputs["Color"], d_mix.inputs["Fac"])
 dnt.links.new(d_tr.outputs["BSDF"], d_mix.inputs[1])
 dnt.links.new(d_em.outputs["Emission"], d_mix.inputs[2])
 dnt.links.new(d_mix.outputs["Shader"], d_out.inputs["Surface"])
@@ -498,14 +367,14 @@ else:
     v_map = vnt.nodes.new("ShaderNodeMapping")
     v_map.name = "CloudDriftMap"
     v_noise = vnt.nodes.new("ShaderNodeTexNoise")
-    v_noise.inputs["Scale"].default_value = 1.2
-    v_noise.inputs["Detail"].default_value = 6.0
-    v_noise.inputs["Roughness"].default_value = 0.6
+    v_noise.inputs["Scale"].default_value = 2.5
+    v_noise.inputs["Detail"].default_value = 8.0
+    v_noise.inputs["Roughness"].default_value = 0.55
     v_ramp = vnt.nodes.new("ShaderNodeValToRGB")
-    v_ramp.color_ramp.elements[0].position = 0.55
+    v_ramp.color_ramp.elements[0].position = 0.45
     v_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    v_ramp.color_ramp.elements[1].position = 0.75
-    v_ramp.color_ramp.elements[1].color = (cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, cloud_mist_strength * 2.5, 1.0)
+    v_ramp.color_ramp.elements[1].position = 0.65
+    v_ramp.color_ramp.elements[1].color = (cloud_mist_strength * 1.5, cloud_mist_strength * 1.5, cloud_mist_strength * 1.5, 1.0)
     
     vnt.links.new(v_tc.outputs["Object"], v_map.inputs["Vector"])
     vnt.links.new(v_map.outputs["Vector"], v_noise.inputs["Vector"])
@@ -606,13 +475,13 @@ if preview_frames or int(cfg.get("frame_step", 1)) > 1:
             if not tex_obj.hide_render and os.path.exists(p_path):
                 img_tex.filepath = p_path
                 img_tex.reload()
-        fname = f"frame_{fi:04d}.exr" if preview_frames else f"frame_{out_idx:04d}.exr"
+        fname = f"frame_{fi:04d}.png" if preview_frames else f"frame_{out_idx:04d}.png"
         scene.render.filepath = os.path.join(out_dir, fname)
         bpy.ops.render.render(write_still=True)
 else:
     # Single-pass native Blender GPU animation=True render (10-20x faster than per-frame write_still loops!)
     start_f = 0
-    while start_f < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{start_f:04d}.exr")):
+    while start_f < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{start_f:04d}.png")):
         start_f += 1
     if start_f < n_frames:
         scene.frame_start = start_f
@@ -688,7 +557,7 @@ def render_blender_3d_sky_tilt(
         plate_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         if resume_frames_dir and resume_frames_dir.exists():
-            for existing in resume_frames_dir.glob("frame_*.exr"):
+            for existing in resume_frames_dir.glob("frame_*.png"):
                 shutil.copy2(existing, out_dir / existing.name)
 
         # Write 1-indexed image sequence so Blender Cycles native SEQUENCE texture plays at full GPU speed!
@@ -763,9 +632,9 @@ def render_blender_3d_sky_tilt(
             if preview_out_dir:
                 preview_out_dir.mkdir(parents=True, exist_ok=True)
                 for fi in preview_frames:
-                    src = out_dir / f"frame_{fi:04d}.exr"
+                    src = out_dir / f"frame_{fi:04d}.png"
                     if src.exists():
-                        shutil.copy2(src, preview_out_dir / f"frame_{fi:04d}.exr")
+                        shutil.copy2(src, preview_out_dir / f"frame_{fi:04d}.png")
             return output_mp4
 
         eff_fps = fps / max(1, int(frame_step))
@@ -773,7 +642,7 @@ def render_blender_3d_sky_tilt(
         tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_3dsky_noaud.mp4")
         if exr_out_dir:
             exr_out_dir.mkdir(parents=True, exist_ok=True)
-            for exr_file in out_dir.glob("frame_*.exr"):
+            for exr_file in out_dir.glob("frame_*.png"):
                 shutil.copy2(exr_file, exr_out_dir / exr_file.name)
 
         enc = subprocess.run(
@@ -781,8 +650,7 @@ def render_blender_3d_sky_tilt(
                 "ffmpeg", "-y", "-v", "error",
                 "-framerate", f"{eff_fps:.3f}",
                 "-start_number", "0",
-                "-apply_trc", "iec61966_2_1",
-                "-i", str(out_dir / "frame_%04d.exr"),
+                "-i", str(out_dir / "frame_%04d.png"),
                 "-vf", f"fps={fps:.3f}",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(tmp_vid),

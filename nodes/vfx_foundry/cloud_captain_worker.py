@@ -199,13 +199,22 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     f12_stats = measure_frame_tonal_stats(fr4[min(12, len(fr4) - 1)]) if fr4 else {}
 
     t_sp = time.time()
-    new_master_uri = fast_resplice_shot_into_master(
-        project_id=project_id,
-        shot_id=shot_id,
-        attempt=run.best_attempt,
-        settings=s,
-        storage=st,
-    )
+    min_splice_score = float(job.get("min_splice_score", 6.5))
+    if run.final_score >= min_splice_score:
+        new_master_uri = fast_resplice_shot_into_master(
+            project_id=project_id,
+            shot_id=shot_id,
+            attempt=run.best_attempt,
+            settings=s,
+            storage=st,
+        )
+    else:
+        new_master_uri = None
+        print(
+            f"[Cloud GPU Captain Worker GATE] Score {run.final_score}/10 < {min_splice_score}/10 — "
+            "NOT overwriting L1 Master (kept safely in L2 contenders for review).",
+            flush=True,
+        )
 
     summary = {
         "project_id": project_id,

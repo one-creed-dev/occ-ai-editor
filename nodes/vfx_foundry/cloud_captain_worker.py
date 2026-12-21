@@ -76,6 +76,7 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     max_previz_passes = int(job.get("max_previz_passes", 3))
     colorist_internal_passes = int(job.get("colorist_internal_passes", 5))
     pass_threshold = float(job.get("pass_threshold", 7.5))
+    max_forged_tool_invocations = int(job.get("max_forged_tool_invocations", 1))
 
     work = Path("/tmp/occ_cloud_captain_job") / shot_id
     work.mkdir(parents=True, exist_ok=True)
@@ -147,6 +148,7 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
             seed_script_source=outer_state["script"],
             seed_params=outer_state["params"],
             reference_defect_image=ref_defect_img if outer_attempt == 1 else None,
+            max_forged_tool_invocations=max_forged_tool_invocations,
         )
         win_script_p = Path(wc_metrics["winning_script_path"])
         if win_script_p.exists():

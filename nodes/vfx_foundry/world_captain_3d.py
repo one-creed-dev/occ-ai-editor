@@ -140,6 +140,7 @@ def run_3d_world_captain_layer2(
     seed_script_source: str | None = None,
     seed_params: dict[str, Any] | None = None,
     reference_defect_image: Path | None = None,
+    max_forged_tool_invocations: int = 1,
 ) -> tuple[list[np.ndarray], dict[str, Any], list[dict[str, Any]], Path]:
     """Run the TRUE autonomous 3D World Captain: Think -> Patch Blender Script -> Fast Pre-Viz -> Watch .mp4 -> Final HD Render."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -165,7 +166,13 @@ def run_3d_world_captain_layer2(
     default_plate_key = plate_keys[0]
     asset_sheet = _build_asset_catalog_sheet(available_sky_plates, work_dir / "available_sky_plates_sheet.jpg")
 
-    tool_forge = ToolForgeAgent(settings=settings, storage=storage, gemini=gemini, max_forges_per_session=2)
+    tool_forge = ToolForgeAgent(
+        settings=settings,
+        storage=storage,
+        gemini=gemini,
+        max_forges_per_session=2,
+        max_invocations_per_session=max_forged_tool_invocations,
+    )
     forged_events: list[dict[str, Any]] = []
     tool_ctx: dict[str, Any] = {
         "settings": settings,
@@ -323,13 +330,20 @@ def run_3d_world_captain_layer2(
     best_lesson = ""
 
     raw_frames_all, fps = _read_rgb_frames(raw_input_mp4)
-    previz_max_f = min(len(raw_frames_all), max(24, int(round(previz_duration_s * fps))))
 
     for p_idx in range(1, max(1, max_previz_passes) + 1):
         plate_k = str(cur_params.get("sky_plate_key") or default_plate_key)
         if plate_k not in available_sky_plates or not available_sky_plates[plate_k].exists():
             plate_k = default_plate_key
             cur_params["sky_plate_key"] = plate_k
+
+        # Dynamically cover the FULL planned camera move + sky settle so slow musical pans are 100% visible in Pre-Viz!
+        dyn_previz_s = max(
+            previz_duration_s,
+            float(cur_params.get("tilt_start_s", 0.35)) + float(cur_params.get("tilt_dur_s", 1.65)) + 2.2,
+        )
+        dyn_previz_f = min(len(raw_frames_all), max(24, int(round(dyn_previz_s * fps))))
+        dyn_step = max(3, int(round(dyn_previz_f / 32.0)))
 
         pv_script_path = work_dir / f"captain_scene_p{p_idx}.py"
         pv_script_path.write_text(cur_script, encoding="utf-8")
@@ -354,8 +368,8 @@ def run_3d_world_captain_layer2(
                 render_engine="CYCLES",
                 custom_script_source=cur_script,
                 scale_wh=(480, 270),
-                max_render_frames=previz_max_f,
-                frame_step=3,  # 8fps -> 24fps fast motion pre-viz (~35-45s/pass!)
+                max_render_frames=dyn_previz_f,
+                frame_step=dyn_step,  # Adaptive ~32 sampled frames covering full camera move in ~20-35s!
             )
         except Exception as exc:
             render_err = str(exc)[-600:]
@@ -389,7 +403,7 @@ def run_3d_world_captain_layer2(
             rendered_mp4=pv_mp4,
             output_mp4=work_dir / f"world_previz_review_p{p_idx}.mp4",
             pre_roll_s=1.5,
-            max_shot_s=previz_duration_s,
+            max_shot_s=dyn_previz_s,
             fps=24.0,
         )
 

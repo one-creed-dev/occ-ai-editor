@@ -79,6 +79,7 @@ if render_engine == "BLENDER_EEVEE":
 else:
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
+    active_gpu_type = "CPU"
     try:
         prefs = bpy.context.preferences.addons["cycles"].preferences
         for dev_type in ("OPTIX", "CUDA", "METAL"):
@@ -94,6 +95,7 @@ else:
                         d.use = False
                 if found_gpu:
                     scene.cycles.device = "GPU"
+                    active_gpu_type = dev_type
                     print(f"[CYCLES_DEVICE] Active GPU backend: {dev_type}", flush=True)
                     break
             except Exception:
@@ -101,12 +103,21 @@ else:
     except Exception:
         pass
     scene.cycles.samples = samples
-    scene.cycles.use_denoising = True
+    # Avoid slow CPU OpenImageDenoise stalls on low-sample cinema plates (Layer 3 DI adds filmic 35mm grain);
+    # when higher samples are requested on NVIDIA OPTIX, use hardware GPU OptiX denoising!
+    if samples > 6 and active_gpu_type == "OPTIX":
+        scene.cycles.use_denoising = True
+        try:
+            scene.cycles.denoiser = "OPTIX"
+        except Exception:
+            pass
+    else:
+        scene.cycles.use_denoising = False
     scene.cycles.max_bounces = 1
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
     scene.cycles.transparent_max_bounces = 5
-    # Keep Metal GPU BVH & 2K textures pinned in VRAM across frames (5-10x faster animation renders!)
+    # Keep GPU BVH & textures pinned in VRAM across frames (5-10x faster animation renders!)
     scene.render.use_persistent_data = True
 scene.render.resolution_x = w
 scene.render.resolution_y = h
@@ -183,10 +194,22 @@ t_em = tnt.nodes.new("ShaderNodeEmission")
 t_em.inputs["Strength"].default_value = 1.0
 t_img_n = tnt.nodes.new("ShaderNodeTexImage")
 t_img_n.extension = "EXTEND"
-first_plate = os.path.join(plate_dir, "plate_0000.png")
+first_plate = os.path.join(plate_dir, "plate_0001.png")
+if not os.path.exists(first_plate):
+    first_plate = os.path.join(plate_dir, "plate_0000.png")
 img_tex = bpy.data.images.load(first_plate)
 img_tex.colorspace_settings.name = "sRGB"
-t_img_n.image = img_tex
+plate_seq_count = int(cfg.get("plate_seq_count", 0))
+if plate_seq_count > 1 and first_plate.endswith("plate_0001.png"):
+    img_tex.source = "SEQUENCE"
+    t_img_n.image = img_tex
+    t_img_n.image_user.frame_duration = plate_seq_count
+    t_img_n.image_user.frame_start = 0
+    t_img_n.image_user.frame_offset = 0
+    t_img_n.image_user.use_cyclic = False
+    t_img_n.image_user.use_auto_refresh = True
+else:
+    t_img_n.image = img_tex
 
 # Silky B-spline top-edge dissolve (0.82 -> 0.98) so frame_0 is 100% pure untouched Tex (ZERO early bleed!)
 # while the top edge still melts invisibly into the 3D nocturnal void as the camera pitches up!
@@ -373,18 +396,31 @@ d_em = dnt.nodes.new("ShaderNodeEmission")
 d_em.inputs["Strength"].default_value = sky_gain
 d_tex = dnt.nodes.new("ShaderNodeTexImage")
 d_tex.extension = "EXTEND"
-img_sky = bpy.data.images.load(sky_tex_path)
-img_sky.colorspace_settings.name = "sRGB"
-if str(sky_tex_path).lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
-    img_sky.source = "MOVIE"
+sky_seq_first = str(cfg.get("sky_seq_first") or "")
+sky_seq_count = int(cfg.get("sky_seq_count") or 0)
+if sky_seq_first and sky_seq_count > 1 and os.path.exists(sky_seq_first):
+    img_sky = bpy.data.images.load(sky_seq_first)
+    img_sky.colorspace_settings.name = "sRGB"
+    img_sky.source = "SEQUENCE"
     d_tex.image = img_sky
-    d_tex.image_user.frame_duration = max(1, int(img_sky.frame_duration or n_frames))
-    d_tex.image_user.frame_start = 1
+    d_tex.image_user.frame_duration = sky_seq_count
+    d_tex.image_user.frame_start = 0
     d_tex.image_user.frame_offset = 0
     d_tex.image_user.use_cyclic = True
     d_tex.image_user.use_auto_refresh = True
 else:
-    d_tex.image = img_sky
+    img_sky = bpy.data.images.load(sky_tex_path)
+    img_sky.colorspace_settings.name = "sRGB"
+    if str(sky_tex_path).lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
+        img_sky.source = "MOVIE"
+        d_tex.image = img_sky
+        d_tex.image_user.frame_duration = max(1, int(img_sky.frame_duration or n_frames))
+        d_tex.image_user.frame_start = 0
+        d_tex.image_user.frame_offset = 0
+        d_tex.image_user.use_cyclic = True
+        d_tex.image_user.use_auto_refresh = True
+    else:
+        d_tex.image = img_sky
 
 # Luminance-coupled cloud opacity + gentle bottom-edge fade (v=0.0..0.16) so:
 # - Deep #000000 sky breaks are optically transparent (revealing the real 3D Cratered Moon behind!),
@@ -548,56 +584,43 @@ for fi in range(n_frames):
 render_list = preview_frames if preview_frames else list(range(0, n_frames, max(1, int(cfg.get("frame_step", 1)))))
 cull_after_f = int(round((tilt_start_s + tilt_dur_s + 0.8) * fps))
 
+# Keyframe frustum visibility culling for single-pass native GPU animation=True rendering!
+low_deck_obj = bpy.data.objects.get("DriftingCloudDeck_0")
+tex_obj.hide_render = False
+tex_obj.keyframe_insert(data_path="hide_render", frame=0)
+if cull_after_f + 1 < n_frames:
+    tex_obj.hide_render = True
+    tex_obj.keyframe_insert(data_path="hide_render", frame=cull_after_f + 1)
+if low_deck_obj is not None:
+    low_deck_obj.hide_render = False
+    low_deck_obj.keyframe_insert(data_path="hide_render", frame=0)
+    if cull_after_f + 1 < n_frames:
+        low_deck_obj.hide_render = True
+        low_deck_obj.keyframe_insert(data_path="hide_render", frame=cull_after_f + 1)
+
 if preview_frames or int(cfg.get("frame_step", 1)) > 1:
-    # Fast motion pre-viz mode: disable CPU OIDN denoiser overhead so 3D World Captain iterates in ~45s instead of 9m!
+    # Fast motion pre-viz mode: single persistent GPU context across ~30 sampled frames (~20-35s/pass!)
     if int(cfg.get("frame_step", 1)) > 1 and render_engine != "BLENDER_EEVEE":
         scene.cycles.use_denoising = False
     for out_idx, fi in enumerate(render_list):
         scene.frame_set(fi)
-        tex_obj.hide_render = fi > cull_after_f
-        low_deck = bpy.data.objects.get("DriftingCloudDeck_0")
-        if low_deck is not None:
-            low_deck.hide_render = fi > cull_after_f
-        p_path = os.path.join(plate_dir, f"plate_{fi:04d}.png")
-        if not tex_obj.hide_render and os.path.exists(p_path):
-            img_tex.filepath = p_path
-            img_tex.reload()
+        if img_tex.source != "SEQUENCE":
+            p_path = os.path.join(plate_dir, f"plate_{fi + 1:04d}.png")
+            if not os.path.exists(p_path):
+                p_path = os.path.join(plate_dir, f"plate_{fi:04d}.png")
+            if not tex_obj.hide_render and os.path.exists(p_path):
+                img_tex.filepath = p_path
+                img_tex.reload()
         fname = f"frame_{fi:04d}.png" if preview_frames else f"frame_{out_idx:04d}.png"
         scene.render.filepath = os.path.join(out_dir, fname)
         bpy.ops.render.render(write_still=True)
 else:
-    # Phase A: frames where TexLivePlate is still in frustum (skip any already-rendered frames if resuming!)
-    for fi in range(min(n_frames, cull_after_f + 1)):
-        fp_out = os.path.join(out_dir, f"frame_{fi:04d}.png")
-        if os.path.exists(fp_out):
-            continue
-        scene.frame_set(fi)
-        tex_obj.hide_render = False
-        low_deck = bpy.data.objects.get("DriftingCloudDeck_0")
-        if low_deck is not None:
-            low_deck.hide_render = False
-        p_path = os.path.join(plate_dir, f"plate_{fi:04d}.png")
-        if os.path.exists(p_path):
-            img_tex.filepath = p_path
-            img_tex.reload()
-        scene.render.filepath = fp_out
-        bpy.ops.render.render(write_still=True)
-
-    # Phase B: Sky-hold tail (Tex & low deck hidden, persistent Metal GPU BVH, native animation=True -> 5-10x faster!)
-    tail_start = min(n_frames, cull_after_f + 1)
-    while tail_start < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{tail_start:04d}.png")):
-        tail_start += 1
-    if tail_start < n_frames:
-        tex_obj.hide_render = True
-        low_deck = bpy.data.objects.get("DriftingCloudDeck_0")
-        if low_deck is not None:
-            low_deck.hide_render = True
-        # Disable expensive stochastic DOF sampling once camera has settled at infinity sky dome
-        cam_d.dof.use_dof = False
-        # Disable CPU OIDN denoiser overhead on pure noise/emission clouds (already grain-matched in Layer 3 DI!)
-        if render_engine != "BLENDER_EEVEE":
-            scene.cycles.use_denoising = False
-        scene.frame_start = tail_start
+    # Single-pass native Blender GPU animation=True render (10-20x faster than per-frame write_still loops!)
+    start_f = 0
+    while start_f < n_frames and os.path.exists(os.path.join(out_dir, f"frame_{start_f:04d}.png")):
+        start_f += 1
+    if start_f < n_frames:
+        scene.frame_start = start_f
         scene.frame_end = n_frames - 1
         scene.render.filepath = os.path.join(out_dir, "frame_")
         scene.render.use_file_extension = True
@@ -671,16 +694,41 @@ def render_blender_3d_sky_tilt(
             for existing in resume_frames_dir.glob("frame_*.png"):
                 shutil.copy2(existing, out_dir / existing.name)
 
-        # Only dump frames while Tex is still in camera frustum (~first 3.2s); reuse last dark frame after!
-        max_tex_f = min(n_frames, int(round((tilt_start_s + tilt_dur_s + 0.8) * fps)))
+        # Write 1-indexed image sequence so Blender Cycles native SEQUENCE texture plays at full GPU speed!
+        max_tex_f = min(n_frames, max(2, int(round((tilt_start_s + tilt_dur_s + 1.0) * fps))))
         for i in range(max_tex_f):
-            cv2.imwrite(str(plate_dir / f"plate_{i:04d}.png"), raw_frames[i])
+            cv2.imwrite(str(plate_dir / f"plate_{i + 1:04d}.png"), raw_frames[i])
+
+        # If sky_plate_path is a video (.mp4/.mov/.webm), extract to a clean cyclic JPEG sequence once (<0.5s)
+        # so Cycles streams it directly in GPU VRAM with ZERO H.264 CPU seek stalls and 100% seamless looping!
+        sky_seq_first = ""
+        sky_seq_count = 0
+        if sky_plate_path.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv"):
+            sky_seq_dir = td_p / "sky_frames"
+            sky_seq_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(sky_plate_path),
+                    "-q:v", "2",
+                    str(sky_seq_dir / "sky_%04d.jpg"),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            sky_jpgs = sorted(sky_seq_dir.glob("sky_*.jpg"))
+            if sky_jpgs:
+                sky_seq_first = str(sky_jpgs[0])
+                sky_seq_count = len(sky_jpgs)
 
         script_p = td_p / "cycles_3d_sky_tilt.py"
         script_p.write_text(custom_script_source or _blender_3d_sky_tilt_script(), encoding="utf-8")
         cfg = {
             "plate_dir": str(plate_dir),
+            "plate_seq_count": max_tex_f,
             "sky_tex_path": str(sky_plate_path),
+            "sky_seq_first": sky_seq_first,
+            "sky_seq_count": sky_seq_count,
             "out_dir": str(out_dir),
             "width": out_w,
             "height": out_h,
@@ -729,6 +777,7 @@ def render_blender_3d_sky_tilt(
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-framerate", f"{eff_fps:.3f}",
+                "-start_number", "0",
                 "-i", str(out_dir / "frame_%04d.png"),
                 "-vf", f"fps={fps:.3f}",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",

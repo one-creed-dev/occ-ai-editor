@@ -131,6 +131,7 @@ class ToolForgeAgent:
         gemini: GeminiRouter | None,
         forge_root: Path | None = None,
         max_forges_per_session: int = 2,
+        max_invocations_per_session: int = 2,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -138,7 +139,9 @@ class ToolForgeAgent:
         self.brain = OCCBrain(settings, storage)
         self.forge_root = forge_root or (Path(__file__).resolve().parent.parent / "nodes" / "forged_tools")
         self.max_forges_per_session = max_forges_per_session
+        self.max_invocations_per_session = max_invocations_per_session
         self._forged_this_session = 0
+        self._invocations_this_session = 0
 
     def _node_dir(self, node_id: DagNodeId) -> Path:
         d = self.forge_root / node_id
@@ -404,6 +407,14 @@ class ToolForgeAgent:
         max_auto_repairs: int = 2,
     ) -> dict[str, Any]:
         """Load and execute a verified forged tool — automatically self-healing via ToolForge if a runtime bug occurs!"""
+        if self._invocations_this_session >= self.max_invocations_per_session:
+            return {
+                "status": "budget_capped",
+                "notes": (
+                    f"Forged tool session invocation budget reached ({self._invocations_this_session}/"
+                    f"{self.max_invocations_per_session}). Reuse the forged assets already loaded on your shelf!"
+                ),
+            }
         specs = self.list_forged_tools(node_id)
         match = next((s for s in specs if s.tool_name == tool_name), None)
         if match is None:
@@ -420,6 +431,7 @@ class ToolForgeAgent:
                 out_dir = work_dir / f"forged_{tool_name}"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 res = mod.run(params=params, work_dir=out_dir, context=context)
+                self._invocations_this_session += 1
                 return res if isinstance(res, dict) else {"status": "ok", "data": res}
             except Exception as exc:
                 tb = traceback.format_exc()

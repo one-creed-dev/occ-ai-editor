@@ -18,7 +18,7 @@ spec:
       template:
         spec:
           serviceAccountName: occ-editor-runtime@occ-ai-517417.iam.gserviceaccount.com
-          timeoutSeconds: 3600
+          timeoutSeconds: 5400
           maxRetries: 0
           nodeSelector:
             run.googleapis.com/accelerator: nvidia-l4

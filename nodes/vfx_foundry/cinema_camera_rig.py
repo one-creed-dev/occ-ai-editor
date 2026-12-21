@@ -103,6 +103,8 @@ else:
     except Exception:
         pass
     scene.cycles.samples = samples
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.04
     # Enable OpenImageDenoise to fix TV static snow in volumetric clouds
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
@@ -110,9 +112,13 @@ else:
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
     scene.cycles.transparent_max_bounces = 5
-    scene.cycles.volume_bounces = 2
-    scene.cycles.volume_step_rate = 1.0
-    scene.cycles.volume_max_steps = 64
+    scene.cycles.volume_bounces = 0
+    scene.cycles.volume_step_rate = 2.5
+    try:
+        scene.cycles.volume_preview_step_rate = 3.0
+    except Exception:
+        pass
+    scene.cycles.volume_max_steps = 32
     # Keep GPU BVH & textures pinned in VRAM across frames (5-10x faster animation renders!)
     scene.render.use_persistent_data = True
 scene.render.resolution_x = w
@@ -317,11 +323,11 @@ def make_cloud_domain(name, loc, scale, density_mult, detail, scale_noise, z_fal
     return vdb_obj
 
 # Near-low wispy strata (immediately above Tex exit horizon so ZERO dead-black gap!)
-make_cloud_domain("CloudNearLow", (0.0, 5.5, -14.0), (26.0, 6.0, 14.0), 1.5, 6.0, 1.5, 1.5, 1.5)
+make_cloud_domain("CloudNearLow", (0.0, 1.5, -10.0), (26.0, 6.0, 12.0), 1.5, 4.0, 1.5, 1.5, 1.5)
 # Mid sculpted cloud banks
-make_cloud_domain("CloudMid", (0.0, 18.0, -20.0), (42.0, 14.0, 24.0), 2.5, 8.0, 2.5, 2.0, 0.9)
+make_cloud_domain("CloudMid", (0.0, 18.0, -20.0), (42.0, 14.0, 24.0), 2.5, 5.0, 2.5, 2.0, 0.9)
 # Deep high-altitude clouds
-make_cloud_domain("CloudDeep", (0.0, 32.0, -28.0), (64.0, 18.0, 32.0), 1.0, 10.0, 3.5, 2.5, 0.4)
+make_cloud_domain("CloudDeep", (0.0, 32.0, -28.0), (64.0, 18.0, 32.0), 1.0, 5.0, 3.5, 2.5, 0.4)
 
 # Physical Moonlight SUN Lamp for Volumetric Clouds (soft cool moonlight rim/backlight from above-behind)
 c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
@@ -369,7 +375,7 @@ for fi in range(n_frames):
     cam_d.keyframe_insert(data_path="lens", frame=fi)
     cam_d.dof.focus_distance = 2.4 + 28.5 * (u * u)
     cam_d.dof.keyframe_insert(data_path="focus_distance", frame=fi)
-    cam_d.dof.aperture_fstop = 1.8 + 4.2 * (u * u * u)
+    cam_d.dof.aperture_fstop = 1.8 + 22.2 * (u * u * u)
     cam_d.dof.keyframe_insert(data_path="aperture_fstop", frame=fi)
 
     # Mark non-shadow-casting sky/cloud/plate objects so Cycles/EEVEE never wastes shadow rays through transparent clouds!

@@ -547,7 +547,7 @@ def run_3d_world_captain_layer2(
         sky_gain=float(best_params.get("sky_gain", 0.55)),
         cloud_mist_strength=float(best_params.get("cloud_mist_strength", 0.24)),
         shutter_blur=float(best_params.get("shutter_blur", 0.55)),
-        samples=48,
+        samples=16,
         use_3d_moon=bool(best_params.get("use_3d_moon", False)),
         render_engine="CYCLES",
         custom_script_source=best_script,

@@ -97,7 +97,15 @@ def draft_studio_brief_with_pm(
     gemini: GeminiRouter,
     existing_title: str = "",
 ) -> StudioBrief:
-    """Have the Studio Project Manager (`producer_pm`) translate Alex's raw words into a clean, un-embellished Studio Brief."""
+    """Have the Studio Project Manager (`producer_pm`) draft OR refine the active Studio Brief from Alex's raw words."""
+    prev = load_active_studio_brief(project_id, settings, storage)
+    prev_ctx = (
+        f"CURRENT ACTIVE BRIEF ON SCREEN (if the Director is saying 'this looks good, just change X to Y' or refining/tweaking it, "
+        f"KEEP everything they didn't ask to change and apply ONLY their requested updates! If they are clearly briefing a completely new shot, draft fresh):\n"
+        f"{json.dumps(prev.model_dump(mode='json'), indent=2)}\n\n"
+        if prev is not None
+        else "(No prior brief yet — draft a fresh clean brief.)\n\n"
+    )
     prompt = (
         "You are the **Studio Project Manager (PM / Line Producer)** at One Creed Collective Studio.\n"
         "Your #1 job is to translate Director Alex's raw, natural human direction into a crystal-clear, "
@@ -107,8 +115,9 @@ def draft_studio_brief_with_pm(
         "2. If the Director asks for something simple, quiet, subtle, or realistic (like a regular English night sky), KEEP IT SIMPLE, QUIET, SUBTLE, AND REALISTIC!\n"
         "3. Preserve the Director's exact intent and vibe faithfully. Your `blind_critic_rubric` MUST tell the Blind Critic to grade STRICTLY against what the Director actually wanted (e.g., if the Director wants a calm dark night sky, explicitly FORBID the Blind Critic from penalizing dark sky as 'empty' or demanding dramatic clouds!).\n"
         "4. Only assign departments that are actually needed for this shot (`3d_set_world`, `color_grade`, `captions`, `final_composite`, etc.). Keep every line crisp, concrete, and jargon-free.\n\n"
-        f"PROJECT: `{project_id}` | SHOT: `{shot_id}`\n"
-        f"DIRECTOR ALEX'S RAW DIRECTION:\n\"\"\"\n{director_raw_input}\n\"\"\"\n\n"
+        f"PROJECT: `{project_id}` | SHOT: `{shot_id}`\n\n"
+        f"{prev_ctx}"
+        f"DIRECTOR ALEX'S LATEST SPOKEN / TYPED MESSAGE:\n\"\"\"\n{director_raw_input}\n\"\"\"\n\n"
         "Return ONLY valid JSON:\n"
         "{\n"
         '  "title": "Short plain-English brief title",\n'
@@ -123,7 +132,7 @@ def draft_studio_brief_with_pm(
         '    "final_composite": "Exact grading instructions for Blind Critic"\n'
         "  },\n"
         '  "blind_critic_rubric": "2 crisp sentences defining what earns 8-10/10 vs what fails — strictly matching Alex intent!",\n'
-        '  "pm_clarifying_note": "Optional 1-sentence check-in if anything is genuinely ambiguous, otherwise empty string"\n'
+        '  "pm_clarifying_note": "Optional 1-sentence confirmation of what you updated (or empty string)"\n'
         "}"
     )
     raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.15)

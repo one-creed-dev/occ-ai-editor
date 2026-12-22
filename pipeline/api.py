@@ -2456,6 +2456,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     @app.post("/api/projects/{project_id}/brief/draft")
     def draft_active_studio_brief(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from core.gemini_client import GeminiRouter
         from core.studio_pm import draft_studio_brief_with_pm
 
         raw_in = str(body.get("director_raw_input") or "").strip()
@@ -2469,7 +2470,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             director_raw_input=raw_in,
             settings=cfg,
             storage=orch.storage,
-            gemini=orch.gemini,
+            gemini=GeminiRouter(cfg),
         )
         return {"brief": brief.model_dump(mode="json")}
 

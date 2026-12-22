@@ -39,7 +39,7 @@ const SCALE_LABELS: Record<number, string> = {
   7: "Cinematographer",
   8: "Serious Craft",
   9: "Feature Film",
-  10: "Grammy",
+  10: "Oscar",
 };
 
 interface SprintReviewStudioProps {

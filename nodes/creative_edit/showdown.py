@@ -828,7 +828,7 @@ DIRECTOR ALEX'S OFFICIAL 1–10 OCC CINEMA SCALE (USE THE FULL RANGE ACCURATELY!
 - 7.0–7.9 (Cinematographer Hired — French / Lemonade / Larry June Tier): Clearly crafted by a real cinematographer & colorist — cohesive filmic texture, motivated camera feel, real visual taste.
 - 8.0–8.9 (Serious Craft — "How did they cook that up?"): Standout, impressive cinema execution where seasoned editors pause and rewind to figure out how it was pulled off.
 - 9.0–9.4 (Feature-Film Grade): Indistinguishable from a big-budget theatrical movie.
-- 9.5–10.0 (Grammy / All-Timer): Benchmark-defining, iconic cinema craft.
+- 9.5–10.0 (Oscar / All-Timer): Benchmark-defining, iconic cinema craft.
 
 OUTPUT TWO SEPARATE TRACKS IN JSON:
 - Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Brutally honest, well-calibrated artistic verdict using the exact 1–10 scale above (tell the Director plainly where it sits on the scale, what genuinely works, and what specific craft upgrade would push it to the next tier — e.g. from 6.5 -> 8.0).

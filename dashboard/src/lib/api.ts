@@ -1806,6 +1806,23 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/lineage/${encodeURIComponent(shotId)}/select-pass`,
       { method: "POST", body: JSON.stringify({ attempt }) }
     ),
+  calibrateBlindCritic: (
+    projectId: string,
+    shotId: string,
+    payload: { attempt: number; director_score: number; director_note: string }
+  ) =>
+    apiFetch<{
+      calibrated: boolean;
+      shot_id: string;
+      attempt: number;
+      old_score: number;
+      director_score: number;
+      learned_principle: string;
+      critic_ack: string;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/lineage/${encodeURIComponent(shotId)}/calibrate-critic`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   dispatchLadderCloud: (
     projectId: string,
     payload: { mode: "overnight_chapters" | "full_master" | "vfx_showdown"; target_height?: number }

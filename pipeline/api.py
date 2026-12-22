@@ -2734,6 +2734,27 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
                 print(f"[select_lineage_pass] Fast master resplice skipped: {exc}", flush=True)
         return get_project_lineage(project_id)
 
+    @app.post("/api/projects/{project_id}/lineage/{shot_id}/calibrate-critic")
+    def calibrate_project_blind_critic(project_id: str, shot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Director Taste Calibration: overrule/calibrate the Blind Critic score & teach it your taste permanently."""
+        from core.department_audit import calibrate_blind_critic_from_director
+        from core.gemini_client import GeminiRouter
+
+        orch = get_orch()
+        try:
+            return calibrate_blind_critic_from_director(
+                project_id=project_id,
+                shot_id=shot_id,
+                attempt=int(body.get("attempt") or 1),
+                director_score=float(body.get("director_score") or 6.5),
+                director_note=str(body.get("director_note") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

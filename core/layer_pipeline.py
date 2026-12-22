@@ -651,6 +651,19 @@ def run_strict_4stage_shot_pipeline(
         except Exception:
             review_mp4 = None
 
+        # Load Blind Critic's permanent Director Taste Calibrations from DepartmentProfileStore
+        critic_calibrations: list[str] = []
+        try:
+            from core.constitution import DepartmentProfileStore
+
+            fc_prof = DepartmentProfileStore(settings, storage).load("final_composite")
+            if fc_prof is not None:
+                critic_calibrations = list(fc_prof.direct_instructions_from_director or []) + [
+                    p for p in (fc_prof.principles_and_learnings or []) if "taste" in p.lower() or "director" in p.lower() or "scale" in p.lower() or "caption" in p.lower() or "outro" in p.lower()
+                ]
+        except Exception:
+            pass
+
         crit = critique_vfx_candidate(
             video_gcs_uri=s4_vid_uri,
             sheet_path=crit_sheet,
@@ -661,6 +674,7 @@ def run_strict_4stage_shot_pipeline(
             offline=settings.offline_no_llm,
             review_video_mp4=review_mp4,
             director_brief=str(getattr(film_context, "creative_intent", "") or ""),
+            taste_calibrations=critic_calibrations,
         )
         sc = round(float(crit.score), 1)
         score_trajectory.append(sc)

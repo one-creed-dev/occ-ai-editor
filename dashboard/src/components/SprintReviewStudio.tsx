@@ -27,6 +27,20 @@ import {
   StudioSprintStatus,
 } from "@/lib/api";
 import { ShowdownLadderPanel } from "@/components/ShowdownLadderPanel";
+import { VoiceMicButton } from "@/components/VoiceMicButton";
+
+const SCALE_LABELS: Record<number, string> = {
+  1: "Broken",
+  2: "Broken",
+  3: "Amateur",
+  4: "Below Alex",
+  5: "Alex / GRM",
+  6: "Decent UK Vid",
+  7: "Cinematographer",
+  8: "Serious Craft",
+  9: "Feature Film",
+  10: "Grammy",
+};
 
 interface SprintReviewStudioProps {
   projectId: string;
@@ -63,6 +77,10 @@ export function SprintReviewStudio({ projectId, onOpenPipeline }: SprintReviewSt
   const [selectedAttempt, setSelectedAttempt] = useState<number>(1);
   const [promoting, setPromoting] = useState(false);
   const [promoteBanner, setPromoteBanner] = useState<string | null>(null);
+  const [calScore, setCalScore] = useState<number>(6.5);
+  const [calNote, setCalNote] = useState<string>("");
+  const [calibrating, setCalibrating] = useState(false);
+  const [calBanner, setCalBanner] = useState<string | null>(null);
   const [showLegacyArchive, setShowLegacyArchive] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -140,6 +158,30 @@ export function SprintReviewStudio({ projectId, onOpenPipeline }: SprintReviewSt
         text: f.text,
       }))
   );
+
+  const handleCalibrateCritic = async (overrideNote?: string) => {
+    if (!activeRun || !activeAttemptObj) return;
+    setCalibrating(true);
+    setCalBanner(null);
+    setError(null);
+    try {
+      const res = await api.calibrateBlindCritic(projectId, activeRun.shot_id, {
+        attempt: activeAttemptObj.attempt,
+        director_score: calScore,
+        director_note: (overrideNote ?? calNote).trim(),
+      });
+      setCalNote("");
+      setCalBanner(
+        `Critic calibrated (${res.old_score.toFixed(1)} → ${res.director_score.toFixed(1)}/10). ` +
+          `Learned permanently: "${res.learned_principle}"`
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to calibrate Blind Critic");
+    } finally {
+      setCalibrating(false);
+    }
+  };
 
   const handlePromotePass = async () => {
     if (!activeRun || !activeAttemptObj) return;
@@ -488,6 +530,69 @@ export function SprintReviewStudio({ projectId, onOpenPipeline }: SprintReviewSt
                       <li key={i}>{d}</li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {/* DIRECTOR VOICE CALIBRATION & TASTE TEACHING BAR */}
+              {activeAttemptObj && (
+                <div className="border-t border-zinc-800 pt-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                      Calibrate Critic · Teach Your Taste
+                    </span>
+                    <span className="font-mono text-[11px] font-bold text-zinc-200">
+                      {calScore.toFixed(1)}/10 · {SCALE_LABELS[Math.round(calScore)] || ""}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={0.5}
+                    value={calScore}
+                    onChange={(e) => setCalScore(parseFloat(e.target.value))}
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[9px] font-mono text-zinc-500">
+                    <span>1 Broken</span>
+                    <span>5 Alex/GRM</span>
+                    <span>6 UK Vid</span>
+                    <span>7 Cine</span>
+                    <span>9 Film</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <VoiceMicButton
+                      disabled={calibrating}
+                      onTranscript={(spoken) => {
+                        const combined = calNote.trim() ? `${calNote.trim()} ${spoken}` : spoken;
+                        setCalNote(combined);
+                      }}
+                    />
+                    <input
+                      type="text"
+                      value={calNote}
+                      onChange={(e) => setCalNote(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !calibrating) void handleCalibrateCritic();
+                      }}
+                      placeholder="Speak or type why this is a 6.5/10..."
+                      className="flex-1 min-w-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={calibrating}
+                    onClick={() => void handleCalibrateCritic()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/25 disabled:opacity-50 transition"
+                  >
+                    {calibrating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    {calibrating ? "Calibrating Critic & Updating PM..." : `Calibrate Critic to ${calScore.toFixed(1)}/10`}
+                  </button>
+                  {calBanner && (
+                    <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-2 text-[11px] text-emerald-200 leading-snug">
+                      {calBanner}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

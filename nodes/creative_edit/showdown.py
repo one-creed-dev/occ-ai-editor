@@ -778,48 +778,61 @@ def critique_vfx_candidate(
     offline: bool = False,
     review_video_mp4: Path | None = None,
     director_brief: str = "",
+    taste_calibrations: list[str] | None = None,
 ) -> _CandidateCriticLLM:
     if offline or gemini is None:
         return _CandidateCriticLLM(score=7.5, summary=f"Offline evaluation for {candidate_title}.")
     # TRACK A (BLIND ARTISTIC DIRECTOR): NEVER expose buzzwords/engine names ("MediaPipe", "Blender 5.3", "478-pt")
-    # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels ruthlessly —
-    # ALWAYS grading strictly against the Director's Approved Brief & Rubric when provided!
+    # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels honestly —
+    # calibrated to Director Alex's exact 1–10 OCC Cinema Scale and Approved Brief!
     has_video = bool(review_video_mp4 and review_video_mp4.exists())
     video_note = (
         "\nIMPORTANT: You are watching the ACTUAL 24fps IN-CONTEXT VIDEO CLIP (including 1.5s of INCOMING PRE-CUT footage "
         "immediately before the shot, labeled in the top-left corner) PLUS the 6-panel contact sheet. "
         "WATCH THE VIDEO CAREFULLY IN MOTION: check the exact cut boundary for any 1–2 frame forehead/face brightness flash "
         "or jump, judge whether camera motion feels smooth and motivated from start to finish, and judge whether the final "
-        "pixels genuinely deliver the Director's Approved Brief like real 35mm cinema!\n"
+        "pixels genuinely deliver the Director's Approved Brief!\n"
         if has_video
         else ""
     )
     brief_block = (
-        f"\nDIRECTOR'S APPROVED STUDIO BRIEF & GRADING RUBRIC (AUTHORITATIVE — OBEY STRICTLY!):\n"
+        f"\nDIRECTOR'S APPROVED STUDIO BRIEF & GRADING RUBRIC (AUTHORITATIVE — GRADE AGAINST THIS!):\n"
         f"{director_brief.strip()}\n"
-        "CRITICAL BRIEF ALIGNMENT LAW: Grade RUTHLESSLY on craft & realism, but ONLY against what the Director "
-        "actually asked for above! If the Director explicitly asked for a quiet, dark, simple, understated, or "
-        "cloud-free sky/shot, you are STRICTLY FORBIDDEN from penalizing it for being dark/quiet or lacking "
-        "unrequested clouds/drama. Instead, critique honestly whether the motion, cut continuity, color matching, "
-        "subtle stars/atmosphere, and overall believability genuinely feel photographed on a real camera.\n"
+        "BRIEF ALIGNMENT LAW: Grade honestly on craft & realism, ONLY against what the Director actually asked for! "
+        "If the Director explicitly asked for a quiet, dark, simple, or cloud-free sky/shot, NEVER penalize it for "
+        "being understated or lacking unrequested clouds/drama.\n"
         if director_brief.strip()
         else ""
     )
-    prompt = f"""You are a ruthless Hollywood & French-Cinema Artistic Director conducting a BLIND pixel-only audit for: '{set_piece_title}'.
-You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.{video_note}{brief_block}
+    cal_lines = [str(x).strip() for x in (taste_calibrations or []) if str(x).strip()]
+    taste_block = (
+        "\nDIRECTOR'S PERMANENT TASTE CALIBRATIONS (LEARNED FROM PRIOR REVIEWS — OBEY THESE!):\n"
+        + "\n".join(f"  - {x}" for x in cal_lines[-10:])
+        + "\n"
+        if cal_lines
+        else ""
+    )
+    prompt = f"""You are the In-Context Blind Critic & Senior Cinema Editor at One Creed Collective conducting a BLIND pixel-only review for: '{set_piece_title}'.
+You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.{video_note}{brief_block}{taste_block}
 
-MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
-1. Floating / pasted / unintegrated overlay look (any composited element clearly hovering in front of the live footage without matching camera focus, depth, refraction, or scene lighting): HARD CAP <= 5.0.
-2. Obvious symmetrical CGI / cheap stock graphic / artificial CG sphere moon / cheesy flash / elements violating the Director's DO-NOT-DO guardrails: HARD CAP <= 6.0.
-3. Sudden Frame-1 background swap, bokeh jump, or forehead/face luminance flash right at the INCOMING PRE-CUT -> SHOT boundary: HARD CAP <= 5.5.
-4. UNINTENTIONAL dead/broken black frames where requested action, B-roll, or sky detail disappears by mistake (NEVER apply this cap if the Director's Approved Brief explicitly requested a quiet dark/minimal night sky!): HARD CAP <= 5.0.
-5. Accidental AI face/identity morphing of the real performer: HARD CAP <= 2.0.
-6. Color grade jump or random subtitle font change mid-shot: DEDUCT -1.5.
-7. 8.0–9.5 is earned when the shot cleanly delivers the Director's exact brief with convincing, natural 35mm cinema craft and zero jarring defects.
+MUSIC-VIDEO FORMAT COMMON SENSE (DO NOT NITPICK STANDARD FORMAT ELEMENTS!):
+- Standard bottom lyric captions and artist outro cards (e.g. `@ONLYONETEX`) are normal music-video overlays. NEVER treat standard lyrics or an end card as an "unrequested logo" or "untracked caption defect" unless the Director explicitly asked for a textless frame or 3D-tracked diegetic text.
+- Be honest, grounded, and constructive — call out REAL visual flaws clearly without inventing fake crimes to punish a clean shot.
+
+DIRECTOR ALEX'S OFFICIAL 1–10 OCC CINEMA SCALE (USE THE FULL RANGE ACCURATELY!):
+- 1.0–2.9 (Broken / Catastrophic): Unrequested AI morphing of the performer's face/body (HARD CAP <= 2.0), corrupted/glitched frames, completely missing/wrong footage, or completely ignored the brief.
+- 3.0–3.9 (Amateur / Visibly Broken): Distracting seams, ugly pasted stock overlays, obvious exposure/color flash at the cut, or broken motion — worse than a DIY edit.
+- 4.0–4.9 (Below Baseline): Directionally right idea, but a distracting technical flaw pulls you out of the video; needs another pass before shipping.
+- 5.0–5.9 (Alex / GRM Daily Baseline): Competent, passable entry-pro UK rap edit — gets the job done cleanly enough if you had to ship it, our bare-minimum floor to beat.
+- 6.0–6.9 (Decent UK Music Video — Minimum Move-On Bar): Better than solo DIY; clean, respectable UK music video delivery with no jarring defects, hits the brief cleanly (not yet feature-cinematographer tier, but solid and usable).
+- 7.0–7.9 (Cinematographer Hired — French / Lemonade / Larry June Tier): Clearly crafted by a real cinematographer & colorist — cohesive filmic texture, motivated camera feel, real visual taste.
+- 8.0–8.9 (Serious Craft — "How did they cook that up?"): Standout, impressive cinema execution where seasoned editors pause and rewind to figure out how it was pulled off.
+- 9.0–9.4 (Feature-Film Grade): Indistinguishable from a big-budget theatrical movie.
+- 9.5–10.0 (Grammy / All-Timer): Benchmark-defining, iconic cinema craft.
 
 OUTPUT TWO SEPARATE TRACKS IN JSON:
-- Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Pure brutal artistic verdict on whether this delivers the Director's Approved Brief cleanly and convincingly.
-- Track B (`tech_post_mortem`): Concrete technical diagnosis of what visual mechanism failed or succeeded so the Node Captain can upgrade its process next iteration (NEVER let Track B inflate `score`!)."""
+- Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Brutally honest, well-calibrated artistic verdict using the exact 1–10 scale above (tell the Director plainly where it sits on the scale, what genuinely works, and what specific craft upgrade would push it to the next tier — e.g. from 6.5 -> 8.0).
+- Track B (`tech_post_mortem`): Specific, actionable craft diagnosis naming ONLY the exact lane(s) that actually have a defect (NEVER tell clean departments to make random changes!)."""
     media: list[Path] = []
     if has_video and review_video_mp4 is not None:
         media.append(review_video_mp4)

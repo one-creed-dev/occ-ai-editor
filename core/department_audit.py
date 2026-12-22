@@ -987,7 +987,13 @@ def refresh_post_run_debriefs(
         "NEVER hallucinate older requirements (like volumetric clouds or moons) if the Active Approved Brief forbade them! "
         "NEVER cite an internal Pre-Viz self-score (like 8/10) as if it were the real shot score — "
         f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Start `how_we_got_here` with `[{shot_id}]` so the Director knows which run this debrief belongs to. "
-        "FOR `studio_pm` SPECIFICALLY: Give Alex a crisp Sprint Delivery Report — did the crew deliver his exact brief, what scored well, what real craft issues remain, anything he needs to check up on, and whether any friction came from the brief vs execution!"
+        "ANTI-PANIC RULE (CRITICAL!): NEVER invent random rig/parameter tweaks just because a score is below 8/10! "
+        "Only propose a fix if the Blind Critic or Director identified a SPECIFIC defect inside YOUR exclusive lane. "
+        "If your lane executed cleanly (e.g. score >= 6.0 Decent UK Music Video bar, or the complaint belongs to another lane), "
+        "state calmly that your lane delivered cleanly and mark `run_status = 'clean'` instead of panicking! "
+        "FOR `studio_pm` SPECIFICALLY: Give Alex a calm, grounded Sprint Delivery Report using the OCC 1–10 scale "
+        "(5=Alex/GRM baseline, 6=Decent UK music vid move-on bar, 7=Cinematographer/French/Lemonade, 8=Serious craft, 9=Feature film) — "
+        "did the crew deliver his brief, what worked, what specific craft upgrade would push it higher, and whether any friction came from the brief vs execution!"
     )
     live_summary = _build_live_studio_summary(project_id, settings, storage, extra_context=event_txt)
     entries = [r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] in set(nodes)]
@@ -1070,4 +1076,139 @@ def run_full_studio_audit(
         "errors": errors,
         "standup": standup_report.model_dump(mode="json") if standup_report else None,
         "profiles": ordered,
+    }
+
+
+def calibrate_blind_critic_from_director(
+    *,
+    project_id: str,
+    shot_id: str,
+    attempt: int,
+    director_score: float,
+    director_note: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter | None,
+) -> dict[str, Any]:
+    """Director Taste Calibration Loop: Alex overrules/calibrates the Blind Critic on a pass, teaching it his exact
+    taste permanently (saved to `final_composite`) AND calming down `studio_pm` so the crew doesn't panic-edit!
+    """
+    from core.layer_pipeline import load_project_lineage, save_shot_lineage_run
+    from core.full_master_4layer import sync_shot_contenders_to_l2_showdown
+
+    d_score = round(max(1.0, min(10.0, float(director_score))), 1)
+    d_note = director_note.strip()
+
+    lin_store = load_project_lineage(project_id, settings, storage)
+    run = next((r for r in lin_store.runs if r.shot_id == shot_id), None)
+    if run is None:
+        raise ValueError(f"Shot '{shot_id}' not found in project lineage.")
+    att = next((a for a in run.critic_loop if a.attempt == int(attempt)), None)
+    if att is None:
+        raise ValueError(f"Pass #{attempt} not found on '{shot_id}'.")
+
+    old_score = float(att.blind_artistic_score)
+    old_verdict = att.artistic_verdict
+
+    # Update pass score & record Director's calibration right on the lineage attempt
+    att.blind_artistic_score = d_score
+    att.artistic_verdict = (
+        f"[Director Calibrated: {d_score:.1f}/10 (Critic originally {old_score:.1f}/10)] "
+        + (f"{d_note} — " if d_note else "")
+        + f"Original critic note: {old_verdict}"
+    )
+    run.score_trajectory = [a.blind_artistic_score for a in run.critic_loop]
+    best_a = max(run.critic_loop, key=lambda a: a.blind_artistic_score)
+    run.best_attempt = best_a.attempt
+    run.final_score = best_a.blind_artistic_score
+    save_shot_lineage_run(run, settings, storage)
+    try:
+        sync_shot_contenders_to_l2_showdown(
+            project_id=project_id,
+            shot_id=shot_id,
+            settings=settings,
+            storage=storage,
+            mark_active_attempt=run.best_attempt,
+        )
+    except Exception:
+        pass
+
+    # Distill permanent Taste Calibration principle onto `final_composite` (Blind Critic) + update `studio_pm`!
+    dept_store = DepartmentProfileStore(settings, storage)
+    fc_prof = dept_store.load("final_composite")
+    pm_prof = dept_store.load("studio_pm")
+
+    learned_principle = (
+        f"Director Taste Calibration ({shot_id} P{attempt}): Director rated {d_score:.1f}/10 vs Critic {old_score:.1f}/10"
+        + (f" — {d_note}" if d_note else "")
+    )
+    critic_ack = f"Calibrated to Director's {d_score:.1f}/10 rating."
+
+    if gemini is not None and not settings.offline_no_llm:
+        prompt = (
+            f"You are the **In-Context Blind Critic** (`final_composite`) receiving a Taste Calibration from Director Alex.\n"
+            f"SHOT: `{shot_id}` Pass #{attempt}\n"
+            f"YOUR ORIGINAL SCORE: {old_score:.1f}/10 | YOUR VERDICT: {old_verdict}\n"
+            f"DIRECTOR ALEX'S REAL RATING: {d_score:.1f}/10\n"
+            f"DIRECTOR ALEX'S FEEDBACK: \"{d_note or '(No extra note — adjust scale alignment)'}\"\n\n"
+            "Distill ONE crisp, generalizable Taste Calibration Rule so you align closer to Alex's 1–10 OCC Cinema Scale "
+            "(5=Alex/GRM baseline, 6=Decent UK vid move-on bar, 7=Cinematographer/French/Lemonade, 8=Serious craft, 9=Feature film) "
+            "on future reviews — AND write a short 1-sentence acknowledgement (no flattery).\n"
+            'Return ONLY valid JSON: {"learned_principle": "...", "critic_ack": "..."}'
+        )
+        try:
+            raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.15)
+            parsed = _extract_json(raw)
+            if parsed.get("learned_principle"):
+                learned_principle = str(parsed["learned_principle"]).strip()
+            if parsed.get("critic_ack"):
+                critic_ack = str(parsed["critic_ack"]).strip()
+        except Exception:
+            pass
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if fc_prof is not None:
+        if learned_principle not in fc_prof.principles_and_learnings:
+            fc_prof.principles_and_learnings = (fc_prof.principles_and_learnings + [learned_principle])[-14:]
+        if d_note:
+            fc_prof.direct_instructions_from_director = (
+                fc_prof.direct_instructions_from_director + [f"[{shot_id} -> {d_score:.1f}/10] {d_note}"]
+            )[-12:]
+        fc_prof.last_run_debrief.how_we_got_here = (
+            f"[{shot_id}] Calibrated by Director Alex from {old_score:.1f}/10 → {d_score:.1f}/10. "
+            f"Learned: {learned_principle}"
+        )
+        fc_prof.last_run_debrief.run_status = "clean" if d_score >= 6.0 else "friction"
+        fc_prof.last_run_debrief.updated_at = now_iso
+        dept_store.save(fc_prof)
+
+    if pm_prof is not None:
+        pm_prof.last_run_debrief.how_we_got_here = (
+            f"[{shot_id}] Director Alex reviewed Pass #{attempt} and calibrated the Blind Critic from "
+            f"{old_score:.1f}/10 → {d_score:.1f}/10"
+            + (f" (\"{d_note}\"). " if d_note else ". ")
+            + ("Crew delivered above the 6.0 move-on bar — holding steady with zero panic edits." if d_score >= 6.0 else "Logged Director's exact notes for the next pass.")
+        )
+        pm_prof.last_run_debrief.winning_take_summary = (
+            f"Pass #{attempt} calibrated at {d_score:.1f}/10 by Director Alex."
+        )
+        pm_prof.last_run_debrief.run_status = "clean" if d_score >= 6.0 else "friction"
+        pm_prof.last_run_debrief.updated_at = now_iso
+        # Clear any stale alarmist clarity items if Director confirmed delivery is >= 6.0
+        if d_score >= 6.0:
+            for it in pm_prof.director_feedback:
+                if it.status == "open" and shot_id in it.text:
+                    it.status = "completed"
+                    it.resolution_summary = f"Resolved by Director calibration ({d_score:.1f}/10)."
+                    it.updated_at = now_iso
+        dept_store.save(pm_prof)
+
+    return {
+        "calibrated": True,
+        "shot_id": shot_id,
+        "attempt": attempt,
+        "old_score": old_score,
+        "director_score": d_score,
+        "learned_principle": learned_principle,
+        "critic_ack": critic_ack,
     }

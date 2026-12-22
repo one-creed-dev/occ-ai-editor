@@ -2445,6 +2445,60 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         ]
         return data
 
+    # --- Studio Project Manager (PM) & Visible Active Brief Desk ---
+    @app.get("/api/projects/{project_id}/brief")
+    def get_active_studio_brief(project_id: str) -> dict[str, Any]:
+        from core.studio_pm import load_active_studio_brief
+
+        orch = get_orch()
+        brief = load_active_studio_brief(project_id, cfg, orch.storage)
+        return {"brief": brief.model_dump(mode="json") if brief else None}
+
+    @app.post("/api/projects/{project_id}/brief/draft")
+    def draft_active_studio_brief(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from core.studio_pm import draft_studio_brief_with_pm
+
+        raw_in = str(body.get("director_raw_input") or "").strip()
+        shot_id = str(body.get("shot_id") or "proof_242_outro_sky").strip()
+        if not raw_in:
+            raise HTTPException(status_code=400, detail="director_raw_input is required.")
+        orch = get_orch()
+        brief = draft_studio_brief_with_pm(
+            project_id=project_id,
+            shot_id=shot_id,
+            director_raw_input=raw_in,
+            settings=cfg,
+            storage=orch.storage,
+            gemini=orch.gemini,
+        )
+        return {"brief": brief.model_dump(mode="json")}
+
+    @app.put("/api/projects/{project_id}/brief")
+    def update_active_studio_brief(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from core.studio_pm import StudioBrief, load_active_studio_brief, save_studio_brief
+
+        orch = get_orch()
+        existing = load_active_studio_brief(project_id, cfg, orch.storage)
+        merged = (existing.model_dump(mode="json") if existing else {"project_id": project_id})
+        for field in (
+            "title",
+            "shot_id",
+            "director_raw_input",
+            "creative_intent",
+            "visual_reality",
+            "timing_and_motion",
+            "do_not_do",
+            "department_briefs",
+            "blind_critic_rubric",
+            "pm_clarifying_note",
+            "status",
+        ):
+            if field in body:
+                merged[field] = body[field]
+        merged["project_id"] = project_id
+        brief = save_studio_brief(StudioBrief.model_validate(merged), cfg, orch.storage)
+        return {"brief": brief.model_dump(mode="json")}
+
     @app.get("/api/studio/proving-ground")
     def get_studio_proving_ground() -> dict[str, Any]:
         """Return the latest Cloud Run L4 GPU Workshop Vault manifest & 10-Captain Proving Ground micro-test results."""

@@ -74,6 +74,17 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     win_start = float(job["window_start_s"])
     win_end = float(job["window_end_s"])
     director_brief = str(job["director_brief"])
+    # ALWAYS prefer the live Director-Approved Studio PM Brief from GCS when present (zero hidden JSON drift!)
+    try:
+        from core.studio_pm import load_active_studio_brief
+
+        live_brief = load_active_studio_brief(project_id, s, st)
+        if live_brief and live_brief.shot_id == shot_id and live_brief.status in ("approved", "dispatched"):
+            director_brief = live_brief.format_for_captains()
+            shot_label = live_brief.title or shot_label
+            print(f"[Cloud GPU Captain Worker] Loaded APPROVED Studio PM Brief: {live_brief.brief_id} ({shot_label})", flush=True)
+    except Exception as br_exc:
+        print(f"[Cloud GPU Captain Worker] Active PM brief check note: {br_exc}", flush=True)
     lyric_context = str(job.get("lyric_context", ""))
     max_critic_passes = int(job.get("max_critic_passes", 3))
     max_previz_passes = int(job.get("max_previz_passes", 3))

@@ -824,6 +824,23 @@ export interface DirectorFeedbackItem {
   updated_at: string;
 }
 
+export interface StudioBrief {
+  brief_id: string;
+  project_id: string;
+  shot_id: string;
+  title: string;
+  director_raw_input: string;
+  creative_intent: string;
+  visual_reality: string;
+  do_not_do: string[];
+  timing_and_motion: string;
+  department_briefs: Record<string, string>;
+  blind_critic_rubric: string;
+  pm_clarifying_note: string;
+  status: "draft" | "approved" | "dispatched";
+  updated_at: string;
+}
+
 export interface ProvingGroundTestItem {
   test_id: string;
   suite?: string;
@@ -1680,6 +1697,18 @@ export const api = {
     apiFetch<ProjectLineageResponse>(`/api/projects/${encodeURIComponent(projectId)}/lineage`),
   getStudioDepartments: () =>
     apiFetch<StudioDepartmentsResponse>("/api/studio/constitution-and-departments"),
+  getActiveBrief: (projectId: string) =>
+    apiFetch<{ brief: StudioBrief | null }>(`/api/projects/${encodeURIComponent(projectId)}/brief`),
+  draftBriefWithPM: (projectId: string, payload: { shot_id?: string; director_raw_input: string }) =>
+    apiFetch<{ brief: StudioBrief }>(`/api/projects/${encodeURIComponent(projectId)}/brief/draft`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateActiveBrief: (projectId: string, payload: Partial<StudioBrief>) =>
+    apiFetch<{ brief: StudioBrief }>(`/api/projects/${encodeURIComponent(projectId)}/brief`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

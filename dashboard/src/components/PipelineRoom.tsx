@@ -41,6 +41,7 @@ import {
   ProjectLineageResponse,
   ProvingGroundResponse,
   ShotLineageRun,
+  StudioBrief,
   StudioStandupReport,
 } from "@/lib/api";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
@@ -135,6 +136,13 @@ export function PipelineRoom({
   const [standup, setStandup] = useState<StudioStandupReport | null>(null);
   const [provingGround, setProvingGround] = useState<ProvingGroundResponse | null>(null);
   const [showProvingGround, setShowProvingGround] = useState(false);
+  const [activeBrief, setActiveBrief] = useState<StudioBrief | null>(null);
+  const [showBriefDesk, setShowBriefDesk] = useState(true);
+  const [rawBriefInput, setRawBriefInput] = useState("");
+  const [draftingBrief, setDraftingBrief] = useState(false);
+  const [savingBrief, setSavingBrief] = useState(false);
+  const [editingBrief, setEditingBrief] = useState(false);
+  const [briefDraft, setBriefDraft] = useState<Partial<StudioBrief>>({});
   const [departments, setDepartments] = useState<DepartmentProfile[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string>("3d_set_world");
   const [loading, setLoading] = useState(false);
@@ -163,15 +171,20 @@ export function PipelineRoom({
     setLoading(true);
     setError(null);
     try {
-      const [linRes, studioRes, pgRes] = await Promise.all([
+      const [linRes, studioRes, pgRes, brRes] = await Promise.all([
         api.getLineage(pid),
         api.getStudioDepartments(),
         api.getStudioProvingGround().catch(() => null),
+        api.getActiveBrief(pid).catch(() => ({ brief: null })),
       ]);
       setData(linRes);
       setConstitution(studioRes.constitution || []);
       setStandup(studioRes.standup || null);
       setProvingGround(pgRes);
+      setActiveBrief(brRes?.brief || null);
+      if (brRes?.brief) {
+        setBriefDraft(brRes.brief);
+      }
       setDepartments(studioRes.departments || []);
       if (linRes.runs.length > 0) {
         setActiveShotId((prev) =>
@@ -193,6 +206,46 @@ export function PipelineRoom({
 
   const updateLocalProfile = (updated: DepartmentProfile) => {
     setDepartments((prev) => prev.map((d) => (d.node_id === updated.node_id ? updated : d)));
+  };
+
+  const handleDraftBrief = async () => {
+    const txt = rawBriefInput.trim();
+    if (!txt) return;
+    setDraftingBrief(true);
+    setError(null);
+    try {
+      const res = await api.draftBriefWithPM(pid, {
+        shot_id: activeBrief?.shot_id || "proof_242_outro_sky",
+        director_raw_input: txt,
+      });
+      setActiveBrief(res.brief);
+      setBriefDraft(res.brief);
+      setRawBriefInput("");
+      setEditingBrief(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "PM brief draft failed");
+    } finally {
+      setDraftingBrief(false);
+    }
+  };
+
+  const handleSaveBrief = async (newStatus?: "draft" | "approved") => {
+    if (!activeBrief) return;
+    setSavingBrief(true);
+    setError(null);
+    try {
+      const res = await api.updateActiveBrief(pid, {
+        ...briefDraft,
+        status: newStatus || activeBrief.status,
+      });
+      setActiveBrief(res.brief);
+      setBriefDraft(res.brief);
+      setEditingBrief(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save brief");
+    } finally {
+      setSavingBrief(false);
+    }
   };
 
   const handleAudit = async (nodeId?: string) => {
@@ -350,6 +403,19 @@ export function PipelineRoom({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setShowBriefDesk((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                activeBrief?.status === "approved"
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                  : "border-violet-500/40 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              PM Brief ({activeBrief ? activeBrief.status.toUpperCase() : "None"})
+              {showBriefDesk ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowConstitution((v) => !v)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-amber-400/50 transition"
             >
@@ -416,6 +482,188 @@ export function PipelineRoom({
             </button>
           </div>
         </div>
+
+        {/* STUDIO PROJECT MANAGER (PM) · VISIBLE ACTIVE BRIEF DESK */}
+        {showBriefDesk && (
+          <div className="rounded-xl border border-violet-500/35 bg-violet-500/[0.05] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-violet-300" />
+                <span className="text-xs font-bold uppercase tracking-wider text-violet-200">
+                  Studio PM · Active Shot Brief (Exact Text Sent to All Captains &amp; Blind Critic)
+                </span>
+                {activeBrief && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                      activeBrief.status === "approved"
+                        ? "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                        : "border-amber-500/40 bg-amber-500/20 text-amber-200"
+                    }`}
+                  >
+                    {activeBrief.status}
+                  </span>
+                )}
+              </div>
+              {activeBrief && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBrief((v) => !v)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-violet-400"
+                  >
+                    {editingBrief ? "Cancel Edit" : "Edit Brief"}
+                  </button>
+                  {editingBrief ? (
+                    <button
+                      type="button"
+                      disabled={savingBrief}
+                      onClick={() => void handleSaveBrief()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-violet-400 bg-violet-500/25 px-3 py-1 text-[11px] font-semibold text-violet-100 hover:bg-violet-500/35 disabled:opacity-50"
+                    >
+                      {savingBrief ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                      Save Edits
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={savingBrief}
+                    onClick={() => void handleSaveBrief("approved")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                  >
+                    {savingBrief ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
+                    {activeBrief.status === "approved" ? "Approved & Locked" : "Approve Brief for Captains"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Raw Director Direction -> Studio PM Draft Bar */}
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={rawBriefInput}
+                onChange={(e) => setRawBriefInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !draftingBrief) void handleDraftBrief();
+                }}
+                placeholder="Talk straight to the Studio PM (e.g. 'Just a regular quiet English night sky where you think wow nice night')..."
+                className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={draftingBrief || !rawBriefInput.trim()}
+                onClick={() => void handleDraftBrief()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-violet-400/60 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-45"
+              >
+                {draftingBrief ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                PM: Draft Clean Brief
+              </button>
+            </div>
+
+            {activeBrief && (
+              <div className="space-y-3 rounded-lg border border-zinc-800/90 bg-zinc-950/80 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+                  <div>
+                    <div className="text-sm font-bold text-zinc-100">{activeBrief.title}</div>
+                    <div className="text-[11px] text-zinc-400 italic mt-0.5">
+                      Director&apos;s words: &ldquo;{activeBrief.director_raw_input}&rdquo;
+                    </div>
+                  </div>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {activeBrief.shot_id} · {activeBrief.brief_id}
+                  </span>
+                </div>
+
+                {editingBrief ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase text-violet-300">Creative Intent</span>
+                      <textarea
+                        rows={2}
+                        value={briefDraft.creative_intent || ""}
+                        onChange={(e) => setBriefDraft((p) => ({ ...p, creative_intent: e.target.value }))}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-xs text-zinc-100"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase text-violet-300">What a Real Camera Sees</span>
+                      <textarea
+                        rows={2}
+                        value={briefDraft.visual_reality || ""}
+                        onChange={(e) => setBriefDraft((p) => ({ ...p, visual_reality: e.target.value }))}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-xs text-zinc-100"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase text-sky-300">Timing &amp; Motion</span>
+                      <textarea
+                        rows={2}
+                        value={briefDraft.timing_and_motion || ""}
+                        onChange={(e) => setBriefDraft((p) => ({ ...p, timing_and_motion: e.target.value }))}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-xs text-zinc-100"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase text-rose-300">Blind Critic Rubric</span>
+                      <textarea
+                        rows={2}
+                        value={briefDraft.blind_critic_rubric || ""}
+                        onChange={(e) => setBriefDraft((p) => ({ ...p, blind_critic_rubric: e.target.value }))}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-xs text-zinc-100"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+                    <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase text-violet-300">Creative Intent</div>
+                      <p className="text-zinc-200 leading-relaxed">{activeBrief.creative_intent}</p>
+                    </div>
+                    <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase text-cyan-300">Visual Reality</div>
+                      <p className="text-zinc-200 leading-relaxed">{activeBrief.visual_reality}</p>
+                    </div>
+                    <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase text-sky-300">Timing &amp; Motion</div>
+                      <p className="text-zinc-200 leading-relaxed">{activeBrief.timing_and_motion}</p>
+                    </div>
+                    <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.04] p-2.5 space-y-1">
+                      <div className="text-[10px] font-bold uppercase text-rose-300">Do NOT Do</div>
+                      <ul className="space-y-0.5 text-[11px] text-zinc-300 list-disc pl-3.5">
+                        {(activeBrief.do_not_do || []).map((x, i) => (
+                          <li key={i}>{x}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Department Exact Assignments + Blind Critic Rubric */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 pt-1">
+                  <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2.5 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase text-zinc-400">Exact Captain Assignments</div>
+                    <div className="space-y-1 text-[11px]">
+                      {Object.entries(activeBrief.department_briefs || {}).map(([k, v]) => (
+                        <div key={k} className="text-zinc-300">
+                          <span className="font-mono text-amber-300">{k}:</span> {v}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.04] p-2.5 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase text-amber-300">Blind Critic Grading Rubric</div>
+                    <p className="text-[11px] text-zinc-200 leading-relaxed">{activeBrief.blind_critic_rubric}</p>
+                    {activeBrief.pm_clarifying_note && (
+                      <p className="text-[11px] text-violet-300 pt-1">
+                        <strong>PM Check-In:</strong> {activeBrief.pm_clarifying_note}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* VERIFIED WORKSHOP CAPABILITIES & PROVING GROUND */}
         {showProvingGround && provingGround && provingGround.tests.length > 0 && (

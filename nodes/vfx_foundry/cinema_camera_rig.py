@@ -116,8 +116,8 @@ else:
     scene.cycles.diffuse_bounces = 1
     scene.cycles.glossy_bounces = 0
     scene.cycles.transparent_max_bounces = 5
-    scene.cycles.volume_bounces = 0
-    scene.cycles.volume_step_rate = 2.5
+    scene.cycles.volume_bounces = 1
+    scene.cycles.volume_step_rate = 1.5
     try:
         scene.cycles.volume_preview_step_rate = 3.0
     except Exception:
@@ -242,11 +242,15 @@ cloud_maps = []
 vdb_drift_objs = []
 vdb_cloud_path = cfg.get("vdb_cloud_path")
 
-def make_vdb_cloud(name, loc, scale, rot, density_mult, drift_mult=1.0):
-    bpy.ops.object.volume_import(filepath=vdb_cloud_path, align='WORLD', location=loc, scale=scale)
+def make_vdb_cloud(name, loc, target_size_m, rot, density_mult, drift_mult=1.0):
+    bpy.ops.object.volume_import(filepath=vdb_cloud_path, align='WORLD', location=loc, scale=(1.0, 1.0, 1.0))
     vdb_obj = bpy.context.active_object
     vdb_obj.name = name
     vdb_obj.rotation_euler = rot
+    bpy.context.view_layer.update()
+    max_d = max(vdb_obj.dimensions.x, vdb_obj.dimensions.y, vdb_obj.dimensions.z, 0.001)
+    sf = target_size_m / max_d
+    vdb_obj.scale = (sf, sf, sf)
     
     vdb_mat = bpy.data.materials.new(name + "Mat")
     vdb_mat.use_nodes = True
@@ -254,8 +258,9 @@ def make_vdb_cloud(name, loc, scale, rot, density_mult, drift_mult=1.0):
     vnt.nodes.clear()
     v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
     v_prin = vnt.nodes.new("ShaderNodeVolumePrincipled")
-    v_prin.inputs["Anisotropy"].default_value = 0.55
-    v_prin.inputs["Density"].default_value = cloud_mist_strength * density_mult * 2.0
+    v_prin.inputs["Color"].default_value = (0.82, 0.86, 0.95, 1.0)
+    v_prin.inputs["Anisotropy"].default_value = 0.60
+    v_prin.inputs["Density"].default_value = cloud_mist_strength * density_mult * 3.0
     v_prin.inputs["Emission Color"].default_value = (0.0, 0.0, 0.0, 1.0)
     v_prin.inputs["Emission Strength"].default_value = 0.0
     
@@ -351,9 +356,10 @@ def make_cloud_domain(name, loc, scale, density_mult, detail, scale_noise, z_fal
     return vdb_obj
 
 if vdb_cloud_path and os.path.exists(vdb_cloud_path):
-    make_vdb_cloud("VDBCloudNear", (0.0, 4.0, -12.0), (1.5, 1.5, 1.5), (0.0, 0.0, 0.5), 1.5, 1.5)
-    make_vdb_cloud("VDBCloudMid", (5.0, 18.0, -20.0), (2.5, 2.5, 2.5), (0.0, 0.0, -0.3), 2.5, 0.9)
-    make_vdb_cloud("VDBCloudDeep", (-4.0, 32.0, -28.0), (3.5, 3.5, 3.5), (0.0, 0.0, 0.8), 1.0, 0.4)
+    make_vdb_cloud("VDBNearLow", (0.0, 5.5, -14.0), 18.0, (0.0, 0.0, 0.5), 1.5, 1.5)
+    make_vdb_cloud("VDBMidLeft", (-7.0, 17.5, -20.0), 24.0, (0.0, 0.0, -0.3), 2.5, 0.9)
+    make_vdb_cloud("VDBMidRight", (7.5, 19.5, -22.0), 26.0, (0.0, 0.0, 0.4), 2.5, 0.9)
+    make_vdb_cloud("VDBDeepCanopy", (0.0, 30.0, -30.0), 38.0, (0.0, 0.0, 0.8), 1.0, 0.4)
 else:
     # Near-low wispy strata (immediately above Tex exit horizon so ZERO dead-black gap!)
     make_cloud_domain("CloudNearLow", (0.0, 1.5, -10.0), (26.0, 6.0, 12.0), 1.5, 4.0, 1.5, 1.5, 1.5)
@@ -364,8 +370,8 @@ else:
 
 # Physical Moonlight SUN Lamp for Volumetric Clouds (soft cool moonlight rim/backlight from above-behind)
 c_sun_d = bpy.data.lights.new("CloudMoonLight", type="SUN")
-c_sun_d.energy = 1.8  # subtle strength so cloud peaks sit calmly at p98 ~0.20-0.28
-c_sun_d.angle = math.radians(5.0)
+c_sun_d.energy = 3.2  # crisp cool silver-blue moonlight
+c_sun_d.angle = math.radians(3.0)
 c_sun_d.color = (0.72, 0.82, 1.0)
 c_sun_o = bpy.data.objects.new("CloudMoonLight", c_sun_d)
 c_sun_o.rotation_euler = (math.radians(-120.0), math.radians(30.0), math.radians(15.0))

@@ -148,6 +148,7 @@ def run_3d_world_captain_layer2(
     seed_params: dict[str, Any] | None = None,
     reference_defect_image: Path | None = None,
     max_forged_tool_invocations: int = 1,
+    vdb_cloud_path: Path | None = None,
 ) -> tuple[list[np.ndarray], dict[str, Any], list[dict[str, Any]], Path]:
     """Run the TRUE autonomous 3D World Captain: Think -> Patch Blender Script -> Fast Pre-Viz -> Watch .mp4 -> Final HD Render."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -379,6 +380,7 @@ def run_3d_world_captain_layer2(
                 scale_wh=(480, 270),
                 max_render_frames=dyn_previz_f,
                 frame_step=dyn_step,  # Adaptive ~32 sampled frames covering full camera move in ~20-35s!
+                vdb_cloud_path=vdb_cloud_path,
             )
         except Exception as exc:
             render_err = str(exc)[-600:]
@@ -552,6 +554,7 @@ def run_3d_world_captain_layer2(
         render_engine="CYCLES",
         custom_script_source=best_script,
         exr_out_dir=work_dir / "final_exrs",
+        vdb_cloud_path=vdb_cloud_path,
     )
     print(f"  [3D World Captain Final HD Render DONE in {time.time()-t_hd:.1f}s] -> {final_mp4}", flush=True)
 

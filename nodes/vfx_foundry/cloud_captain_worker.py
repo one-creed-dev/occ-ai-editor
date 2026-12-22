@@ -98,6 +98,13 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
 
     raw_clip_uri = str(job["raw_clip_uri"])
     raw_clip_local = st.materialize_uri(raw_clip_uri, cache)
+    
+    vdb_cloud_uri = job.get("vdb_cloud_uri", f"gs://{s.bucket_proxies}/studio_workshop/vdb/wdas_cloud_quarter.vdb")
+    vdb_cloud_local = None
+    try:
+        vdb_cloud_local = st.materialize_uri(vdb_cloud_uri, cache)
+    except Exception:
+        pass
     exact_frames = int(round(win_end * 24.0)) - int(round(win_start * 24.0))
     s1_raw_mp4 = _prepare_unslid_raw_plate(
         raw_clip_path=raw_clip_local,
@@ -152,6 +159,7 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
             seed_params=outer_state["params"],
             reference_defect_image=ref_defect_img if outer_attempt == 1 else None,
             max_forged_tool_invocations=max_forged_tool_invocations,
+            vdb_cloud_path=vdb_cloud_local,
         )
         win_script_p = Path(wc_metrics["winning_script_path"])
         if win_script_p.exists():

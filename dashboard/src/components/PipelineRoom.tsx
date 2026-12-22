@@ -45,6 +45,7 @@ import {
   StudioStandupReport,
 } from "@/lib/api";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
+import { VoiceMicButton } from "@/components/VoiceMicButton";
 
 interface PipelineRoomProps {
   projects: ProjectHead[];
@@ -208,8 +209,8 @@ export function PipelineRoom({
     setDepartments((prev) => prev.map((d) => (d.node_id === updated.node_id ? updated : d)));
   };
 
-  const handleDraftBrief = async () => {
-    const txt = rawBriefInput.trim();
+  const handleDraftBrief = async (overrideText?: string) => {
+    const txt = (overrideText ?? rawBriefInput).trim();
     if (!txt) return;
     setDraftingBrief(true);
     setError(null);
@@ -537,8 +538,16 @@ export function PipelineRoom({
               )}
             </div>
 
-            {/* Raw Director Direction -> Studio PM Draft Bar */}
-            <div className="flex flex-col sm:flex-row gap-2">
+            {/* Raw Director Direction -> Studio PM Draft Bar (Voice + Text) */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <VoiceMicButton
+                disabled={draftingBrief}
+                onTranscript={(spoken) => {
+                  const combined = rawBriefInput.trim() ? `${rawBriefInput.trim()} ${spoken}` : spoken;
+                  setRawBriefInput(combined);
+                  void handleDraftBrief(combined);
+                }}
+              />
               <input
                 type="text"
                 value={rawBriefInput}
@@ -546,7 +555,7 @@ export function PipelineRoom({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !draftingBrief) void handleDraftBrief();
                 }}
-                placeholder="Talk straight to the Studio PM (e.g. 'Just a regular quiet English night sky where you think wow nice night')..."
+                placeholder="Click Speak or type straight to the Studio PM — stopping the mic auto-drafts your brief..."
                 className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none"
               />
               <button
@@ -556,7 +565,7 @@ export function PipelineRoom({
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-violet-400/60 bg-violet-500/20 px-3.5 py-2 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-45"
               >
                 {draftingBrief ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                PM: Draft Clean Brief
+                {draftingBrief ? "PM Drafting..." : "PM: Draft Clean Brief"}
               </button>
             </div>
 

@@ -375,20 +375,22 @@ def run_captains_standup(
                             from_node=prof.node_id,
                             to_node=tgt,
                             request=f"[Director referred to Standup: '{dnote}'] Proposal from {prof.captain_title}: {it.text}",
-                            status="pending",
+                            status="open",
                         )
                     )
                     existing_hids.add(hid)
 
-    # Gather all peer handoff requests grouped by target Captain
+    # Gather ONLY open / unresolved handoff requests for fresh debate (keep already-agreed contracts intact!)
     incoming_by_target: dict[str, list[PeerHandoffRequest]] = {}
-    all_requests: list[PeerHandoffRequest] = []
+    resolved_map: dict[str, PeerHandoffRequest] = {}
+    newly_debated_ids: set[str] = set()
     for prof in profiles.values():
         for req in prof.peer_handoffs_sent:
-            incoming_by_target.setdefault(req.to_node, []).append(req)
-            all_requests.append(req)
-
-    resolved_map: dict[str, PeerHandoffRequest] = {}
+            if req.status == "open":
+                incoming_by_target.setdefault(req.to_node, []).append(req)
+                newly_debated_ids.add(req.handoff_id)
+            else:
+                resolved_map[req.handoff_id] = req
 
     def _resolve_for_target(target_id: str, reqs: list[PeerHandoffRequest]) -> list[PeerHandoffRequest]:
         target = profiles[target_id]
@@ -463,25 +465,35 @@ def run_captains_standup(
         store.save(prof)
 
     final_list = list(resolved_map.values())
+    # Put newly debated items FIRST so the Director sees the fresh Standup agenda at the top!
+    ordered_list = [r for r in final_list if r.handoff_id in newly_debated_ids] + [
+        r for r in final_list if r.handoff_id not in newly_debated_ids
+    ]
     agreed_n = sum(1 for r in final_list if r.status == "agreed")
     blocked_n = sum(1 for r in final_list if r.status == "blocked")
     summary_lines = [
-        f"{profiles[r.from_node].captain_title} → {profiles[r.to_node].captain_title} [{r.status.upper()}]: {r.agreed_contract}"
-        for r in final_list
+        (
+            ("[NEW] " if r.handoff_id in newly_debated_ids else "")
+            + f"{profiles[r.from_node].captain_title} → {profiles[r.to_node].captain_title} [{r.status.upper()}]: {r.agreed_contract}"
+        )
+        for r in ordered_list
     ]
     report = StudioStandupReport(
-        total_handoffs=len(final_list),
+        total_handoffs=len(ordered_list),
         agreed_count=agreed_n,
         blocked_count=blocked_n,
         summary_lines=summary_lines,
-        handoffs=final_list,
+        handoffs=ordered_list,
     )
     store.save_standup(report)
     record_studio_activity(
         settings=settings,
         storage=storage,
         phase="Standup Complete",
-        message=f"Captains' Standup finished: {agreed_n}/{len(final_list)} peer handoffs agreed ({blocked_n} blocked).",
+        message=(
+            f"Captains' Standup debated {len(newly_debated_ids)} new item(s) "
+            f"({agreed_n}/{len(ordered_list)} total peer contracts agreed, {blocked_n} blocked)."
+        ),
         status="succeeded",
         node_id="studio_pm",
     )
@@ -926,9 +938,27 @@ def refresh_post_run_debriefs(
     participating_nodes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Automatically refresh participating Captains' Pipeline cards immediately after a Cloud Run production pass,
-    so the Director NEVER sees frozen/stale briefings or misleading Pre-Viz self-scores!
+    ALWAYS anchored to the exact Director-Approved Studio Brief so nobody hallucinates old briefs or stale runs!
     """
-    nodes = participating_nodes or ["studio_pm", "3d_set_world", "vfx_foundry", "color_grade", "captions", "final_composite"]
+    active_brief_txt = ""
+    brief_depts: list[str] = []
+    try:
+        from core.studio_pm import load_active_studio_brief
+
+        live_brief = load_active_studio_brief(project_id, settings, storage)
+        if live_brief is not None and live_brief.shot_id == shot_id:
+            active_brief_txt = live_brief.format_for_captains()
+            brief_depts = [k for k in (live_brief.department_briefs or {}).keys() if k]
+    except Exception:
+        pass
+
+    if participating_nodes:
+        nodes = list(participating_nodes)
+    elif brief_depts:
+        nodes = list(dict.fromkeys(["studio_pm", *brief_depts, "final_composite"]))
+    else:
+        nodes = ["studio_pm", "3d_set_world", "color_grade", "captions", "final_composite"]
+
     traj = run_summary.get("score_trajectory") or []
     best_att = run_summary.get("best_attempt")
     final_sc = run_summary.get("final_score")
@@ -937,18 +967,27 @@ def refresh_post_run_debriefs(
     best_verdict = ""
     for a in attempts:
         if int(a.get("attempt") or 0) == int(best_att or 0):
-            best_verdict = str(a.get("artistic_verdict") or "")[:400]
+            best_verdict = str(a.get("artistic_verdict") or "")[:450]
             break
+
+    brief_section = (
+        f"\nEXACT DIRECTOR-APPROVED STUDIO BRIEF THAT THIS RUN EXECUTED (DO NOT CONTRADICT OR HALLUCINATE OLD BRIEFS!):\n{active_brief_txt}\n"
+        if active_brief_txt
+        else ""
+    )
 
     event_txt = (
         f"Shot `{shot_id}` JUST completed a live Cloud Run L4 GPU 5-Layer production pass.\n"
         f"- Official Layer 5 Blind Critic trajectory: {traj} -> best=P{best_att} ({final_sc}/10).\n"
-        f"- Promoted into L1 Master: {'YES' if spliced else 'NO (held in Studio L2 contenders)'}.\n"
+        f"- Promoted into Master Cut: {'YES' if spliced else 'NO (held in Sprint Review outputs)'}.\n"
         f"- Official Blind Critic verdict on P{best_att}: {best_verdict}\n"
         f"- Incoming vs Frame-0 tonal stats: incoming={run_summary.get('incoming_stats')} vs f0={run_summary.get('outro_frame0_stats')}\n"
-        "STRICT RULE: Report THIS real run truthfully. NEVER cite an internal Pre-Viz self-score (like 8/10) as if it were the real shot score — "
-        f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Tell the Director honestly what worked, what still fell short, and what you need next. "
-        "FOR `studio_pm` SPECIFICALLY: Diagnose brutally honestly whether any failure/struggle in this run came from a POOR, AMBIGUOUS, OVER-EMBELLISHED, or UNDER-REFERENCED BRIEF vs pure technical execution — and tell Director Alex directly in your debrief & clarity feedback whenever a brief gap made the Captains' job harder!"
+        f"{brief_section}"
+        "STRICT RULE: Report THIS real run truthfully against the EXACT Director-Approved Studio Brief above! "
+        "NEVER hallucinate older requirements (like volumetric clouds or moons) if the Active Approved Brief forbade them! "
+        "NEVER cite an internal Pre-Viz self-score (like 8/10) as if it were the real shot score — "
+        f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Start `how_we_got_here` with `[{shot_id}]` so the Director knows which run this debrief belongs to. "
+        "FOR `studio_pm` SPECIFICALLY: Give Alex a crisp Sprint Delivery Report — did the crew deliver his exact brief, what scored well, what real craft issues remain, anything he needs to check up on, and whether any friction came from the brief vs execution!"
     )
     live_summary = _build_live_studio_summary(project_id, settings, storage, extra_context=event_txt)
     entries = [r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] in set(nodes)]

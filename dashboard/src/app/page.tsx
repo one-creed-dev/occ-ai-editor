@@ -33,7 +33,7 @@ import { ABVideoPlayer } from "@/components/ABVideoPlayer";
 import { ComposePayload, DagNodeKey, DagRecipeBar } from "@/components/DagRecipeBar";
 import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
 import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
-import { ShowdownLadderPanel } from "@/components/ShowdownLadderPanel";
+import { SprintReviewStudio } from "@/components/SprintReviewStudio";
 import { PipelineRoom } from "@/components/PipelineRoom";
 import { DepartmentId, DepartmentsRoom } from "@/components/DepartmentsRoom";
 
@@ -52,6 +52,7 @@ function projectFormatLabel(p: ProjectHead): string {
 export default function StudioPage() {
   const [room, setRoom] = useState<StudioRoom>("studio");
   const [studioMode, setStudioMode] = useState<"watch" | "timeline">("watch");
+  const [pipelineNodeId, setPipelineNodeId] = useState<string | undefined>(undefined);
   const [activeDept, setActiveDept] = useState<DepartmentId>("vfx_foundry");
 
   const [loading, setLoading] = useState(true);
@@ -404,7 +405,7 @@ export default function StudioPage() {
                 One Creed Collective
               </h1>
               <p className="text-[11px] text-zinc-500 mt-0.5">
-                4-Layer AI Post Studio · v6.0
+                AI Production Studio · v10.0
               </p>
             </div>
 
@@ -440,7 +441,7 @@ export default function StudioPage() {
           {/* ONLY 3 CLEAN ROOMS */}
           <nav className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 p-1 shrink-0">
             {[
-              { id: "studio" as const, label: "Studio", icon: Clapperboard },
+              { id: "studio" as const, label: "Sprint Review", icon: Clapperboard },
               { id: "pipeline" as const, label: "Pipeline", icon: Network },
               { id: "departments" as const, label: "Departments", icon: Users },
             ].map((item) => {
@@ -681,7 +682,7 @@ export default function StudioPage() {
                         : "border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
                     }`}
                   >
-                    <Play className="h-3.5 w-3.5" /> Watch &amp; Review
+                    <Play className="h-3.5 w-3.5" /> Sprint Review
                   </button>
                   <button
                     type="button"
@@ -708,10 +709,16 @@ export default function StudioPage() {
                 </div>
               </div>
 
-              {/* STUDIO BODY: Same mental model for both 3-Min Videos & 30s Reels */}
+              {/* STUDIO BODY: Sprint Review Studio for multi-clip & clean 4-layer review */}
               {studioMode === "watch" ? (
                 multiClip ? (
-                  <ShowdownLadderPanel projectId={projectDetail.head.project_id} />
+                  <SprintReviewStudio
+                    projectId={projectDetail.head.project_id}
+                    onOpenPipeline={(nodeId) => {
+                      if (nodeId) setPipelineNodeId(nodeId);
+                      setRoom("pipeline");
+                    }}
+                  />
                 ) : (
                   <div className="space-y-5">
                     <DagRecipeBar
@@ -827,6 +834,7 @@ export default function StudioPage() {
           <PipelineRoom
             projects={projects}
             selectedProjectId={selectedProjectId}
+            initialNodeId={pipelineNodeId}
             dagEvidence={dagEvidence}
             loadingEvidence={loadingEvidence}
             onSelectProject={selectProject}

@@ -660,6 +660,7 @@ def run_strict_4stage_shot_pipeline(
             gemini=gemini,
             offline=settings.offline_no_llm,
             review_video_mp4=review_mp4,
+            director_brief=str(getattr(film_context, "creative_intent", "") or ""),
         )
         sc = round(float(crit.score), 1)
         score_trajectory.append(sc)

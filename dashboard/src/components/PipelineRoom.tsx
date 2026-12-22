@@ -53,6 +53,7 @@ import { VoiceMicButton } from "@/components/VoiceMicButton";
 interface PipelineRoomProps {
   projects: ProjectHead[];
   selectedProjectId: string | null;
+  initialNodeId?: string;
   dagEvidence: DagEvidenceResponse | null;
   loadingEvidence: boolean;
   onSelectProject: (projectId: string) => Promise<void>;
@@ -128,6 +129,7 @@ function scoreBadge(score: number): string {
 export function PipelineRoom({
   projects,
   selectedProjectId,
+  initialNodeId,
   dagEvidence,
   loadingEvidence,
   onSelectProject,
@@ -153,7 +155,11 @@ export function PipelineRoom({
   const [editingBrief, setEditingBrief] = useState(false);
   const [briefDraft, setBriefDraft] = useState<Partial<StudioBrief>>({});
   const [departments, setDepartments] = useState<DepartmentProfile[]>([]);
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("3d_set_world");
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(initialNodeId || "studio_pm");
+
+  useEffect(() => {
+    if (initialNodeId) setSelectedNodeId(initialNodeId);
+  }, [initialNodeId]);
   const [loading, setLoading] = useState(false);
   const [auditingNode, setAuditingNode] = useState<string | null>(null);
   const [runningStandup, setRunningStandup] = useState(false);
@@ -1337,9 +1343,22 @@ export function PipelineRoom({
 
             {/* Card 3: Last Run Debrief ("How We Got Here") */}
             <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-200">
-                <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-                3. Last Run Debrief · How We Got Here
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-200">
+                  <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+                  3. Last Run Debrief · How We Got Here
+                </div>
+                {selectedDept.last_run_debrief?.updated_at && (
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    Updated{" "}
+                    {new Date(selectedDept.last_run_debrief.updated_at).toLocaleString([], {
+                      month: "short",
+                      day: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </span>
+                )}
               </div>
               {selectedDept.last_run_debrief?.how_we_got_here ? (
                 <p className="text-xs text-zinc-200 leading-relaxed">

@@ -777,35 +777,48 @@ def critique_vfx_candidate(
     gemini: GeminiRouter | None,
     offline: bool = False,
     review_video_mp4: Path | None = None,
+    director_brief: str = "",
 ) -> _CandidateCriticLLM:
     if offline or gemini is None:
         return _CandidateCriticLLM(score=7.5, summary=f"Offline evaluation for {candidate_title}.")
     # TRACK A (BLIND ARTISTIC DIRECTOR): NEVER expose buzzwords/engine names ("MediaPipe", "Blender 5.3", "478-pt")
-    # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels ruthlessly!
+    # so the critic CANNOT be seduced by technical claims and MUST judge the actual pixels ruthlessly —
+    # ALWAYS grading strictly against the Director's Approved Brief & Rubric when provided!
     has_video = bool(review_video_mp4 and review_video_mp4.exists())
     video_note = (
         "\nIMPORTANT: You are watching the ACTUAL 24fps IN-CONTEXT VIDEO CLIP (including 1.5s of INCOMING PRE-CUT footage "
         "immediately before the shot, labeled in the top-left corner) PLUS the 6-panel contact sheet. "
         "WATCH THE VIDEO CAREFULLY IN MOTION: check the exact cut boundary for any 1–2 frame forehead/face brightness flash "
-        "or jump, judge whether camera motion feels smooth and motivated from start to finish (NOT flat/stiff at the bottom "
-        "or dead-black mid-tilt), and judge whether the sky, clouds, moon, or VFX feel genuinely photographed on 35mm film!\n"
+        "or jump, judge whether camera motion feels smooth and motivated from start to finish, and judge whether the final "
+        "pixels genuinely deliver the Director's Approved Brief like real 35mm cinema!\n"
         if has_video
         else ""
     )
+    brief_block = (
+        f"\nDIRECTOR'S APPROVED STUDIO BRIEF & GRADING RUBRIC (AUTHORITATIVE — OBEY STRICTLY!):\n"
+        f"{director_brief.strip()}\n"
+        "CRITICAL BRIEF ALIGNMENT LAW: Grade RUTHLESSLY on craft & realism, but ONLY against what the Director "
+        "actually asked for above! If the Director explicitly asked for a quiet, dark, simple, understated, or "
+        "cloud-free sky/shot, you are STRICTLY FORBIDDEN from penalizing it for being dark/quiet or lacking "
+        "unrequested clouds/drama. Instead, critique honestly whether the motion, cut continuity, color matching, "
+        "subtle stars/atmosphere, and overall believability genuinely feel photographed on a real camera.\n"
+        if director_brief.strip()
+        else ""
+    )
     prompt = f"""You are a ruthless Hollywood & French-Cinema Artistic Director conducting a BLIND pixel-only audit for: '{set_piece_title}'.
-You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.{video_note}
+You are NOT told what software, AI, or VFX stack made this clip — judge ONLY what your eyes actually see on screen.{video_note}{brief_block}
 
 MANDATORY DEFECT-FIRST SCORING RUBRIC (START AT 5.0 AND EARN EVERY POINT):
 1. Floating / pasted / unintegrated overlay look (any composited element clearly hovering in front of the live footage without matching camera focus, depth, refraction, or scene lighting): HARD CAP <= 5.0.
-2. Obvious symmetrical CGI / radial protractor patterns / cheap unlit stock graphic / artificial CG sphere moon / cheesy flash: HARD CAP <= 6.0.
+2. Obvious symmetrical CGI / cheap stock graphic / artificial CG sphere moon / cheesy flash / elements violating the Director's DO-NOT-DO guardrails: HARD CAP <= 6.0.
 3. Sudden Frame-1 background swap, bokeh jump, or forehead/face luminance flash right at the INCOMING PRE-CUT -> SHOT boundary: HARD CAP <= 5.5.
-4. Blank / empty dead seconds where action, clouds, or B-roll disappear unintentionally into pure black: HARD CAP <= 5.0.
+4. UNINTENTIONAL dead/broken black frames where requested action, B-roll, or sky detail disappears by mistake (NEVER apply this cap if the Director's Approved Brief explicitly requested a quiet dark/minimal night sky!): HARD CAP <= 5.0.
 5. Accidental AI face/identity morphing of the real performer: HARD CAP <= 2.0.
 6. Color grade jump or random subtitle font change mid-shot: DEDUCT -1.5.
-7. 8.5–9.5 is reserved STRICTLY for cinema shots where a 40-year veteran film editor genuinely couldn't tell how it was faked.
+7. 8.0–9.5 is earned when the shot cleanly delivers the Director's exact brief with convincing, natural 35mm cinema craft and zero jarring defects.
 
 OUTPUT TWO SEPARATE TRACKS IN JSON:
-- Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Pure brutal artistic verdict on whether this looks truly Hollywood/French-cinema or amateur.
+- Track A (`score`, `defects_found`, `summary`, `best_strength`, `remaining_weakness`): Pure brutal artistic verdict on whether this delivers the Director's Approved Brief cleanly and convincingly.
 - Track B (`tech_post_mortem`): Concrete technical diagnosis of what visual mechanism failed or succeeded so the Node Captain can upgrade its process next iteration (NEVER let Track B inflate `score`!)."""
     media: list[Path] = []
     if has_video and review_video_mp4 is not None:

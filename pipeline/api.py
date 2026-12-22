@@ -2755,6 +2755,182 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Layer-Squad Training Room & Mastered Effects Catalog ---
+    def _decorate_training_state(st_dict: dict[str, Any]) -> dict[str, Any]:
+        ver = str(st_dict.get("updated_at") or "")
+        for ref in st_dict.get("references") or []:
+            ref["video_url"] = uri_to_media_url(ref.get("video_uri"), ver)
+            for eff in ref.get("effects") or []:
+                eff["slice_video_url"] = uri_to_media_url(eff.get("slice_video_uri"), ver)
+        for sess in st_dict.get("sessions") or []:
+            sess["reference_slice_url"] = uri_to_media_url(sess.get("reference_slice_uri"), ver)
+            for att in sess.get("attempts") or []:
+                att["output_video_url"] = uri_to_media_url(att.get("output_video_uri"), str(att.get("updated_at") or ver))
+        for fx in st_dict.get("mastered_effects") or []:
+            fx["reference_slice_url"] = uri_to_media_url(fx.get("reference_slice_uri"), ver)
+            fx["winning_demo_url"] = uri_to_media_url(fx.get("winning_demo_uri"), ver)
+        return st_dict
+
+    @app.get("/api/training/state")
+    def get_training_room_state() -> dict[str, Any]:
+        from core.training_room import load_training_state
+
+        orch = get_orch()
+        st = load_training_state(cfg, orch.storage)
+        return _decorate_training_state(st.model_dump(mode="json"))
+
+    @app.post("/api/training/ingest-urls")
+    def training_ingest_urls(body: dict[str, Any]) -> dict[str, Any]:
+        """Ingest 1 to 40 YouTube / Instagram / TikTok / X links using optional local browser cookies."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import ingest_training_reference_urls
+
+        orch = get_orch()
+        raw_urls = body.get("urls") or []
+        if isinstance(raw_urls, str):
+            raw_urls = [u.strip() for u in raw_urls.splitlines() if u.strip()]
+        try:
+            res = ingest_training_reference_urls(
+                urls=[str(u) for u in raw_urls],
+                browser_cookies=str(body.get("browser_cookies") or "chrome"),
+                director_note=str(body.get("director_note") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            res["state"] = _decorate_training_state(res["state"])
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/training/ingest-upload")
+    async def training_ingest_upload(
+        file: Annotated[UploadFile, File(...)],
+        director_note: str = "",
+    ) -> dict[str, Any]:
+        """Ingest a dropped local video, phone-at-TV clip, or screenshot."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import ingest_training_reference_upload, load_training_state
+
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty upload.")
+        orch = get_orch()
+        try:
+            ref = ingest_training_reference_upload(
+                filename=file.filename or "reference.mp4",
+                raw_bytes=raw_bytes,
+                director_note=director_note,
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            st = load_training_state(cfg, orch.storage)
+            return {
+                "reference": ref.model_dump(mode="json"),
+                "state": _decorate_training_state(st.model_dump(mode="json")),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/training/ingest-scene")
+    def training_ingest_scene_description(body: dict[str, Any]) -> dict[str, Any]:
+        """Research & break down a spoken/typed Film, TV, or Music Video scene ("The Wire S2E4...")."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import ingest_training_scene_description, load_training_state
+
+        orch = get_orch()
+        try:
+            ref = ingest_training_scene_description(
+                description=str(body.get("description") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            st = load_training_state(cfg, orch.storage)
+            return {
+                "reference": ref.model_dump(mode="json"),
+                "state": _decorate_training_state(st.model_dump(mode="json")),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/training/match-spoken-effect")
+    def training_match_spoken_effect(body: dict[str, Any]) -> dict[str, Any]:
+        from core.gemini_client import GeminiRouter
+        from core.training_room import match_spoken_effect_choice
+
+        orch = get_orch()
+        try:
+            return match_spoken_effect_choice(
+                ref_id=str(body.get("ref_id") or ""),
+                spoken_text=str(body.get("spoken_text") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/training/practice")
+    def training_start_or_iterate_practice(body: dict[str, Any]) -> dict[str, Any]:
+        """Start or iterate a Layer-Squad 3–5s practice render on Cloud Run NVIDIA L4 GPU."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import load_training_state, start_or_iterate_training_session
+
+        orch = get_orch()
+        docs = orch.stage2.catalog.list(FOOTAGE_COLLECTION)
+        cat_items = [FootageCatalogItem.model_validate(d) for d in docs]
+        try:
+            res = start_or_iterate_training_session(
+                ref_id=str(body.get("ref_id") or ""),
+                effect_id=str(body.get("effect_id") or ""),
+                session_id=str(body["session_id"]) if body.get("session_id") else None,
+                layer_id=str(body.get("layer_id") or "layer2_vfx"),
+                director_note=str(body.get("director_note") or ""),
+                override_clip_ids=list(body.get("override_clip_ids") or []) or None,
+                catalog_items=cat_items,
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            st = load_training_state(cfg, orch.storage)
+            return {
+                **res,
+                "state": _decorate_training_state(st.model_dump(mode="json")),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/training/sessions/{session_id}/graduate")
+    def training_graduate_effect(session_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Graduate a winning practice take permanently into the Mastered Effects Catalog."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import graduate_training_session_to_catalog
+
+        orch = get_orch()
+        payload = body or {}
+        try:
+            res = graduate_training_session_to_catalog(
+                session_id=session_id,
+                attempt_num=int(payload["attempt_num"]) if payload.get("attempt_num") else None,
+                taste_note=str(payload.get("taste_note") or ""),
+                category=str(payload.get("category") or "vfx"),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            res["state"] = _decorate_training_state(res["state"])
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

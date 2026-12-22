@@ -1,0 +1,910 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Award,
+  CheckCircle2,
+  Clapperboard,
+  Eye,
+  Film,
+  GraduationCap,
+  Layers,
+  Link2,
+  Loader2,
+  Play,
+  RefreshCw,
+  Rocket,
+  Send,
+  Sparkles,
+  Upload,
+  Wand2,
+} from "lucide-react";
+import {
+  api,
+  FootageItem,
+  mediaUrl,
+  StudioLiveActivity,
+  TrainingReferenceItem,
+  TrainingRoomStateResponse,
+  TrainingSessionItem,
+} from "@/lib/api";
+import { VoiceMicButton } from "@/components/VoiceMicButton";
+
+interface TrainingRoomProps {
+  footage: FootageItem[];
+}
+
+const LAYER_SQUADS = [
+  {
+    id: "layer2_vfx" as const,
+    label: "Layer 2 Squad · VFX + Matte + 3D",
+    captains: ["vfx_foundry", "set_matte", "3d_set_world"],
+    ready: true,
+  },
+  {
+    id: "layer1_assembly" as const,
+    label: "Layer 1 Squad · Takes + Assembly",
+    captains: ["base_take", "creative_edit"],
+    ready: false,
+  },
+  {
+    id: "layer3_color" as const,
+    label: "Layer 3 · Color DI",
+    captains: ["color_grade"],
+    ready: false,
+  },
+  {
+    id: "layer4_captions" as const,
+    label: "Layer 4 · Captions",
+    captains: ["captions"],
+    ready: false,
+  },
+];
+
+export function TrainingRoom({ footage }: TrainingRoomProps) {
+  const [state, setState] = useState<TrainingRoomStateResponse | null>(null);
+  const [liveActivity, setLiveActivity] = useState<StudioLiveActivity | null>(null);
+  const [layerId, setLayerId] = useState<"layer2_vfx" | "layer1_assembly" | "layer3_color" | "layer4_captions">(
+    "layer2_vfx"
+  );
+  const [intakeTab, setIntakeTab] = useState<"links" | "upload" | "scene">("links");
+
+  // Intake inputs
+  const [urlsText, setUrlsText] = useState("");
+  const [browserCookies, setBrowserCookies] = useState("chrome");
+  const [urlNote, setUrlNote] = useState("");
+  const [uploadNote, setUploadNote] = useState("");
+  const [sceneText, setSceneText] = useState("");
+  const [ingesting, setIngesting] = useState(false);
+
+  // Selected reference & session
+  const [selectedRefId, setSelectedRefId] = useState<string>("");
+  const [selectedSessionId, setSelectedSessionId] = useState<string>("");
+  const [spokenPickText, setSpokenPickText] = useState("");
+  const [matchingSpoken, setMatchingSpoken] = useState(false);
+
+  // Practice & graduation
+  const [practiceLoading, setPracticeLoading] = useState(false);
+  const [overrideClipIds, setOverrideClipIds] = useState<string[]>([]);
+  const [showClipPicker, setShowClipPicker] = useState(false);
+  const [iterateFeedback, setIterateFeedback] = useState("");
+  const [tasteNote, setTasteNote] = useState("");
+  const [graduating, setGraduating] = useState(false);
+
+  const [banner, setBanner] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [st, act] = await Promise.all([
+        api.getTrainingState(),
+        api.getStudioLiveActivity().catch(() => null),
+      ]);
+      setState(st);
+      if (act) setLiveActivity(act);
+      if (st.references.length > 0) {
+        setSelectedRefId((prev) =>
+          prev && st.references.some((r) => r.ref_id === prev) ? prev : st.references[0].ref_id
+        );
+      }
+      if (st.sessions.length > 0) {
+        setSelectedSessionId((prev) =>
+          prev && st.sessions.some((s) => s.session_id === prev) ? prev : st.sessions[0].session_id
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load Training Room");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const activeSession: TrainingSessionItem | null =
+    state?.sessions.find((s) => s.session_id === selectedSessionId) || state?.sessions[0] || null;
+  const latestAttempt =
+    activeSession && activeSession.attempts.length > 0
+      ? activeSession.attempts[activeSession.attempts.length - 1]
+      : null;
+
+  // Auto-poll every 5s while a Cloud GPU practice render or link ingest is running!
+  useEffect(() => {
+    const busy =
+      ingesting ||
+      practiceLoading ||
+      activeSession?.status === "rendering" ||
+      latestAttempt?.status === "running" ||
+      latestAttempt?.status === "queued";
+    if (!busy) return;
+    const t = setInterval(() => {
+      void load();
+    }, 5000);
+    return () => clearInterval(t);
+  }, [ingesting, practiceLoading, activeSession?.status, latestAttempt?.status, load]);
+
+  const activeRef: TrainingReferenceItem | null =
+    state?.references.find((r) => r.ref_id === selectedRefId) || state?.references[0] || null;
+
+  const handleIngestUrls = async () => {
+    const lines = urlsText
+      .split(/\s+/)
+      .map((x) => x.trim())
+      .filter((x) => x.startsWith("http"));
+    if (lines.length === 0) return;
+    setIngesting(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.ingestTrainingUrls({
+        urls: lines,
+        browser_cookies: browserCookies,
+        director_note: urlNote,
+      });
+      setState(res.state);
+      if (res.added.length > 0) {
+        setSelectedRefId(res.added[0].ref_id);
+        setUrlsText("");
+        setUrlNote("");
+        setBanner(
+          `Watched ${res.added.length} link(s) and extracted ${res.added.reduce(
+            (sum, r) => sum + r.effects.length,
+            0
+          )} effect(s)!` +
+            (res.errors.length > 0 ? ` (${res.errors.length} link(s) failed — see below)` : "")
+        );
+      }
+      if (res.errors.length > 0) {
+        setError(res.errors.map((e) => `${e.url}: ${e.error}`).join(" | "));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to ingest reference link(s)");
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const handleIngestUpload = async (file: File | null) => {
+    if (!file) return;
+    setIngesting(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.ingestTrainingUpload(file, uploadNote);
+      setState(res.state);
+      setSelectedRefId(res.reference.ref_id);
+      setUploadNote("");
+      setBanner(
+        `Analyzed '${res.reference.title}' and spotted ${res.reference.effects.length} trainable effect(s)!`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Upload analysis failed");
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const handleIngestScene = async (overrideText?: string) => {
+    const desc = (overrideText ?? sceneText).trim();
+    if (!desc) return;
+    setIngesting(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.ingestTrainingScene(desc);
+      setState(res.state);
+      setSelectedRefId(res.reference.ref_id);
+      setSceneText("");
+      setBanner(
+        `Researched '${res.reference.title}' — broke down ${res.reference.effects.length} Hollywood craft technique(s)!`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Scene research failed");
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const handleStartPractice = async (refId: string, effectId: string, extraNote = "") => {
+    setPracticeLoading(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.startOrIterateTrainingPractice({
+        ref_id: refId,
+        effect_id: effectId,
+        layer_id: layerId,
+        director_note: extraNote,
+        override_clip_ids: overrideClipIds.length > 0 ? overrideClipIds : undefined,
+      });
+      setState(res.state);
+      setSelectedSessionId(res.session.session_id);
+      setOverrideClipIds([]);
+      setShowClipPicker(false);
+      setBanner(
+        `Layer 2 Squad picked ${res.session.selected_clip_labels.join(", ")} from Catalog and launched 4s practice render on Cloud Run L4 GPU (${res.execution_name || "running"}, ~45–90s)!`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to launch practice render");
+    } finally {
+      setPracticeLoading(false);
+    }
+  };
+
+  const handleSpokenPickAndTrain = async (spoken: string) => {
+    if (!activeRef || !spoken.trim()) return;
+    setMatchingSpoken(true);
+    setError(null);
+    try {
+      const matched = await api.matchSpokenTrainingEffect(activeRef.ref_id, spoken);
+      setSpokenPickText("");
+      await handleStartPractice(activeRef.ref_id, matched.effect_id, matched.extra_direction);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not match spoken effect");
+    } finally {
+      setMatchingSpoken(false);
+    }
+  };
+
+  const handleIterateSession = async (overrideFeedback?: string) => {
+    if (!activeSession) return;
+    const fb = (overrideFeedback ?? iterateFeedback).trim();
+    setPracticeLoading(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.startOrIterateTrainingPractice({
+        session_id: activeSession.session_id,
+        layer_id: activeSession.layer_id,
+        director_note: fb,
+        override_clip_ids: overrideClipIds.length > 0 ? overrideClipIds : undefined,
+      });
+      setState(res.state);
+      setIterateFeedback("");
+      setOverrideClipIds([]);
+      setBanner(
+        `Squad patched '${activeSession.effect_name}' from your feedback and launched Attempt #${res.session.attempts.length} on Cloud Run L4 GPU (~45–90s). Blind Critic absorbed your taste note silently.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Practice iteration failed");
+    } finally {
+      setPracticeLoading(false);
+    }
+  };
+
+  const handleGraduate = async () => {
+    if (!activeSession) return;
+    setGraduating(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.graduateTrainingEffect(activeSession.session_id, {
+        attempt_num: latestAttempt?.attempt_num,
+        taste_note: tasteNote,
+        category: activeSession.layer_id,
+      });
+      setState(res.state);
+      setTasteNote("");
+      setBanner(
+        `Graduated '${res.effect.name}' into your Permanent Mastered Effects Catalog! VFX Foundry can now pull it off the shelf on future videos.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Graduation failed");
+    } finally {
+      setGraduating(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* 1. HEADER & LAYER SQUAD BAR */}
+      <section className="rounded-2xl border border-zinc-800 bg-gradient-to-br from-zinc-900/95 via-zinc-950 to-zinc-950 p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1 max-w-3xl">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+              <GraduationCap className="h-3.5 w-3.5" />
+              Studio Training Room · Taste-Making &amp; Effect Dojo
+              <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400 normal-case">
+                <Eye className="h-3 w-3 text-zinc-500" />
+                Blind Critic: Silent Fly on the Wall (Zero Interrupts)
+              </span>
+            </div>
+            <h2 className="text-xl font-bold tracking-tight text-zinc-100">
+              Show References, Jam on 4s Tex Tests, Graduate Winners to Your Catalog
+            </h2>
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Drop YouTube / Instagram / TikTok / X links (1 or a batch of 40), upload a phone clip of a film, or just
+              describe a scene (*&ldquo;Season 2 Ep 4 of The Wire&rdquo;*). Your Layer Squad breaks down every effect,
+              reads your Footage Catalog itself, renders fast 4s tests on Cloud Run L4 GPU, and locks graduated effects
+              permanently into your studio library.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-300 hover:border-cyan-400/50 transition"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
+        </div>
+
+        {/* Layer Squad Selector */}
+        <div className="flex flex-wrap items-center gap-2">
+          {LAYER_SQUADS.map((sq) => {
+            const active = layerId === sq.id;
+            return (
+              <button
+                key={sq.id}
+                type="button"
+                disabled={!sq.ready}
+                onClick={() => setLayerId(sq.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? "border-cyan-400 bg-cyan-500/20 text-cyan-100"
+                    : sq.ready
+                    ? "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                    : "border-zinc-800/60 bg-zinc-950 text-zinc-600 cursor-not-allowed"
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                {sq.label}
+                {!sq.ready && <span className="text-[10px] font-normal">(Next)</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* REFERENCE INTAKE (3 MODES: LINKS | UPLOAD | FILM/TV SCENE) */}
+        <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.03] p-4 space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { id: "links" as const, label: "Paste Links (1–40 · IG / YT / TikTok / X)", icon: Link2 },
+              { id: "upload" as const, label: "Upload Video / Phone-at-TV / Screenshot", icon: Upload },
+              { id: "scene" as const, label: "Describe a Film / TV Scene (Voice or Text)", icon: Clapperboard },
+            ].map((t) => {
+              const Icon = t.icon;
+              const active = intakeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setIntakeTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    active
+                      ? "border-cyan-400 bg-cyan-400 text-zinc-950"
+                      : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {intakeTab === "links" && (
+            <div className="space-y-2.5">
+              <textarea
+                rows={3}
+                value={urlsText}
+                onChange={(e) => setUrlsText(e.target.value)}
+                placeholder="Paste 1 or up to 40 URLs (one per line) — YouTube, Instagram Reels, TikTok, or X..."
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400 focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                  <span>Browser Login Session:</span>
+                  <select
+                    value={browserCookies}
+                    onChange={(e) => setBrowserCookies(e.target.value)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+                  >
+                    <option value="chrome">Chrome (Logged-in IG/TikTok/X)</option>
+                    <option value="safari">Safari (Logged-in IG/TikTok/X)</option>
+                    <option value="brave">Brave</option>
+                    <option value="firefox">Firefox</option>
+                    <option value="none">No Cookies (Public Only)</option>
+                  </select>
+                </label>
+                <input
+                  type="text"
+                  value={urlNote}
+                  onChange={(e) => setUrlNote(e.target.value)}
+                  placeholder="Optional note (e.g. 'focus on the transitions')..."
+                  className="flex-1 min-w-[200px] rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500"
+                />
+                <button
+                  type="button"
+                  disabled={ingesting || !urlsText.trim()}
+                  onClick={() => void handleIngestUrls()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-1.5 text-xs font-bold text-zinc-950 hover:bg-cyan-300 disabled:opacity-45 transition"
+                >
+                  {ingesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  {ingesting ? "Watching & Breaking Down..." : "Watch & Extract Effects"}
+                </button>
+              </div>
+              <p className="text-[11px] text-zinc-500">
+                Tip: Log into Instagram / TikTok / X once in your selected browser above — then paste 1 or 40 links straight in with zero manual downloads.
+              </p>
+            </div>
+          )}
+
+          {intakeTab === "upload" && (
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-dashed border-cyan-500/50 bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/10 transition">
+                {ingesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                {ingesting ? "Uploading & Analyzing..." : "Choose Video / Phone Clip / Screenshot"}
+                <input
+                  type="file"
+                  accept="video/*,image/*"
+                  disabled={ingesting}
+                  className="hidden"
+                  onChange={(e) => void handleIngestUpload(e.target.files?.[0] || null)}
+                />
+              </label>
+              <VoiceMicButton
+                disabled={ingesting}
+                onTranscript={(t) => setUploadNote((p) => (p ? `${p} ${t}` : t))}
+              />
+              <input
+                type="text"
+                value={uploadNote}
+                onChange={(e) => setUploadNote(e.target.value)}
+                placeholder="Optional note before picking file (e.g. 'the effect at the end')..."
+                className="flex-1 min-w-[220px] rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500"
+              />
+            </div>
+          )}
+
+          {intakeTab === "scene" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <VoiceMicButton
+                disabled={ingesting}
+                onTranscript={(spoken) => {
+                  const full = sceneText.trim() ? `${sceneText.trim()} ${spoken}` : spoken;
+                  setSceneText(full);
+                  void handleIngestScene(full);
+                }}
+              />
+              <input
+                type="text"
+                value={sceneText}
+                onChange={(e) => setSceneText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !ingesting) void handleIngestScene();
+                }}
+                placeholder="Speak or type: 'Season 2 Episode 4 of The Wire...' or 'that whip-pan match cut from Kendrick Humble'..."
+                className="flex-1 min-w-[260px] rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={ingesting || !sceneText.trim()}
+                onClick={() => void handleIngestScene()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-cyan-300 disabled:opacity-45 transition"
+              >
+                {ingesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                {ingesting ? "Researching..." : "Research & Break Down"}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Live status / feedback banners */}
+        {banner && (
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200 flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            {banner}
+          </div>
+        )}
+        {error && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+        {liveActivity && liveActivity.status === "running" && liveActivity.active_phase.startsWith("Training") && (
+          <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200 flex items-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin shrink-0 text-sky-400" />
+            <span>
+              <strong>{liveActivity.active_phase}:</strong> {liveActivity.active_detail}
+            </span>
+          </div>
+        )}
+      </section>
+
+      {/* 2. REFERENCE BREAKDOWN ("TELL ME EVERYTHING YOU SAW") */}
+      {state && state.references.length > 0 && (
+        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                1. Reference Effect Breakdown
+              </span>
+              <select
+                value={activeRef?.ref_id || ""}
+                onChange={(e) => setSelectedRefId(e.target.value)}
+                className="max-w-md rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+              >
+                {state.references.map((r) => (
+                  <option key={r.ref_id} value={r.ref_id}>
+                    {r.title} ({r.effects.length} effects · {r.source_kind})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Speak to pick an effect without typing timestamps! */}
+            {activeRef && (
+              <div className="flex items-center gap-2">
+                <VoiceMicButton
+                  disabled={matchingSpoken || practiceLoading}
+                  onTranscript={(spoken) => {
+                    setSpokenPickText(spoken);
+                    void handleSpokenPickAndTrain(spoken);
+                  }}
+                />
+                <input
+                  type="text"
+                  value={spokenPickText}
+                  onChange={(e) => setSpokenPickText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && spokenPickText.trim()) void handleSpokenPickAndTrain(spokenPickText);
+                  }}
+                  placeholder="Say 'I like the cutout zoom effect — build it'..."
+                  className="w-64 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+            )}
+          </div>
+
+          {activeRef && (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {activeRef.effects.map((eff) => (
+                <div
+                  key={eff.effect_id}
+                  className="rounded-xl border border-zinc-800 bg-zinc-950/85 p-3.5 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-bold text-zinc-100">{eff.name}</div>
+                        <div className="font-mono text-[10px] text-cyan-300">
+                          {eff.start_s.toFixed(1)}s – {eff.end_s.toFixed(1)}s · {eff.difficulty}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1 justify-end">
+                        {eff.required_captains.map((c) => (
+                          <span
+                            key={c}
+                            className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] text-violet-200"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    {eff.slice_video_url && (
+                      <video
+                        src={mediaUrl(eff.slice_video_url) || undefined}
+                        controls
+                        muted
+                        playsInline
+                        className="w-full h-36 rounded-lg border border-zinc-800 bg-black object-cover"
+                      />
+                    )}
+                    <p className="text-xs text-zinc-300 leading-snug">{eff.summary}</p>
+                    {eff.how_hollywood_built_it && (
+                      <p className="text-[11px] text-zinc-400 leading-snug">
+                        <strong className="text-zinc-300">Hollywood Craft:</strong> {eff.how_hollywood_built_it}
+                      </p>
+                    )}
+                    <div className="text-[10px] text-zinc-500">
+                      <strong>Catalog Needs:</strong> {eff.footage_needed}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={practiceLoading}
+                    onClick={() => void handleStartPractice(activeRef.ref_id, eff.effect_id)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 transition"
+                  >
+                    {practiceLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Rocket className="h-3.5 w-3.5" />}
+                    Recreate With Our Catalog (Cloud GPU)
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 3. SIDE-BY-SIDE PRACTICE STAGE */}
+      {activeSession && (
+        <section className="rounded-2xl border border-amber-500/30 bg-zinc-900/50 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                <Play className="h-3.5 w-3.5" />
+                2. Practice Stage · {activeSession.effect_name}
+                <span className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                  {activeSession.status.toUpperCase()} · Attempt #{latestAttempt?.attempt_num || 1}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                <span>
+                  <strong className="text-zinc-200">Catalog Clips Squad Picked:</strong>{" "}
+                  {activeSession.selected_clip_labels.join(", ") || "Auto"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowClipPicker((v) => !v)}
+                  className="text-cyan-300 hover:underline"
+                >
+                  {showClipPicker ? "Hide clip override" : "Swap clips"}
+                </button>
+              </div>
+            </div>
+
+            {state && state.sessions.length > 1 && (
+              <select
+                value={activeSession.session_id}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200"
+              >
+                {state.sessions.map((s) => (
+                  <option key={s.session_id} value={s.session_id}>
+                    {s.effect_name} ({s.attempts.length} try · {s.status})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {activeSession.catalog_gap_note && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              <strong>Catalog Self-Service Note (Auto-sent to Standup → Catalog Captain):</strong>{" "}
+              {activeSession.catalog_gap_note}
+            </div>
+          )}
+
+          {showClipPicker && footage.length > 0 && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3 space-y-2">
+              <div className="text-[11px] font-semibold text-zinc-300">
+                Optional Override: Pick 1–3 Clips for Next Practice Attempt ({overrideClipIds.length} selected)
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                {footage.slice(0, 45).map((f) => {
+                  const sel = overrideClipIds.includes(f.clip_id);
+                  return (
+                    <button
+                      key={f.clip_id}
+                      type="button"
+                      onClick={() =>
+                        setOverrideClipIds((prev) =>
+                          prev.includes(f.clip_id)
+                            ? prev.filter((x) => x !== f.clip_id)
+                            : [...prev, f.clip_id].slice(0, 3)
+                        )
+                      }
+                      className={`rounded-md border px-2 py-0.5 text-[10px] font-mono ${
+                        sel
+                          ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600"
+                      }`}
+                    >
+                      {f.filename}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* SIDE-BY-SIDE VIDEO PLAYERS */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Reference Effect
+              </div>
+              <div className="overflow-hidden rounded-xl border border-zinc-800 bg-black aspect-video flex items-center justify-center">
+                {activeSession.reference_slice_url ? (
+                  <video
+                    key={activeSession.reference_slice_url}
+                    src={mediaUrl(activeSession.reference_slice_url) || undefined}
+                    controls
+                    playsInline
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <div className="p-6 text-center text-xs text-zinc-400">
+                    Scene Description Reference — {activeSession.effect_brief}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                <span>Layer 2 Squad · Tex Practice Output</span>
+                {latestAttempt?.elapsed_s ? (
+                  <span className="font-mono text-[10px] text-zinc-400">{latestAttempt.elapsed_s}s on L4 GPU</span>
+                ) : null}
+              </div>
+              <div className="overflow-hidden rounded-xl border border-amber-500/35 bg-black aspect-video flex items-center justify-center">
+                {latestAttempt?.output_video_url ? (
+                  <video
+                    key={latestAttempt.output_video_url}
+                    src={mediaUrl(latestAttempt.output_video_url) || undefined}
+                    controls
+                    playsInline
+                    className="w-full h-full object-contain"
+                  />
+                ) : latestAttempt?.status === "failed" ? (
+                  <div className="p-5 text-xs text-rose-300 space-y-2 max-w-md">
+                    <div className="font-bold">Attempt #{latestAttempt.attempt_num} hit an execution error:</div>
+                    <pre className="whitespace-pre-wrap text-[10px] text-rose-200/80 max-h-32 overflow-y-auto">
+                      {latestAttempt.error_message}
+                    </pre>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-xs text-sky-300">
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                    <span>Rendering 4s practice test on Cloud Run NVIDIA L4 GPU (~45–90s)...</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Squad Lane Split + Notes */}
+          {latestAttempt && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5 space-y-2 text-xs">
+              <div className="text-zinc-200">
+                <strong className="text-cyan-300">Squad Notes:</strong> {latestAttempt.captain_notes}
+              </div>
+              {Object.keys(latestAttempt.lane_split || {}).length > 0 && (
+                <div className="flex flex-wrap gap-2 text-[11px]">
+                  {Object.entries(latestAttempt.lane_split).map(([k, v]) => (
+                    <span
+                      key={k}
+                      className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-300"
+                    >
+                      <strong className="font-mono text-violet-300">{k}:</strong> {v}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* VOICE FEEDBACK TO ITERATE + GRADUATE TO MASTERED CATALOG */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
+            <div className="lg:col-span-8 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+              <VoiceMicButton
+                disabled={practiceLoading}
+                onTranscript={(spoken) => {
+                  const full = iterateFeedback.trim() ? `${iterateFeedback.trim()} ${spoken}` : spoken;
+                  setIterateFeedback(full);
+                }}
+              />
+              <input
+                type="text"
+                value={iterateFeedback}
+                onChange={(e) => setIterateFeedback(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !practiceLoading) void handleIterateSession();
+                }}
+                placeholder="Speak or type to the Squad (e.g. 'Tighten the cutout edge, kill the glow, make it hit faster')..."
+                className="flex-1 min-w-[200px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500"
+              />
+              <button
+                type="button"
+                disabled={practiceLoading}
+                onClick={() => void handleIterateSession()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-400/20 px-3.5 py-2 text-xs font-semibold text-amber-100 hover:bg-amber-400/30 disabled:opacity-50"
+              >
+                {practiceLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                Iterate on Cloud GPU
+              </button>
+            </div>
+
+            <div className="lg:col-span-4 flex flex-col gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.05] p-3">
+              <input
+                type="text"
+                value={tasteNote}
+                onChange={(e) => setTasteNote(e.target.value)}
+                placeholder="Optional taste rule ('keep glow subtle')..."
+                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500"
+              />
+              <button
+                type="button"
+                disabled={graduating || !latestAttempt?.output_video_url}
+                onClick={() => void handleGraduate()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-400 disabled:opacity-45 transition"
+              >
+                {graduating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Award className="h-3.5 w-3.5" />}
+                Graduate to Mastered Catalog
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 4. PERMANENT MASTERED EFFECTS CATALOG */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-300">
+            <Award className="h-4 w-4" />
+            Mastered Effects Catalog ({state?.mastered_effects.length || 0} Graduated Effects)
+          </div>
+          <span className="text-[11px] text-zinc-500">
+            Permanent Tex-approved effects ready for VFX Foundry on future videos
+          </span>
+        </div>
+
+        {!state || state.mastered_effects.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 p-8 text-center text-xs text-zinc-500">
+            No effects graduated yet — drop a reference link or film scene above, jam with the Layer 2 Squad, and
+            graduate your first signature effect!
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {state.mastered_effects.map((fx) => (
+              <div
+                key={fx.catalog_effect_id}
+                className="rounded-xl border border-emerald-500/25 bg-zinc-950/90 p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-zinc-100">{fx.name}</div>
+                    <div className="text-[10px] font-mono text-emerald-300">
+                      {fx.required_captains.join(" + ")}
+                    </div>
+                  </div>
+                  <Film className="h-4 w-4 text-emerald-400 shrink-0" />
+                </div>
+                {fx.winning_demo_url && (
+                  <video
+                    src={mediaUrl(fx.winning_demo_url) || undefined}
+                    controls
+                    playsInline
+                    className="w-full aspect-video rounded-lg border border-zinc-800 bg-black"
+                  />
+                )}
+                <p className="text-xs text-zinc-300 leading-snug">{fx.summary}</p>
+                {fx.taste_notes.length > 0 && (
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-2 text-[11px] text-zinc-400 space-y-0.5">
+                    <div className="text-[10px] font-bold uppercase text-amber-300">Alex &amp; Tex Taste Notes</div>
+                    {fx.taste_notes.map((n, i) => (
+                      <div key={i}>• {n}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

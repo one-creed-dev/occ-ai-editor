@@ -6,6 +6,7 @@ import {
   Clapperboard,
   Download,
   Film,
+  GraduationCap,
   Layers,
   Loader2,
   Network,
@@ -35,9 +36,10 @@ import { NodeGalleryPanel } from "@/components/NodeGalleryPanel";
 import { InteractiveTimelinePanel } from "@/components/InteractiveTimelinePanel";
 import { SprintReviewStudio } from "@/components/SprintReviewStudio";
 import { PipelineRoom } from "@/components/PipelineRoom";
+import { TrainingRoom } from "@/components/TrainingRoom";
 import { DepartmentId, DepartmentsRoom } from "@/components/DepartmentsRoom";
 
-type StudioRoom = "studio" | "pipeline" | "departments";
+type StudioRoom = "studio" | "pipeline" | "training" | "departments";
 
 function isMultiClipProject(projectId: string | null): boolean {
   return projectId === "little_history_reel_3";
@@ -405,7 +407,7 @@ export default function StudioPage() {
                 One Creed Collective
               </h1>
               <p className="text-[11px] text-zinc-500 mt-0.5">
-                AI Production Studio · v10.0
+                AI Production Studio · v11.0
               </p>
             </div>
 
@@ -443,6 +445,7 @@ export default function StudioPage() {
             {[
               { id: "studio" as const, label: "Sprint Review", icon: Clapperboard },
               { id: "pipeline" as const, label: "Pipeline", icon: Network },
+              { id: "training" as const, label: "Training Room", icon: GraduationCap },
               { id: "departments" as const, label: "Departments", icon: Users },
             ].map((item) => {
               const Icon = item.icon;
@@ -859,6 +862,8 @@ export default function StudioPage() {
               }
             }}
           />
+        ) : room === "training" ? (
+          <TrainingRoom footage={footage} />
         ) : (
           <DepartmentsRoom
             activeDepartment={activeDept}

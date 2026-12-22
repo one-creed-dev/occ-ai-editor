@@ -359,6 +359,12 @@ def main() -> None:
 
         run_studio_proving_ground()
         return
+    training_uri = os.environ.get("OCC_TRAINING_JOB_URI", "").strip()
+    if training_uri:
+        from nodes.vfx_foundry.cloud_training_worker import run_cloud_training_job
+
+        run_cloud_training_job(training_uri)
+        return
     job_uri = os.environ.get("OCC_CAPTAIN_JOB_URI", "").strip()
     if not job_uri:
         raise SystemExit("OCC_CAPTAIN_JOB_URI env var is required.")

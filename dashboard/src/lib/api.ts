@@ -864,6 +864,95 @@ export interface StudioLiveActivity {
   events: StudioActivityEvent[];
 }
 
+export interface DetectedTrainingEffect {
+  effect_id: string;
+  name: string;
+  start_s: number;
+  end_s: number;
+  summary: string;
+  how_hollywood_built_it: string;
+  required_captains: string[];
+  footage_needed: string;
+  difficulty: "starter" | "intermediate" | "advanced";
+  slice_video_uri?: string;
+  slice_video_url?: string | null;
+}
+
+export interface TrainingReferenceItem {
+  ref_id: string;
+  source_kind: "url" | "upload" | "scene_description";
+  source_url: string;
+  title: string;
+  raw_description: string;
+  video_uri: string;
+  video_url?: string | null;
+  media_kind: "video" | "image" | "text";
+  duration_s: number;
+  effects: DetectedTrainingEffect[];
+  created_at: string;
+}
+
+export interface TrainingPracticeAttemptItem {
+  attempt_num: number;
+  status: "queued" | "running" | "completed" | "failed";
+  execution_name: string;
+  lane_split: Record<string, string>;
+  python_recipe_code: string;
+  captain_notes: string;
+  output_video_uri: string;
+  output_video_url?: string | null;
+  error_message: string;
+  director_feedback: string;
+  elapsed_s: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrainingSessionItem {
+  session_id: string;
+  layer_id: "layer2_vfx" | "layer1_assembly" | "layer3_color" | "layer4_captions";
+  ref_id: string;
+  effect_id: string;
+  effect_name: string;
+  effect_brief: string;
+  reference_slice_uri: string;
+  reference_slice_url?: string | null;
+  required_captains: string[];
+  selected_clip_ids: string[];
+  selected_clip_labels: string[];
+  selected_clip_uris: string[];
+  catalog_gap_note: string;
+  attempts: TrainingPracticeAttemptItem[];
+  status: "planning" | "rendering" | "review" | "graduated";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MasteredEffectItem {
+  catalog_effect_id: string;
+  name: string;
+  layer_id: string;
+  category: string;
+  summary: string;
+  how_hollywood_built_it: string;
+  required_captains: string[];
+  clips_needed: string;
+  reference_slice_uri: string;
+  reference_slice_url?: string | null;
+  winning_demo_uri: string;
+  winning_demo_url?: string | null;
+  reusable_python_code: string;
+  taste_notes: string[];
+  graduated_at: string;
+}
+
+export interface TrainingRoomStateResponse {
+  references: TrainingReferenceItem[];
+  sessions: TrainingSessionItem[];
+  mastered_effects: MasteredEffectItem[];
+  updated_at: string;
+}
+
 export interface StudioSprintStatus {
   has_execution: boolean;
   execution_name: string;
@@ -1768,6 +1857,57 @@ export const api = {
     apiFetch<StudioSprintStatus>(`/api/projects/${encodeURIComponent(projectId)}/brief/sprint-status`),
   getStudioLiveActivity: () =>
     apiFetch<StudioLiveActivity>("/api/studio/live-activity"),
+  getTrainingState: () =>
+    apiFetch<TrainingRoomStateResponse>("/api/training/state"),
+  ingestTrainingUrls: (payload: { urls: string[]; browser_cookies?: string; director_note?: string }) =>
+    apiFetch<{ added: TrainingReferenceItem[]; errors: { url: string; error: string }[]; state: TrainingRoomStateResponse }>(
+      "/api/training/ingest-urls",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  ingestTrainingUpload: async (file: File, directorNote = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const qs = directorNote.trim() ? `?director_note=${encodeURIComponent(directorNote.trim())}` : "";
+    const res = await fetch(`${API_BASE}/api/training/ingest-upload${qs}`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(txt || `Upload failed (${res.status})`);
+    }
+    return res.json() as Promise<{ reference: TrainingReferenceItem; state: TrainingRoomStateResponse }>;
+  },
+  ingestTrainingScene: (description: string) =>
+    apiFetch<{ reference: TrainingReferenceItem; state: TrainingRoomStateResponse }>("/api/training/ingest-scene", {
+      method: "POST",
+      body: JSON.stringify({ description }),
+    }),
+  matchSpokenTrainingEffect: (refId: string, spokenText: string) =>
+    apiFetch<{ effect_id: string; effect_name: string; extra_direction: string }>("/api/training/match-spoken-effect", {
+      method: "POST",
+      body: JSON.stringify({ ref_id: refId, spoken_text: spokenText }),
+    }),
+  startOrIterateTrainingPractice: (payload: {
+    ref_id?: string;
+    effect_id?: string;
+    session_id?: string;
+    layer_id?: string;
+    director_note?: string;
+    override_clip_ids?: string[];
+  }) =>
+    apiFetch<{ session: TrainingSessionItem; execution_name: string; state: TrainingRoomStateResponse }>(
+      "/api/training/practice",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  graduateTrainingEffect: (
+    sessionId: string,
+    payload: { attempt_num?: number; taste_note?: string; category?: string }
+  ) =>
+    apiFetch<{ graduated: boolean; effect: MasteredEffectItem; state: TrainingRoomStateResponse }>(
+      `/api/training/sessions/${encodeURIComponent(sessionId)}/graduate`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

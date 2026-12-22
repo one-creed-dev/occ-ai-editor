@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Box,
   Brain,
   CheckCircle2,
@@ -51,6 +52,7 @@ interface DagEvidenceTabProps {
 }
 
 const NODE_ICONS: Record<DagNodeId, React.ElementType> = {
+  studio_pm: BookOpen,
   catalog_manager: Film,
   sync_audio: Music,
   base_take: Film,

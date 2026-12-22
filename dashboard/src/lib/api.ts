@@ -283,6 +283,7 @@ export interface PresetsResponse {
 }
 
 export type DagNodeId =
+  | "studio_pm"
   | "catalog_manager"
   | "sync_audio"
   | "base_take"
@@ -838,7 +839,25 @@ export interface StudioBrief {
   blind_critic_rubric: string;
   pm_clarifying_note: string;
   status: "draft" | "approved" | "dispatched";
+  last_execution_name?: string;
+  last_dispatched_at?: string;
+  last_job_uri?: string;
   updated_at: string;
+}
+
+export interface StudioSprintStatus {
+  has_execution: boolean;
+  execution_name: string;
+  region?: string;
+  state: "idle" | "running" | "succeeded" | "failed" | "unknown";
+  started_at?: string;
+  completed_at?: string;
+  running_count?: number;
+  succeeded_count?: number;
+  failed_count?: number;
+  message?: string;
+  dispatched_at?: string;
+  undeployed_captain_files?: string[];
 }
 
 export interface ProvingGroundTestItem {
@@ -1709,6 +1728,23 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  runStudioSprint: (
+    projectId: string,
+    payload?: { max_critic_passes?: number; max_previz_passes?: number; min_splice_score?: number }
+  ) =>
+    apiFetch<{
+      dispatched: boolean;
+      execution_name: string;
+      region: string;
+      job_uri: string;
+      undeployed_captain_files: string[];
+      brief: StudioBrief;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/brief/run-sprint`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  getStudioSprintStatus: (projectId: string) =>
+    apiFetch<StudioSprintStatus>(`/api/projects/${encodeURIComponent(projectId)}/brief/sprint-status`),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

@@ -712,6 +712,7 @@ class BrainFeedbackEvent(BaseModel):
 # =============================================================================
 
 DagNodeId = Literal[
+    "studio_pm",
     "catalog_manager",
     "sync_audio",
     "base_take",

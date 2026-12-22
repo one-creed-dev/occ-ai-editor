@@ -20,6 +20,7 @@ import {
   MessageSquare,
   Play,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Send,
   ShieldCheck,
@@ -42,6 +43,7 @@ import {
   ProvingGroundResponse,
   ShotLineageRun,
   StudioBrief,
+  StudioSprintStatus,
   StudioStandupReport,
 } from "@/lib/api";
 import { DagEvidenceTab } from "@/components/DagEvidenceTab";
@@ -142,6 +144,9 @@ export function PipelineRoom({
   const [rawBriefInput, setRawBriefInput] = useState("");
   const [draftingBrief, setDraftingBrief] = useState(false);
   const [savingBrief, setSavingBrief] = useState(false);
+  const [dispatchingSprint, setDispatchingSprint] = useState(false);
+  const [sprintStatus, setSprintStatus] = useState<StudioSprintStatus | null>(null);
+  const [sprintBanner, setSprintBanner] = useState<string | null>(null);
   const [editingBrief, setEditingBrief] = useState(false);
   const [briefDraft, setBriefDraft] = useState<Partial<StudioBrief>>({});
   const [departments, setDepartments] = useState<DepartmentProfile[]>([]);
@@ -172,17 +177,19 @@ export function PipelineRoom({
     setLoading(true);
     setError(null);
     try {
-      const [linRes, studioRes, pgRes, brRes] = await Promise.all([
+      const [linRes, studioRes, pgRes, brRes, spRes] = await Promise.all([
         api.getLineage(pid),
         api.getStudioDepartments(),
         api.getStudioProvingGround().catch(() => null),
         api.getActiveBrief(pid).catch(() => ({ brief: null })),
+        api.getStudioSprintStatus(pid).catch(() => null),
       ]);
       setData(linRes);
       setConstitution(studioRes.constitution || []);
       setStandup(studioRes.standup || null);
       setProvingGround(pgRes);
       setActiveBrief(brRes?.brief || null);
+      setSprintStatus(spRes);
       if (brRes?.brief) {
         setBriefDraft(brRes.brief);
       }
@@ -204,6 +211,22 @@ export function PipelineRoom({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (sprintStatus?.state !== "running") return;
+    const timer = setInterval(async () => {
+      try {
+        const st = await api.getStudioSprintStatus(pid);
+        setSprintStatus(st);
+        if (st.state === "succeeded" || st.state === "failed") {
+          void load();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [sprintStatus?.state, pid, load]);
 
   const updateLocalProfile = (updated: DepartmentProfile) => {
     setDepartments((prev) => prev.map((d) => (d.node_id === updated.node_id ? updated : d)));
@@ -246,6 +269,36 @@ export function PipelineRoom({
       setError(err instanceof Error ? err.message : "Failed to save brief");
     } finally {
       setSavingBrief(false);
+    }
+  };
+
+  const handleRunSprint = async () => {
+    if (!activeBrief) return;
+    setDispatchingSprint(true);
+    setSprintBanner(null);
+    setError(null);
+    try {
+      const res = await api.runStudioSprint(pid, { max_critic_passes: 2, max_previz_passes: 3 });
+      setActiveBrief(res.brief);
+      setBriefDraft(res.brief);
+      setSprintStatus({
+        has_execution: true,
+        execution_name: res.execution_name,
+        region: res.region,
+        state: "running",
+        dispatched_at: res.brief.last_dispatched_at,
+        undeployed_captain_files: res.undeployed_captain_files,
+      });
+      setSprintBanner(
+        `Sprint launched on Cloud Run NVIDIA L4 GPU (${res.execution_name || res.region}, 0% laptop load).` +
+          (res.undeployed_captain_files?.length
+            ? ` Note: ${res.undeployed_captain_files.length} freshly edited Captain file(s) are local-only until deployed to Cloud Run.`
+            : "")
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to launch Cloud GPU Sprint");
+    } finally {
+      setDispatchingSprint(false);
     }
   };
 
@@ -532,11 +585,110 @@ export function PipelineRoom({
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
                   >
                     {savingBrief ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
-                    {activeBrief.status === "approved" ? "Approved & Locked" : "Approve Brief for Captains"}
+                    {activeBrief.status === "approved" || activeBrief.status === "dispatched"
+                      ? "Approved & Locked"
+                      : "Approve Brief for Captains"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      dispatchingSprint ||
+                      sprintStatus?.state === "running" ||
+                      (activeBrief.status !== "approved" && activeBrief.status !== "dispatched")
+                    }
+                    onClick={() => void handleRunSprint()}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-1 text-[11px] font-bold transition disabled:opacity-45 ${
+                      activeBrief.status === "approved" || activeBrief.status === "dispatched"
+                        ? "border-emerald-400 bg-emerald-500 text-zinc-950 hover:bg-emerald-400 shadow-[0_0_14px_rgba(16,185,129,0.35)]"
+                        : "border-zinc-700 bg-zinc-900 text-zinc-500"
+                    }`}
+                  >
+                    {dispatchingSprint || sprintStatus?.state === "running" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Rocket className="h-3.5 w-3.5" />
+                    )}
+                    {dispatchingSprint
+                      ? "Launching..."
+                      : sprintStatus?.state === "running"
+                      ? `Sprint Running (${sprintStatus.execution_name})`
+                      : "Run Sprint (Cloud GPU)"}
                   </button>
                 </div>
               )}
             </div>
+
+            {/* 1 -> 2 -> 3 STUDIO LAUNCH ORDER STRIP */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-950/70 px-3 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2 text-zinc-400">
+                <span className="font-bold uppercase tracking-wider text-zinc-300">Studio Launch Order:</span>
+                <button
+                  type="button"
+                  onClick={() => void handleStandup()}
+                  disabled={runningStandup}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <span className="font-mono text-[10px] text-emerald-400">1.</span>
+                  {runningStandup ? "Running Standup..." : "Run Standup"}
+                </button>
+                <ArrowRight className="h-3 w-3 text-zinc-600" />
+                <button
+                  type="button"
+                  onClick={() => void handleExecuteAll()}
+                  disabled={executingAll || totalApprovedAcrossStudio === 0}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold transition disabled:opacity-45 ${
+                    totalApprovedAcrossStudio > 0
+                      ? "border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-500"
+                  }`}
+                >
+                  <span className="font-mono text-[10px]">2.</span>
+                  {executingAll
+                    ? "Executing..."
+                    : totalApprovedAcrossStudio > 0
+                    ? `Execute Approved (${totalApprovedAcrossStudio})`
+                    : "Execute Approved (0 · Skip)"}
+                </button>
+                <ArrowRight className="h-3 w-3 text-zinc-600" />
+                <button
+                  type="button"
+                  disabled={
+                    dispatchingSprint ||
+                    sprintStatus?.state === "running" ||
+                    !activeBrief ||
+                    (activeBrief.status !== "approved" && activeBrief.status !== "dispatched")
+                  }
+                  onClick={() => void handleRunSprint()}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-45"
+                >
+                  <span className="font-mono text-[10px] text-emerald-300">3.</span>
+                  {sprintStatus?.state === "running" ? "Sprint Running..." : "Run Sprint (Cloud GPU)"}
+                </button>
+              </div>
+              {sprintStatus?.has_execution && (
+                <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-bold uppercase ${
+                      sprintStatus.state === "running"
+                        ? "border-sky-400/50 bg-sky-500/15 text-sky-200"
+                        : sprintStatus.state === "succeeded"
+                        ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                        : sprintStatus.state === "failed"
+                        ? "border-rose-400/50 bg-rose-500/15 text-rose-200"
+                        : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                    }`}
+                  >
+                    {sprintStatus.state}
+                  </span>
+                  <span className="text-zinc-400">{sprintStatus.execution_name}</span>
+                </div>
+              )}
+            </div>
+            {sprintBanner && (
+              <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                {sprintBanner}
+              </div>
+            )}
 
             {/* Raw Director Direction -> Studio PM Draft Bar (Voice + Text) */}
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">

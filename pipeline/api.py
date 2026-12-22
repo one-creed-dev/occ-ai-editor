@@ -2392,9 +2392,10 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         data["macro_dag_layers"] = [
             {
                 "layer_id": "sources",
-                "title": "Inputs · Audio & Footage",
+                "title": "Inputs · Brief, Audio & Footage",
                 "dbt_kind": "source",
                 "nodes": [
+                    {"id": "studio_pm", "label": "Studio PM & Brief Captain", "role": "Translates Director intent into clean zero-embellishment briefs & flags brief friction"},
                     {"id": "sync_audio", "label": "Song Intel & Sync Captain", "role": "Beats, tempo grids, lyric timing & musical phrasing intel"},
                     {"id": "catalog_manager", "label": "Footage Catalog Captain", "role": "Raw 4K GCS clips, deduplicated takes & objective B-roll tags"},
                 ],
@@ -2499,6 +2500,39 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         merged["project_id"] = project_id
         brief = save_studio_brief(StudioBrief.model_validate(merged), cfg, orch.storage)
         return {"brief": brief.model_dump(mode="json")}
+
+    @app.post("/api/projects/{project_id}/brief/run-sprint")
+    def run_studio_sprint_cloud(project_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Step 3 (Final GO Button): Dispatch the APPROVED Studio Brief to Cloud Run NVIDIA L4 GPU."""
+        from core.studio_pm import dispatch_studio_sprint_cloud
+
+        orch = get_orch()
+        payload = body or {}
+        try:
+            return dispatch_studio_sprint_cloud(
+                project_id=project_id,
+                settings=cfg,
+                storage=orch.storage,
+                max_critic_passes=int(payload.get("max_critic_passes") or 2),
+                max_previz_passes=int(payload.get("max_previz_passes") or 3),
+                min_splice_score=float(payload.get("min_splice_score") or 4.5),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/brief/sprint-status")
+    def get_studio_sprint_run_status(project_id: str) -> dict[str, Any]:
+        """Poll live Cloud Run NVIDIA L4 GPU Sprint status for the active brief."""
+        from core.studio_pm import get_studio_sprint_status
+
+        orch = get_orch()
+        return get_studio_sprint_status(
+            project_id=project_id,
+            settings=cfg,
+            storage=orch.storage,
+        )
 
     @app.get("/api/studio/proving-ground")
     def get_studio_proving_ground() -> dict[str, Any]:

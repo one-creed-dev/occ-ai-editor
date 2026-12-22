@@ -168,10 +168,25 @@ class StudioStandupReport(BaseModel):
 # STRICTLY SEPARATED, ZERO-OVERLAP DEPARTMENT ROSTER (NO TWO CAPTAINS SHARE A FILE OR LANE!)
 STUDIO_CAPTAIN_ROSTER: list[dict[str, Any]] = [
     {
+        "node_id": "studio_pm",
+        "captain_title": "Studio PM & Brief Captain",
+        "layer_id": "sources",
+        "layer_title": "Inputs · Brief, Audio & Footage",
+        "is_critic": False,
+        "dept_dirs": ["core/studio_pm.py"],
+        "mission": (
+            "Own the translation layer between Director Alex and the production crew: distill raw spoken/typed direction "
+            "into crystal-clear, zero-embellishment Shot Briefs and Blind Critic rubrics, refine briefs cleanly from Alex's "
+            "feedback, track how accurately Alex's intent lands with downstream Captains, and speak up honestly whenever a "
+            "poor, vague, or under-referenced brief made a shot hard for the crew."
+        ),
+        "out_of_scope": "Do NOT edit video, build 3D worlds, write Blender/VFX shaders, grade color, or invent dramatic VFX/cloudscapes the Director didn't ask for.",
+    },
+    {
         "node_id": "sync_audio",
         "captain_title": "Song Intel & Sync Captain",
         "layer_id": "sources",
-        "layer_title": "Inputs · Audio & Footage",
+        "layer_title": "Inputs · Brief, Audio & Footage",
         "is_critic": False,
         "dept_dirs": ["nodes/sync_audio"],
         "mission": "Master audio analysis, BPM/beat grids, accurate lyric word alignment, and musical phrasing/drama maps for downstream Captains.",
@@ -181,7 +196,7 @@ STUDIO_CAPTAIN_ROSTER: list[dict[str, Any]] = [
         "node_id": "catalog_manager",
         "captain_title": "Footage Catalog Captain",
         "layer_id": "sources",
-        "layer_title": "Inputs · Audio & Footage",
+        "layer_title": "Inputs · Brief, Audio & Footage",
         "is_critic": False,
         "dept_dirs": ["nodes/catalog_manager"],
         "mission": "Own the Main Studio Footage Catalog (deduplicating and objectively tagging reusable raw 4K footage & B-roll across projects), kept strictly separate from per-project intermediate/3D assets.",

@@ -300,15 +300,74 @@ def audit_single_department(
     return prof
 
 
+def _infer_standup_targets(from_node: str, text: str, all_nodes: list[str]) -> list[str]:
+    """Infer which peer Captain(s) should receive a Director-referred Standup proposal."""
+    low = text.lower()
+    keyword_map: dict[str, tuple[str, ...]] = {
+        "studio_pm": ("brief", "rubric", "direction", "ambiguit", "clarity", "reference", "pm "),
+        "captions": ("caption", "subtitle", "lyric", "typography", "title card", "font", "ass "),
+        "color_grade": ("color", "colour", "grade", "lut", "exposure", "di ", "luminance", "black floor"),
+        "3d_set_world": ("3d", "blender", "sky", "cloud", "camera rig", "vdb", "world"),
+        "vfx_foundry": ("vfx", "split-screen", "split screen", "matte grid", "shatter", "skull"),
+        "set_matte": ("matte", "rotoscope", "alpha", "mask", "foreground", "birefnet"),
+        "creative_edit": ("edit", "timeline", "b-roll", "broll", "cut", "transition", "otio"),
+        "base_take": ("base take", "lip-sync", "lipsync", "performance take", "sync"),
+        "sync_audio": ("audio", "beat", "whisper", "demucs", "bpm", "snare"),
+        "catalog_manager": ("catalog", "ingest", "footage", "proxy"),
+        "final_composite": ("layer", "pipeline", "critic", "composite", "qc", "order"),
+    }
+    targets: list[str] = []
+    for nid, kws in keyword_map.items():
+        if nid == from_node or nid not in all_nodes:
+            continue
+        if any(k in low for k in kws):
+            targets.append(nid)
+    if not targets:
+        fallback = "final_composite" if from_node != "final_composite" else "creative_edit"
+        if fallback in all_nodes:
+            targets.append(fallback)
+    return targets[:3]
+
+
 def run_captains_standup(
     *,
     settings: OCCSettings,
     storage: StorageBackend,
     gemini: GeminiRouter,
 ) -> StudioStandupReport:
-    """Lane A: Automated Captain <-> Captain Standup resolving peer technical handoff requests into Contracts."""
+    """Lane A: Automated Captain <-> Captain Standup resolving peer technical handoff requests
+    AND any Director-pushed-back proposals referred to Standup into Contracts.
+    """
     store = DepartmentProfileStore(settings, storage)
     profiles = {p.node_id: p for p in store.load_all()}
+    all_nodes = list(profiles.keys())
+
+    # 0. Promote any Director-pushed-back feedback item referred to Standup ("propose in standup / ask the boys")
+    referred_map: dict[str, tuple[str, str]] = {}  # handoff_id -> (from_node, item_id)
+    standup_triggers = ("standup", "stand-up", "stand up", "boys", "team", "captains", "peers", "propose")
+    for prof in profiles.values():
+        existing_hids = {r.handoff_id for r in prof.peer_handoffs_sent}
+        for it in prof.director_feedback:
+            if it.status != "pushed_back":
+                continue
+            dnote = (it.director_note or "").strip()
+            if not dnote or not any(tok in dnote.lower() for tok in standup_triggers):
+                continue
+            targets = _infer_standup_targets(prof.node_id, f"{it.text} {dnote}", all_nodes)
+            for tgt in targets:
+                hid = _short_id("su_ref", f"{prof.node_id}:{tgt}:{it.item_id}")
+                referred_map[hid] = (prof.node_id, it.item_id)
+                if hid not in existing_hids:
+                    prof.peer_handoffs_sent.append(
+                        PeerHandoffRequest(
+                            handoff_id=hid,
+                            from_node=prof.node_id,
+                            to_node=tgt,
+                            request=f"[Director referred to Standup: '{dnote}'] Proposal from {prof.captain_title}: {it.text}",
+                            status="pending",
+                        )
+                    )
+                    existing_hids.add(hid)
 
     # Gather all peer handoff requests grouped by target Captain
     incoming_by_target: dict[str, list[PeerHandoffRequest]] = {}
@@ -370,13 +429,26 @@ def run_captains_standup(
             for ur in fut.result():
                 resolved_map[ur.handoff_id] = ur
 
-    # Write agreed contracts back onto both sender and receiver profiles
+    # Write agreed contracts back onto both sender and receiver profiles + record Standup verdict on referred push-backs
+    verdicts_by_item: dict[tuple[str, str], list[str]] = {}
+    for hid, (src_node, item_id) in referred_map.items():
+        ur = resolved_map.get(hid)
+        if ur is not None:
+            tgt_title = profiles[ur.to_node].captain_title if ur.to_node in profiles else ur.to_node
+            verdicts_by_item.setdefault((src_node, item_id), []).append(
+                f"{tgt_title} [{ur.status.upper()}]: {ur.agreed_contract}"
+            )
+
     for prof in profiles.values():
         prof.peer_handoffs_sent = [resolved_map.get(r.handoff_id, r) for r in prof.peer_handoffs_sent]
         contracts = [
             ur for ur in resolved_map.values() if ur.to_node == prof.node_id or ur.from_node == prof.node_id
         ]
         prof.peer_handoff_contracts = contracts
+        for it in prof.director_feedback:
+            vlist = verdicts_by_item.get((prof.node_id, it.item_id))
+            if vlist:
+                it.resolution_summary = "Resolved in Captains' Standup -> " + " | ".join(vlist)
         store.save(prof)
 
     final_list = list(resolved_map.values())
@@ -550,9 +622,24 @@ def execute_captain_work_orders(
     ]
     owned_dirs_str = ", ".join(str(d.relative_to(REPO_ROOT)) for d in owned_dirs) or "(edits to existing owned files only)"
 
+    active_brief_ctx = ""
+    try:
+        from core.studio_pm import load_active_studio_brief
+
+        live_brief = load_active_studio_brief("little_history_reel_3", settings, storage)
+        if live_brief is not None and live_brief.status in ("approved", "dispatched"):
+            active_brief_ctx = (
+                "ACTIVE DIRECTOR-APPROVED STUDIO BRIEF (TAKES ABSOLUTE PRECEDENCE OVER ANY OLDER WORK ORDER WORDING "
+                "THAT CONFLICTS WITH IT — NEVER hardcode heavy clouds, storms, or effects forbidden in DO NOT DO!):\n"
+                f"{live_brief.format_for_captains()}\n\n"
+            )
+    except Exception:
+        pass
+
     prompt = (
         f"You are the **{prof.captain_title}** (`{node_id}`) executing your Director-APPROVED Work Orders.\n"
         f"{format_constitution_for_prompt()}\n\n"
+        f"{active_brief_ctx}"
         f"APPROVED WORK ORDERS TO IMPLEMENT NOW:\n{wo_txt}\n\n"
         f"AGREED PEER HANDOFF CONTRACTS TO HONOR:\n{contracts_txt}\n\n"
         f"YOUR EXCLUSIVELY OWNED FILES (surgical {{file, find, replace}} edits):\n"
@@ -774,7 +861,7 @@ def refresh_post_run_debriefs(
     """Automatically refresh participating Captains' Pipeline cards immediately after a Cloud Run production pass,
     so the Director NEVER sees frozen/stale briefings or misleading Pre-Viz self-scores!
     """
-    nodes = participating_nodes or ["3d_set_world", "vfx_foundry", "color_grade", "captions", "final_composite"]
+    nodes = participating_nodes or ["studio_pm", "3d_set_world", "vfx_foundry", "color_grade", "captions", "final_composite"]
     traj = run_summary.get("score_trajectory") or []
     best_att = run_summary.get("best_attempt")
     final_sc = run_summary.get("final_score")
@@ -793,7 +880,8 @@ def refresh_post_run_debriefs(
         f"- Official Blind Critic verdict on P{best_att}: {best_verdict}\n"
         f"- Incoming vs Frame-0 tonal stats: incoming={run_summary.get('incoming_stats')} vs f0={run_summary.get('outro_frame0_stats')}\n"
         "STRICT RULE: Report THIS real run truthfully. NEVER cite an internal Pre-Viz self-score (like 8/10) as if it were the real shot score — "
-        f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Tell the Director honestly what worked, what still fell short, and what you need next."
+        f"the real Blind Critic score for `{shot_id}` is {final_sc}/10. Tell the Director honestly what worked, what still fell short, and what you need next. "
+        "FOR `studio_pm` SPECIFICALLY: Diagnose brutally honestly whether any failure/struggle in this run came from a POOR, AMBIGUOUS, OVER-EMBELLISHED, or UNDER-REFERENCED BRIEF vs pure technical execution — and tell Director Alex directly in your debrief & clarity feedback whenever a brief gap made the Captains' job harder!"
     )
     live_summary = _build_live_studio_summary(project_id, settings, storage, extra_context=event_txt)
     entries = [r for r in STUDIO_CAPTAIN_ROSTER if r["node_id"] in set(nodes)]

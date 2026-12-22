@@ -341,6 +341,17 @@ def run_captains_standup(
     store = DepartmentProfileStore(settings, storage)
     profiles = {p.node_id: p for p in store.load_all()}
     all_nodes = list(profiles.keys())
+    from core.studio_activity import record_studio_activity
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Captains' Standup",
+        message="Gathering peer handoffs and Director-referred Standup proposals across all Captains...",
+        status="running",
+        node_id="studio_pm",
+        reset_events=True,
+    )
 
     # 0. Promote any Director-pushed-back feedback item referred to Standup ("propose in standup / ask the boys")
     referred_map: dict[str, tuple[str, str]] = {}  # handoff_id -> (from_node, item_id)
@@ -466,6 +477,14 @@ def run_captains_standup(
         handoffs=final_list,
     )
     store.save_standup(report)
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Standup Complete",
+        message=f"Captains' Standup finished: {agreed_n}/{len(final_list)} peer handoffs agreed ({blocked_n} blocked).",
+        status="succeeded",
+        node_id="studio_pm",
+    )
     print(f"  [CAPTAINS STANDUP DONE] {agreed_n}/{len(final_list)} peer handoffs agreed, {blocked_n} blocked.", flush=True)
     return report
 
@@ -582,6 +601,17 @@ def execute_captain_work_orders(
     approved = [it for it in prof.director_feedback if it.status == "approved"]
     if not approved:
         return {"node_id": node_id, "executed": 0, "summary": "No approved work orders queued.", "profile": prof.model_dump(mode="json")}
+
+    from core.studio_activity import record_studio_activity
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Executing Work Orders",
+        message=f"{prof.captain_title} · Reviewing {len(approved)} approved work order(s) & active Studio Brief...",
+        status="running",
+        node_id=node_id,
+    )
 
     # Collect strictly owned editable files for this Captain (never core/node_captain.py or another Captain's files!)
     owned_files: list[Path] = []
@@ -734,6 +764,18 @@ def execute_captain_work_orders(
             prof.principles_and_learnings = (prof.principles_and_learnings + [s_txt])[-12:]
 
     store.save(prof)
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Executing Work Orders",
+        message=(
+            f"{prof.captain_title} · Completed {completed_n} work order(s)"
+            + (f" — edited {', '.join(Path(x.replace('NEW:', '')).name for x in applied_edits)}" if applied_edits else "")
+            + "."
+        ),
+        status="running",
+        node_id=node_id,
+    )
     return {
         "node_id": node_id,
         "captain_title": prof.captain_title,
@@ -759,6 +801,18 @@ def execute_all_approved_work_orders(
     ]
     if not targets:
         return {"total_executed": 0, "captains_run": 0, "results": []}
+
+    from core.studio_activity import record_studio_activity
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Executing Work Orders",
+        message=f"Starting approved work orders for {len(targets)} Captain(s): {', '.join(targets)}...",
+        status="running",
+        node_id=targets[0],
+        reset_events=True,
+    )
 
     results: list[dict[str, Any]] = []
     errors: dict[str, str] = {}
@@ -787,8 +841,21 @@ def execute_all_approved_work_orders(
                 errors[nid] = str(exc)
                 print(f"  [WORK ORDERS ERROR] {nid}: {exc}", flush=True)
 
+    total_exec = sum(int(r.get("executed", 0)) for r in results)
+    all_ed = [e for r in results for e in (r.get("applied_edits") or [])]
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Work Orders Complete",
+        message=(
+            f"Finished {total_exec} work order(s) across {len(results)} Captain(s)"
+            + (f" — updated {', '.join(Path(x.replace('NEW:', '')).name for x in all_ed)} (will auto-deploy on Run Sprint)." if all_ed else ".")
+        ),
+        status="succeeded" if not errors else "failed",
+        node_id="",
+    )
     return {
-        "total_executed": sum(int(r.get("executed", 0)) for r in results),
+        "total_executed": total_exec,
         "captains_run": len(results),
         "errors": errors,
         "results": results,

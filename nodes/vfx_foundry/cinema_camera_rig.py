@@ -53,12 +53,12 @@ w, h = int(cfg["width"]), int(cfg["height"])
 n_frames = int(cfg["n_frames"])
 fps = float(cfg["fps"])
 tilt_start_s = float(cfg.get("tilt_start_s", 0.08))
-tilt_dur_s = float(cfg.get("tilt_dur_s", 1.55))
+tilt_dur_s = float(cfg.get("tilt_dur_s", 1.45))
 pitch_target_deg = float(cfg.get("pitch_target_deg", 46.0))
-drift_pitch_deg = float(cfg.get("drift_pitch_deg", 5.0))
-cloud_drift_speed = float(cfg.get("cloud_drift_speed", 0.16))
+drift_pitch_deg = float(cfg.get("drift_pitch_deg", 2.0))
+cloud_drift_speed = float(cfg.get("cloud_drift_speed", 0.02))
 sky_gain = float(cfg.get("sky_gain", 0.52))
-cloud_mist_strength = float(cfg.get("cloud_mist_strength", 0.24))
+cloud_mist_strength = float(cfg.get("cloud_mist_strength", 0.02))
 shutter_blur = float(cfg.get("shutter_blur", 0.48))
 tex_pedestal = float(cfg.get("tex_pedestal", 0.08))
 samples = int(cfg.get("samples", 48))
@@ -134,6 +134,21 @@ scene.render.motion_blur_shutter = shutter_blur
 scene.render.image_settings.file_format = "PNG"
 scene.render.image_settings.color_depth = "16"
 scene.render.image_settings.color_mode = "RGBA"
+
+exr_out_dir = cfg.get("exr_out_dir")
+if exr_out_dir:
+    scene.use_nodes = True
+    tree = scene.node_tree
+    tree.nodes.clear()
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    comp = tree.nodes.new("CompositorNodeComposite")
+    tree.links.new(rl.outputs["Image"], comp.inputs["Image"])
+    fo = tree.nodes.new("CompositorNodeOutputFile")
+    fo.base_path = exr_out_dir
+    fo.file_slots[0].path = "frame_"
+    fo.format.file_format = "OPEN_EXR"
+    fo.format.color_depth = "32"
+    tree.links.new(rl.outputs["Image"], fo.inputs[0])
 
 # Standard 1:1 view transform so raw 4K footage passes through UNGRADED into Layer 3 Colorist Captain!
 scene.view_settings.view_transform = "Standard"
@@ -485,12 +500,12 @@ def render_blender_3d_sky_tilt(
     sky_plate_path: Path,
     output_mp4: Path,
     tilt_start_s: float = 0.08,
-    tilt_dur_s: float = 1.55,
+    tilt_dur_s: float = 1.45,
     pitch_target_deg: float = 46.0,
-    drift_pitch_deg: float = 5.0,
-    cloud_drift_speed: float = 0.16,
+    drift_pitch_deg: float = 2.0,
+    cloud_drift_speed: float = 0.02,
     sky_gain: float = 0.52,
-    cloud_mist_strength: float = 0.24,
+    cloud_mist_strength: float = 0.02,
     shutter_blur: float = 0.48,
     samples: int = 48,
     use_3d_moon: bool = True,
@@ -548,7 +563,7 @@ def render_blender_3d_sky_tilt(
         # Write 1-indexed image sequence so Blender Cycles native SEQUENCE texture plays at full GPU speed!
         max_tex_f = min(n_frames, max(2, int(round((tilt_start_s + tilt_dur_s + 1.0) * fps))))
         for i in range(max_tex_f):
-            cv2.imwrite(str(plate_dir / f"plate_{i + 1:04d}.png"), raw_frames[i])
+            cv2.imwrite(str(plate_dir / f"plate_{i + 1:04d}.png"), (raw_frames[i].astype(np.uint16) * 257))
 
         # If sky_plate_path is a video (.mp4/.mov/.webm), extract to a clean cyclic JPEG sequence once (<0.5s)
         # so Cycles streams it directly in GPU VRAM with ZERO H.264 CPU seek stalls and 100% seamless looping!
@@ -600,6 +615,7 @@ def render_blender_3d_sky_tilt(
             "render_engine": render_engine,
             "preview_frames": preview_frames,
             "vdb_cloud_path": str(vdb_cloud_path) if vdb_cloud_path else None,
+            "exr_out_dir": str(exr_out_dir) if exr_out_dir else None,
         }
         res = subprocess.run(
             [blender_bin, "--background", "--python", str(script_p), "--", json.dumps(cfg)],
@@ -627,8 +643,6 @@ def render_blender_3d_sky_tilt(
         tmp_vid = output_mp4.with_name(f"{output_mp4.stem}_3dsky_noaud.mp4")
         if exr_out_dir:
             exr_out_dir.mkdir(parents=True, exist_ok=True)
-            for exr_file in out_dir.glob("frame_*.png"):
-                shutil.copy2(exr_file, exr_out_dir / exr_file.name)
 
         enc = subprocess.run(
             [
@@ -705,6 +719,8 @@ scene.render.use_motion_blur = True
 scene.render.motion_blur_shutter = shutter_blur
 scene.view_settings.view_transform = "Standard"
 scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_depth = "16"
+scene.render.image_settings.color_mode = "RGBA"
 
 world = bpy.data.worlds.new("VoidOrbit")
 scene.world = world
@@ -819,8 +835,8 @@ def render_blender_3d_void_orbit(
         db.mkdir()
         out_dir.mkdir()
         for i in range(n_frames):
-            cv2.imwrite(str(da / f"f_{i:04d}.png"), fa[min(i, len(fa) - 1)])
-            cv2.imwrite(str(db / f"f_{i:04d}.png"), fb[min(i, len(fb) - 1)])
+            cv2.imwrite(str(da / f"f_{i:04d}.png"), (fa[min(i, len(fa) - 1)].astype(np.uint16) * 257))
+            cv2.imwrite(str(db / f"f_{i:04d}.png"), (fb[min(i, len(fb) - 1)].astype(np.uint16) * 257))
         sp = td_p / "orbit.py"
         sp.write_text(_blender_3d_void_orbit_script(), encoding="utf-8")
         cfg = {

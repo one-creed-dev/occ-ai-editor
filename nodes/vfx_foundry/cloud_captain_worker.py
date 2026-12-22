@@ -27,6 +27,7 @@ from core.gemini_client import GeminiRouter
 from core.layer_pipeline import _read_video_frames, run_strict_4stage_shot_pipeline
 from core.node_captain import build_film_context_pack, measure_frame_tonal_stats
 from core.storage import build_storage
+from core.studio_activity import record_studio_activity
 from nodes.creative_edit.showdown import build_clean_native_occ_timeline
 from nodes.creative_edit.timeline import TimelineService
 from nodes.vfx_foundry.world_captain_3d import run_3d_world_captain_layer2
@@ -96,6 +97,14 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     work.mkdir(parents=True, exist_ok=True)
 
     print(f"[Cloud GPU Captain Worker] Starting {shot_id} ({win_start:.3f}s-{win_end:.3f}s) max_critic_passes={max_critic_passes}", flush=True)
+    record_studio_activity(
+        settings=s,
+        storage=st,
+        phase="Layer 1 · Raw Plate & Beat Prep",
+        message=f"Extracting untouched 4K plate ({shot_label}) & musical beat grid on NVIDIA L4 GPU...",
+        status="running",
+        node_id="creative_edit",
+    )
 
     tl = TimelineService(s, st).load_timeline(project_id)
     tl_native = build_clean_native_occ_timeline(tl)
@@ -153,6 +162,14 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     def stg2_cloud_world_captain(raw_frames, fps, vp):
         outer_attempt = int(vp.get("outer_attempt", 1))
         l5_fb = str(vp.get("l5_critic_feedback") or "")
+        record_studio_activity(
+            settings=s,
+            storage=st,
+            phase=f"Layer 2 · 3D World Captain (Pass {outer_attempt}/{max_critic_passes})",
+            message=f"3D World Captain planning Blender Cycles rig, running Pre-Viz + HD GPU render (Pass {outer_attempt}/{max_critic_passes})...",
+            status="running",
+            node_id="3d_set_world",
+        )
         frames_out, wc_metrics, wc_hist, _ = run_3d_world_captain_layer2(
             raw_input_mp4=s1_raw_mp4,
             available_sky_plates=sky_plates,
@@ -293,6 +310,14 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
     st.put_json(summary, s.bucket_proxies, result_key)
 
     # Auto-refresh participating Captains' Pipeline cards with THIS real run's Blind Critic score & verdict!
+    record_studio_activity(
+        settings=s,
+        storage=st,
+        phase="Post-Run · Captain & PM Debriefs",
+        message=f"Syncing Studio L2 contenders (best P{run.best_attempt}: {run.final_score}/10) & refreshing all Captain + Studio PM cards...",
+        status="running",
+        node_id="studio_pm",
+    )
     try:
         from core.department_audit import refresh_post_run_debriefs
 
@@ -306,6 +331,17 @@ def run_cloud_captain_job(job_uri: str) -> dict[str, Any]:
         )
     except Exception as deb_exc:
         print(f"[Cloud GPU Captain Worker] Post-run debrief refresh warning: {deb_exc}", flush=True)
+    record_studio_activity(
+        settings=s,
+        storage=st,
+        phase="Sprint Complete",
+        message=(
+            f"Finished in {summary['elapsed_s']}s · Blind Critic best P{run.best_attempt} ({run.final_score}/10) "
+            + ("— promoted to L1 Master & Studio L2!" if new_master_uri else "— synced to Studio L2 contenders (L1 Master protected).")
+        ),
+        status="succeeded",
+        node_id="",
+    )
     print(
         f"[Cloud GPU Captain Worker DONE in {summary['elapsed_s']}s] "
         f"trajectory={run.score_trajectory} best=P{run.best_attempt} ({run.final_score}/10) "

@@ -43,6 +43,7 @@ import {
   ProvingGroundResponse,
   ShotLineageRun,
   StudioBrief,
+  StudioLiveActivity,
   StudioSprintStatus,
   StudioStandupReport,
 } from "@/lib/api";
@@ -145,7 +146,9 @@ export function PipelineRoom({
   const [draftingBrief, setDraftingBrief] = useState(false);
   const [savingBrief, setSavingBrief] = useState(false);
   const [dispatchingSprint, setDispatchingSprint] = useState(false);
+  const [sprintQueued, setSprintQueued] = useState(false);
   const [sprintStatus, setSprintStatus] = useState<StudioSprintStatus | null>(null);
+  const [liveActivity, setLiveActivity] = useState<StudioLiveActivity | null>(null);
   const [sprintBanner, setSprintBanner] = useState<string | null>(null);
   const [editingBrief, setEditingBrief] = useState(false);
   const [briefDraft, setBriefDraft] = useState<Partial<StudioBrief>>({});
@@ -190,6 +193,9 @@ export function PipelineRoom({
       setProvingGround(pgRes);
       setActiveBrief(brRes?.brief || null);
       setSprintStatus(spRes);
+      if (spRes?.activity) {
+        setLiveActivity(spRes.activity);
+      }
       if (brRes?.brief) {
         setBriefDraft(brRes.brief);
       }
@@ -213,20 +219,41 @@ export function PipelineRoom({
   }, [load]);
 
   useEffect(() => {
-    if (sprintStatus?.state !== "running") return;
-    const timer = setInterval(async () => {
+    const busy =
+      sprintStatus?.state === "running" ||
+      liveActivity?.status === "running" ||
+      executingAll ||
+      executingOrders ||
+      runningStandup;
+    if (!busy) return;
+    const pollFast = async () => {
+      try {
+        const act = await api.getStudioLiveActivity();
+        setLiveActivity(act);
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    const pollSprint = async () => {
       try {
         const st = await api.getStudioSprintStatus(pid);
         setSprintStatus(st);
+        if (st.activity) setLiveActivity(st.activity);
         if (st.state === "succeeded" || st.state === "failed") {
           void load();
         }
       } catch {
         // ignore transient poll errors
       }
-    }, 20000);
-    return () => clearInterval(timer);
-  }, [sprintStatus?.state, pid, load]);
+    };
+    void pollFast();
+    const tFast = setInterval(pollFast, 3500);
+    const tSprint = setInterval(pollSprint, 15000);
+    return () => {
+      clearInterval(tFast);
+      clearInterval(tSprint);
+    };
+  }, [sprintStatus?.state, liveActivity?.status, executingAll, executingOrders, runningStandup, pid, load]);
 
   const updateLocalProfile = (updated: DepartmentProfile) => {
     setDepartments((prev) => prev.map((d) => (d.node_id === updated.node_id ? updated : d)));
@@ -272,9 +299,10 @@ export function PipelineRoom({
     }
   };
 
-  const handleRunSprint = async () => {
+  const handleRunSprint = useCallback(async () => {
     if (!activeBrief) return;
     setDispatchingSprint(true);
+    setSprintQueued(false);
     setSprintBanner(null);
     setError(null);
     try {
@@ -283,24 +311,33 @@ export function PipelineRoom({
       setBriefDraft(res.brief);
       setSprintStatus({
         has_execution: true,
-        execution_name: res.execution_name,
+        execution_name: res.execution_name || (res.auto_deploying ? "auto-deploying" : ""),
         region: res.region,
         state: "running",
         dispatched_at: res.brief.last_dispatched_at,
         undeployed_captain_files: res.undeployed_captain_files,
       });
       setSprintBanner(
-        `Sprint launched on Cloud Run NVIDIA L4 GPU (${res.execution_name || res.region}, 0% laptop load).` +
-          (res.undeployed_captain_files?.length
-            ? ` Note: ${res.undeployed_captain_files.length} freshly edited Captain file(s) are local-only until deployed to Cloud Run.`
-            : "")
+        res.auto_deploying
+          ? `Auto-deploying ${res.undeployed_captain_files.length} upgraded Captain file(s) to Cloud Run NVIDIA L4 GPU (~75s), then launching your Sprint automatically!`
+          : `Sprint launched on Cloud Run NVIDIA L4 GPU (${res.execution_name || res.region}, 0% laptop load).`
       );
+      const act = await api.getStudioLiveActivity().catch(() => null);
+      if (act) setLiveActivity(act);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to launch Cloud GPU Sprint");
     } finally {
       setDispatchingSprint(false);
     }
-  };
+  }, [activeBrief, pid]);
+
+  // If the Director queued Sprint while Standup or Execute Approved was running, fire it automatically when done!
+  useEffect(() => {
+    if (!sprintQueued) return;
+    if (executingAll || executingOrders || runningStandup || dispatchingSprint) return;
+    if (!activeBrief || (activeBrief.status !== "approved" && activeBrief.status !== "dispatched")) return;
+    void handleRunSprint();
+  }, [sprintQueued, executingAll, executingOrders, runningStandup, dispatchingSprint, activeBrief, handleRunSprint]);
 
   const handleAudit = async (nodeId?: string) => {
     setAuditingNode(nodeId || "__all__");
@@ -596,9 +633,17 @@ export function PipelineRoom({
                       sprintStatus?.state === "running" ||
                       (activeBrief.status !== "approved" && activeBrief.status !== "dispatched")
                     }
-                    onClick={() => void handleRunSprint()}
+                    onClick={() => {
+                      if (executingAll || executingOrders || runningStandup) {
+                        setSprintQueued((q) => !q);
+                      } else {
+                        void handleRunSprint();
+                      }
+                    }}
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-1 text-[11px] font-bold transition disabled:opacity-45 ${
-                      activeBrief.status === "approved" || activeBrief.status === "dispatched"
+                      sprintQueued
+                        ? "border-amber-400 bg-amber-400 text-zinc-950 hover:bg-amber-300 shadow-[0_0_14px_rgba(251,191,36,0.35)]"
+                        : activeBrief.status === "approved" || activeBrief.status === "dispatched"
                         ? "border-emerald-400 bg-emerald-500 text-zinc-950 hover:bg-emerald-400 shadow-[0_0_14px_rgba(16,185,129,0.35)]"
                         : "border-zinc-700 bg-zinc-900 text-zinc-500"
                     }`}
@@ -610,8 +655,12 @@ export function PipelineRoom({
                     )}
                     {dispatchingSprint
                       ? "Launching..."
+                      : sprintQueued
+                      ? "Sprint Queued (Auto-Run Next)"
                       : sprintStatus?.state === "running"
-                      ? `Sprint Running (${sprintStatus.execution_name})`
+                      ? `Sprint Running (${sprintStatus.execution_name || "Cloud GPU"})`
+                      : executingAll || executingOrders || runningStandup
+                      ? "Queue Sprint (Auto-Run Next)"
                       : "Run Sprint (Cloud GPU)"}
                   </button>
                 </div>
@@ -687,6 +736,48 @@ export function PipelineRoom({
             {sprintBanner && (
               <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
                 {sprintBanner}
+              </div>
+            )}
+
+            {/* LIVE STUDIO ACTIVITY FEED (PHASE-BY-PHASE PROGRESS INSTEAD OF BLIND SPINNERS!) */}
+            {liveActivity && (liveActivity.status !== "idle" || (liveActivity.events && liveActivity.events.length > 0)) && (
+              <div className="rounded-lg border border-sky-500/30 bg-zinc-950/90 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                    {liveActivity.status === "running" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    ) : liveActivity.status === "succeeded" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                    )}
+                    <span>Live Studio Feed · {liveActivity.active_phase}</span>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
+                    {liveActivity.active_node_id && (
+                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                        Active: {liveActivity.active_node_id}
+                      </span>
+                    )}
+                    {liveActivity.execution_name && <span>{liveActivity.execution_name}</span>}
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-100 leading-snug">{liveActivity.active_detail}</p>
+                {liveActivity.events && liveActivity.events.length > 1 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1 border-t border-zinc-800/80 pt-2">
+                    {[...liveActivity.events].reverse().slice(0, 10).map((ev, idx) => (
+                      <div key={idx} className="flex items-start gap-2 text-[11px] leading-snug">
+                        <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                          {ev.ts ? new Date(ev.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""}
+                        </span>
+                        <span className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0 text-[10px] font-semibold text-sky-300">
+                          {ev.phase}
+                        </span>
+                        <span className="text-zinc-300">{ev.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -972,6 +1063,8 @@ export function PipelineRoom({
                       {layer.nodes.map((node) => {
                         const prof = deptById.get(node.id);
                         const isSelected = selectedDept?.node_id === node.id;
+                        const isLiveActive =
+                          liveActivity?.status === "running" && liveActivity.active_node_id === node.id;
                         const needsUpgradeCount = (prof?.tools_and_capabilities || []).filter(
                           (t) => t.status === "needs_upgrade"
                         ).length;
@@ -991,7 +1084,9 @@ export function PipelineRoom({
                               setExecBanner(null);
                             }}
                             className={`w-full rounded-lg border p-2.5 text-left transition group ${
-                              isSelected
+                              isLiveActive
+                                ? "border-sky-400 bg-sky-500/15 shadow-[0_0_12px_rgba(56,189,248,0.3)]"
+                                : isSelected
                                 ? "border-amber-400 bg-amber-400/10 shadow-[0_0_0_1px_rgba(251,191,36,0.28)]"
                                 : "border-zinc-800/90 bg-zinc-950/85 hover:border-zinc-600"
                             }`}

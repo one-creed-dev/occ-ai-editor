@@ -2524,7 +2524,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     @app.get("/api/projects/{project_id}/brief/sprint-status")
     def get_studio_sprint_run_status(project_id: str) -> dict[str, Any]:
-        """Poll live Cloud Run NVIDIA L4 GPU Sprint status for the active brief."""
+        """Poll live Cloud Run NVIDIA L4 GPU Sprint status + live phase-by-phase activity milestones."""
         from core.studio_pm import get_studio_sprint_status
 
         orch = get_orch()
@@ -2533,6 +2533,14 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
             settings=cfg,
             storage=orch.storage,
         )
+
+    @app.get("/api/studio/live-activity")
+    def get_studio_live_activity() -> dict[str, Any]:
+        """Return live milestone activity feed across Standup, Work Order execution, Auto-Deploy, and Cloud GPU Sprint."""
+        from core.studio_activity import load_studio_activity
+
+        orch = get_orch()
+        return load_studio_activity(cfg, orch.storage)
 
     @app.get("/api/studio/proving-ground")
     def get_studio_proving_ground() -> dict[str, Any]:

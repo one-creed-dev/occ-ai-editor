@@ -510,6 +510,16 @@ def run_strict_4stage_shot_pipeline(
 
         # LAYER 3: REAL Thinking Colorist Captain (with Film-Wide + Neighbor Context) or shot-locked DI!
         t3 = time.time()
+        from core.studio_activity import record_studio_activity
+
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase=f"Layer 3 · Color DI Captain (Pass {attempt}/{max_critic_passes})",
+            message=f"Color DI Captain grading {label} & matching Frame-0 neighbor exposure...",
+            status="running",
+            node_id="color_grade",
+        )
         if use_thinking_colorist_l3 and film_context is not None:
             from core.colorist_captain_l3 import run_thinking_colorist_captain_layer3
 
@@ -535,6 +545,14 @@ def run_strict_4stage_shot_pipeline(
 
         # LAYER 4: Unified Single-Pass Captions ONLY (strictly separated from Layer 5 Critic!)
         t4 = time.time()
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase=f"Layer 4 · Captions Captain (Pass {attempt}/{max_critic_passes})",
+            message=f"Captions Captain burning single-pass editorial typography on Pass {attempt}...",
+            status="running",
+            node_id="captions",
+        )
         s4_mp4 = work_dir / f"stage4_final_p{attempt}.mp4"
         apply_timeline_titles_to_video(
             timeline=timeline,
@@ -553,6 +571,14 @@ def run_strict_4stage_shot_pipeline(
         # When `film_context` is supplied, builds a 6-panel IN-CONTEXT strip [INCOMING | 4x SHOT | OUTGOING]
         # so Layer 5 NEVER critiques an isolated clip blind to its neighbors!
         t5 = time.time()
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase=f"Layer 5 · Blind Critic (Pass {attempt}/{max_critic_passes})",
+            message=f"In-Context Blind Critic watching full Pass {attempt} video & grading against your Approved Brief...",
+            status="running",
+            node_id="final_composite",
+        )
         crit_sheet = work_dir / f"stage4_crit_sheet_p{attempt}.jpg"
         if film_context is not None and getattr(film_context, "incoming_frame_rgb", None) is not None:
             from core.node_captain import build_in_context_comparison_strip
@@ -637,6 +663,14 @@ def run_strict_4stage_shot_pipeline(
         )
         sc = round(float(crit.score), 1)
         score_trajectory.append(sc)
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase=f"Layer 5 · Blind Critic Verdict (Pass {attempt}/{max_critic_passes})",
+            message=f"Pass {attempt} scored {sc}/10 — {(crit.summary or '')[:160]}",
+            status="running",
+            node_id="final_composite",
+        )
         prev_best = best_score
         # Classify which upstream layer owns any critique defect so Layer 5 routes accurately!
         txt_l5 = f"{crit.summary} {' '.join(crit.defects_found or [])} {crit.tech_post_mortem}".lower()

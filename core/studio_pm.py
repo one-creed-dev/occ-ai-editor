@@ -11,10 +11,12 @@ Eliminates hidden JSON briefs and 'Chinese whispers' embellishment forever:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +26,7 @@ from pydantic import BaseModel, Field
 from core.config import OCCSettings
 from core.gemini_client import GeminiRouter
 from core.storage import StorageBackend
+from core.studio_activity import load_studio_activity, record_studio_activity
 
 BriefStatus = Literal["draft", "approved", "dispatched"]
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +34,10 @@ GCP_ACCOUNT = os.environ.get("OCC_GCP_ACCOUNT", "96apowell@gmail.com")
 GCP_PROJECT = os.environ.get("OCC_GCP_PROJECT", "occ-ai-517417")
 GPU_JOB_NAME = os.environ.get("OCC_GPU_JOB_NAME", "occ-ai-gpu-worker")
 GPU_JOB_REGION = os.environ.get("OCC_GPU_JOB_REGION", "europe-west4")
+GPU_IMAGE_URI = "europe-west2-docker.pkg.dev/occ-ai-517417/occ-containers/occ-ai-gpu-worker:latest"
+GPU_DEPLOY_STATE_KEY = "studio/gpu_image_deploy_state.json"
+_SPRINT_LAUNCH_LOCK = threading.Lock()
+_SPRINT_LAUNCH_ACTIVE = False
 
 
 # Known shot configurations so the Studio PM can dispatch any approved brief cleanly to Cloud Run L4 GPU
@@ -253,27 +260,243 @@ def draft_studio_brief_with_pm(
     return saved
 
 
-def _list_undeployed_captain_files() -> list[str]:
-    """Return any modified local Captain/core Python files not yet committed/deployed to Cloud Run."""
+def _compute_captain_code_fingerprint() -> tuple[str, list[str]]:
+    """Compute a deterministic hash of all Python files shipped into the Cloud Run GPU worker image."""
+    h = hashlib.sha256()
+    files: list[str] = []
+    for sub in ("core", "nodes", "pipeline"):
+        base = REPO_ROOT / sub
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            rel = str(p.relative_to(REPO_ROOT))
+            files.append(rel)
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()[:16], files
+
+
+def _list_undeployed_captain_files(settings: OCCSettings | None = None, storage: StorageBackend | None = None) -> list[str]:
+    """Return local Captain/core files edited since the last Cloud Run GPU image deploy (or git dirty)."""
+    dirty: list[str] = []
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain", "nodes/", "core/"],
+            ["git", "status", "--porcelain", "nodes/", "core/", "pipeline/"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-        if proc.returncode != 0:
-            return []
-        out: list[str] = []
-        for line in proc.stdout.splitlines():
-            p = line[3:].strip()
-            if p.endswith(".py"):
-                out.append(p)
-        return out
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                p = line[3:].strip()
+                if p.endswith(".py"):
+                    dirty.append(p)
     except Exception:
-        return []
+        pass
+    if settings is not None and storage is not None:
+        cur_hash, _ = _compute_captain_code_fingerprint()
+        if storage.exists(settings.bucket_proxies, GPU_DEPLOY_STATE_KEY):
+            try:
+                st_doc = storage.get_json(settings.bucket_proxies, GPU_DEPLOY_STATE_KEY)
+                if str(st_doc.get("code_hash") or "") == cur_hash:
+                    return []
+                if not dirty:
+                    return ["(code updated since last GPU image build)"]
+            except Exception:
+                pass
+        else:
+            return dirty or ["(initial GPU image sync)"]
+    return dirty
+
+
+def _run_sprint_deploy_and_execute_bg(
+    *,
+    project_id: str,
+    job_uri: str,
+    need_deploy: bool,
+    changed_files: list[str],
+    code_hash: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+) -> None:
+    """Background worker: auto-build/update Cloud Run GPU container if Captain code changed, then launch Sprint."""
+    global _SPRINT_LAUNCH_ACTIVE
+    try:
+        if need_deploy:
+            f_note = ", ".join(Path(x).name for x in changed_files[:4]) or "latest Captain edits"
+            record_studio_activity(
+                settings=settings,
+                storage=storage,
+                phase="Auto-Deploy · Cloud Build",
+                message=f"Packaging Captain upgrades ({f_note}) into Cloud Run NVIDIA L4 GPU image (~75s cached)...",
+                status="running",
+                node_id="studio_pm",
+            )
+            cb = subprocess.run(
+                [
+                    "gcloud",
+                    "builds",
+                    "submit",
+                    "--config=cloudrun/cloudbuild.gpu.yaml",
+                    f"--account={GCP_ACCOUNT}",
+                    f"--project={GCP_PROJECT}",
+                    ".",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False,
+            )
+            if cb.returncode != 0:
+                err_tail = (cb.stderr or cb.stdout or "Cloud Build failed").strip()[-300:]
+                record_studio_activity(
+                    settings=settings,
+                    storage=storage,
+                    phase="Auto-Deploy Failed",
+                    message=f"Cloud Build failed before sprint launch: {err_tail}",
+                    status="failed",
+                    level="error",
+                )
+                return
+
+            record_studio_activity(
+                settings=settings,
+                storage=storage,
+                phase="Auto-Deploy · Updating GPU Worker",
+                message="Cloud Build succeeded! Updating Cloud Run NVIDIA L4 GPU job to the fresh Captain image...",
+                status="running",
+                node_id="studio_pm",
+            )
+            upd = subprocess.run(
+                [
+                    "gcloud",
+                    "run",
+                    "jobs",
+                    "update",
+                    GPU_JOB_NAME,
+                    f"--image={GPU_IMAGE_URI}",
+                    f"--region={GPU_JOB_REGION}",
+                    f"--account={GCP_ACCOUNT}",
+                    f"--project={GCP_PROJECT}",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if upd.returncode != 0:
+                err_tail = (upd.stderr or upd.stdout or "Cloud Run job update failed").strip()[-300:]
+                record_studio_activity(
+                    settings=settings,
+                    storage=storage,
+                    phase="Auto-Deploy Failed",
+                    message=f"Cloud Run job update failed: {err_tail}",
+                    status="failed",
+                    level="error",
+                )
+                return
+
+            storage.put_json(
+                {
+                    "code_hash": code_hash,
+                    "deployed_at": datetime.now(timezone.utc).isoformat(),
+                    "image": GPU_IMAGE_URI,
+                    "changed_files": changed_files,
+                },
+                settings.bucket_proxies,
+                GPU_DEPLOY_STATE_KEY,
+            )
+            record_studio_activity(
+                settings=settings,
+                storage=storage,
+                phase="Auto-Deploy Complete",
+                message="Cloud Run NVIDIA L4 GPU worker updated with latest Captain code!",
+                status="running",
+                node_id="studio_pm",
+            )
+
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase="Launching Cloud GPU Sprint",
+            message="Dispatching approved brief to NVIDIA L4 GPU (0% local laptop load)...",
+            status="running",
+            node_id="studio_pm",
+        )
+        cmd = [
+            "gcloud",
+            "run",
+            "jobs",
+            "execute",
+            GPU_JOB_NAME,
+            f"--region={GPU_JOB_REGION}",
+            f"--account={GCP_ACCOUNT}",
+            f"--project={GCP_PROJECT}",
+            "--async",
+            f"--update-env-vars=OCC_CAPTAIN_JOB_URI={job_uri}",
+            "--format=json",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "Dispatch failed").strip()[-300:]
+            record_studio_activity(
+                settings=settings,
+                storage=storage,
+                phase="Sprint Dispatch Failed",
+                message=f"Cloud Run GPU sprint dispatch failed: {err_tail}",
+                status="failed",
+                level="error",
+            )
+            return
+
+        exec_name = ""
+        try:
+            meta = json.loads(proc.stdout or "{}")
+            exec_name = str(meta.get("metadata", {}).get("name") or "")
+        except Exception:
+            pass
+        if not exec_name:
+            m = re.search(rf"({re.escape(GPU_JOB_NAME)}-[a-z0-9]+)", proc.stdout + " " + proc.stderr)
+            if m:
+                exec_name = m.group(1)
+
+        brief = load_active_studio_brief(project_id, settings, storage)
+        if brief is not None:
+            brief.status = "dispatched"
+            brief.last_execution_name = exec_name
+            brief.last_dispatched_at = datetime.now(timezone.utc).isoformat()
+            brief.last_job_uri = job_uri
+            save_studio_brief(brief, settings, storage)
+
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase="Cloud GPU Booting",
+            message=f"Execution {exec_name} live on NVIDIA L4 GPU ({GPU_JOB_REGION}) — booting Blender & 5-Layer Captains...",
+            status="running",
+            node_id="3d_set_world",
+            execution_name=exec_name,
+        )
+    except Exception as exc:
+        record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase="Sprint Error",
+            message=f"Unexpected sprint launcher error: {exc}",
+            status="failed",
+            level="error",
+        )
+    finally:
+        with _SPRINT_LAUNCH_LOCK:
+            _SPRINT_LAUNCH_ACTIVE = False
 
 
 def dispatch_studio_sprint_cloud(
@@ -285,7 +508,10 @@ def dispatch_studio_sprint_cloud(
     max_previz_passes: int = 3,
     min_splice_score: float = 4.5,
 ) -> dict[str, Any]:
-    """Dispatch the active APPROVED Studio Brief to Cloud Run NVIDIA L4 GPU (`0%` local laptop CPU/GPU)."""
+    """Dispatch the active APPROVED Studio Brief to Cloud Run NVIDIA L4 GPU (`0%` local laptop CPU/GPU).
+    AUTOMATICALLY builds & deploys upgraded Captain code to Cloud Run first if any files changed!
+    """
+    global _SPRINT_LAUNCH_ACTIVE
     brief = load_active_studio_brief(project_id, settings, storage)
     if brief is None:
         raise ValueError(f"No active Studio Brief found for project '{project_id}'. Draft and approve a brief first.")
@@ -295,6 +521,11 @@ def dispatch_studio_sprint_cloud(
     preset = SHOT_SPRINT_PRESETS.get(brief.shot_id)
     if preset is None:
         raise ValueError(f"Shot '{brief.shot_id}' does not yet have a Cloud Sprint shot preset configured.")
+
+    with _SPRINT_LAUNCH_LOCK:
+        if _SPRINT_LAUNCH_ACTIVE:
+            raise ValueError("A Sprint deploy/launch is already in progress — watch the Live Studio Activity feed!")
+        _SPRINT_LAUNCH_ACTIVE = True
 
     ts = int(datetime.now(timezone.utc).timestamp())
     job_key = f"jobs/sprint_{project_id}_{brief.shot_id}_{ts}.json"
@@ -325,46 +556,53 @@ def dispatch_studio_sprint_cloud(
     }
     storage.put_json(job_spec, settings.bucket_proxies, job_key)
 
-    undeployed = _list_undeployed_captain_files()
-
-    cmd = [
-        "gcloud",
-        "run",
-        "jobs",
-        "execute",
-        GPU_JOB_NAME,
-        f"--region={GPU_JOB_REGION}",
-        f"--account={GCP_ACCOUNT}",
-        f"--project={GCP_PROJECT}",
-        "--async",
-        f"--update-env-vars=OCC_CAPTAIN_JOB_URI={job_uri}",
-        "--format=json",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Cloud Run GPU sprint dispatch failed: {proc.stderr.strip() or proc.stdout.strip()}")
-
-    exec_name = ""
-    try:
-        meta = json.loads(proc.stdout or "{}")
-        exec_name = str(meta.get("metadata", {}).get("name") or "")
-    except Exception:
-        pass
-    if not exec_name:
-        m = re.search(rf"({re.escape(GPU_JOB_NAME)}-[a-z0-9]+)", proc.stdout + " " + proc.stderr)
-        if m:
-            exec_name = m.group(1)
+    code_hash, _ = _compute_captain_code_fingerprint()
+    undeployed = _list_undeployed_captain_files(settings, storage)
+    need_deploy = len(undeployed) > 0
 
     now_iso = datetime.now(timezone.utc).isoformat()
     brief.status = "dispatched"
-    brief.last_execution_name = exec_name
     brief.last_dispatched_at = now_iso
     brief.last_job_uri = job_uri
+    if need_deploy:
+        brief.last_execution_name = ""
     save_studio_brief(brief, settings, storage)
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase="Auto-Deploy · Starting" if need_deploy else "Launching Cloud GPU Sprint",
+        message=(
+            f"Detected {len(undeployed)} updated Captain file(s) — auto-deploying to Cloud Run GPU before launching Sprint..."
+            if need_deploy
+            else "Captain code already synced on Cloud Run — launching NVIDIA L4 GPU Sprint now..."
+        ),
+        status="running",
+        node_id="studio_pm",
+        execution_name="",
+        reset_events=True,
+    )
+
+    t = threading.Thread(
+        target=_run_sprint_deploy_and_execute_bg,
+        kwargs={
+            "project_id": project_id,
+            "job_uri": job_uri,
+            "need_deploy": need_deploy,
+            "changed_files": undeployed,
+            "code_hash": code_hash,
+            "settings": settings,
+            "storage": storage,
+        },
+        daemon=True,
+        name=f"occ_sprint_{ts}",
+    )
+    t.start()
 
     return {
         "dispatched": True,
-        "execution_name": exec_name,
+        "auto_deploying": need_deploy,
+        "execution_name": "",
         "region": GPU_JOB_REGION,
         "job_uri": job_uri,
         "undeployed_captain_files": undeployed,
@@ -378,12 +616,37 @@ def get_studio_sprint_status(
     settings: OCCSettings,
     storage: StorageBackend,
 ) -> dict[str, Any]:
-    """Check the live Cloud Run L4 GPU execution status of the latest dispatched Sprint."""
+    """Check BOTH the live Studio Activity Feed (auto-deploy + in-container layer milestones) AND Cloud Run GPU status."""
+    activity = load_studio_activity(settings, storage)
     brief = load_active_studio_brief(project_id, settings, storage)
-    if brief is None or not brief.last_execution_name:
-        return {"has_execution": False, "state": "idle", "execution_name": ""}
+    undeployed = _list_undeployed_captain_files(settings, storage)
 
-    exec_name = brief.last_execution_name
+    # If background auto-deploy/launch thread is active, report running immediately!
+    if _SPRINT_LAUNCH_ACTIVE:
+        return {
+            "has_execution": True,
+            "execution_name": str(activity.get("execution_name") or "auto-deploying"),
+            "region": GPU_JOB_REGION,
+            "state": "running",
+            "started_at": activity.get("started_at") or "",
+            "message": activity.get("active_detail") or "Auto-deploying Captain upgrades to Cloud GPU...",
+            "dispatched_at": brief.last_dispatched_at if brief else "",
+            "undeployed_captain_files": undeployed,
+            "activity": activity,
+        }
+
+    exec_name = (brief.last_execution_name if brief else "") or str(activity.get("execution_name") or "")
+    if not exec_name:
+        act_state = str(activity.get("status") or "idle")
+        return {
+            "has_execution": act_state in ("running", "failed"),
+            "state": act_state if act_state in ("running", "failed", "succeeded") else "idle",
+            "execution_name": "",
+            "message": activity.get("active_detail") or "",
+            "undeployed_captain_files": undeployed,
+            "activity": activity,
+        }
+
     cmd = [
         "gcloud",
         "run",
@@ -403,13 +666,15 @@ def get_studio_sprint_status(
             "execution_name": exec_name,
             "state": "unknown",
             "message": proc.stderr.strip()[:200],
-            "dispatched_at": brief.last_dispatched_at,
+            "dispatched_at": brief.last_dispatched_at if brief else "",
+            "undeployed_captain_files": undeployed,
+            "activity": activity,
         }
 
     try:
         d = json.loads(proc.stdout or "{}")
     except Exception:
-        return {"has_execution": True, "execution_name": exec_name, "state": "unknown"}
+        return {"has_execution": True, "execution_name": exec_name, "state": "unknown", "activity": activity}
 
     st_obj = d.get("status") or {}
     conds = st_obj.get("conditions") or []
@@ -428,17 +693,30 @@ def get_studio_sprint_status(
     elif int(st_obj.get("failedCount") or 0) > 0:
         state = "failed"
 
+    # Keep activity status in sync if Cloud Run finished/failed/cancelled externally
+    if state in ("succeeded", "failed") and activity.get("status") == "running" and activity.get("execution_name") == exec_name:
+        activity = record_studio_activity(
+            settings=settings,
+            storage=storage,
+            phase="Sprint Complete" if state == "succeeded" else "Sprint Stopped",
+            message=message or f"Cloud Run execution {exec_name} {state}.",
+            status=state,
+            execution_name=exec_name,
+            level="info" if state == "succeeded" else "warn",
+        ) or activity
+
     return {
         "has_execution": True,
         "execution_name": exec_name,
         "region": GPU_JOB_REGION,
         "state": state,
-        "started_at": st_obj.get("startTime") or brief.last_dispatched_at,
+        "started_at": st_obj.get("startTime") or (brief.last_dispatched_at if brief else ""),
         "completed_at": st_obj.get("completionTime") or "",
         "running_count": int(st_obj.get("runningCount") or 0),
         "succeeded_count": int(st_obj.get("succeededCount") or 0),
         "failed_count": int(st_obj.get("failedCount") or 0),
-        "message": message,
-        "dispatched_at": brief.last_dispatched_at,
-        "undeployed_captain_files": _list_undeployed_captain_files(),
+        "message": activity.get("active_detail") or message,
+        "dispatched_at": brief.last_dispatched_at if brief else "",
+        "undeployed_captain_files": undeployed,
+        "activity": activity,
     }

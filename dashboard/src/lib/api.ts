@@ -845,6 +845,25 @@ export interface StudioBrief {
   updated_at: string;
 }
 
+export interface StudioActivityEvent {
+  ts: string;
+  phase: string;
+  node_id: string;
+  message: string;
+  level: string;
+}
+
+export interface StudioLiveActivity {
+  status: "idle" | "running" | "succeeded" | "failed";
+  active_phase: string;
+  active_detail: string;
+  active_node_id: string;
+  execution_name: string;
+  started_at: string;
+  updated_at: string;
+  events: StudioActivityEvent[];
+}
+
 export interface StudioSprintStatus {
   has_execution: boolean;
   execution_name: string;
@@ -858,6 +877,7 @@ export interface StudioSprintStatus {
   message?: string;
   dispatched_at?: string;
   undeployed_captain_files?: string[];
+  activity?: StudioLiveActivity;
 }
 
 export interface ProvingGroundTestItem {
@@ -1734,6 +1754,7 @@ export const api = {
   ) =>
     apiFetch<{
       dispatched: boolean;
+      auto_deploying?: boolean;
       execution_name: string;
       region: string;
       job_uri: string;
@@ -1745,6 +1766,8 @@ export const api = {
     }),
   getStudioSprintStatus: (projectId: string) =>
     apiFetch<StudioSprintStatus>(`/api/projects/${encodeURIComponent(projectId)}/brief/sprint-status`),
+  getStudioLiveActivity: () =>
+    apiFetch<StudioLiveActivity>("/api/studio/live-activity"),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

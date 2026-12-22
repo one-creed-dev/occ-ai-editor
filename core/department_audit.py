@@ -1203,6 +1203,28 @@ def calibrate_blind_critic_from_director(
                     it.updated_at = now_iso
         dept_store.save(pm_prof)
 
+    # Also send an automatic "All Clear — Stand Down" to the rest of the crew when Director calibrates >= 6.0!
+    if d_score >= 6.0:
+        for prof in dept_store.load_all():
+            if prof.node_id in ("final_composite", "studio_pm"):
+                continue
+            changed = False
+            if prof.last_run_debrief and prof.last_run_debrief.run_status == "friction" and shot_id in (prof.last_run_debrief.how_we_got_here or ""):
+                prof.last_run_debrief.run_status = "clean"
+                prof.last_run_debrief.how_we_got_here = (
+                    f"[{shot_id}] All clear from Director Alex (calibrated to {d_score:.1f}/10 — above the 6.0 move-on bar). Standing by."
+                )
+                prof.last_run_debrief.updated_at = now_iso
+                changed = True
+            for it in prof.director_feedback:
+                if it.status == "open" and shot_id in it.text:
+                    it.status = "parked"
+                    it.resolution_summary = f"Cleared automatically after Director signed off {shot_id} at {d_score:.1f}/10."
+                    it.updated_at = now_iso
+                    changed = True
+            if changed:
+                dept_store.save(prof)
+
     return {
         "calibrated": True,
         "shot_id": shot_id,

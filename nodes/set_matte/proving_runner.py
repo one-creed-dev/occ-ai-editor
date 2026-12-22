@@ -37,9 +37,9 @@ def run_proving_challenge(*, challenge: dict, work_dir: Path, workshop_assets: d
 
     # Load pre-trained BiRefNet
     try:
-        model = AutoModelForImageSegmentation.from_pretrained('ZhengPeng7/BiRefNet', trust_remote_code=True).eval().to(device)
+        model = AutoModelForImageSegmentation.from_pretrained('ZhengPeng7/BiRefNet', trust_remote_code=True).to(device).float().eval()
     except Exception:
-        model = torchvision.models.segmentation.deeplabv3_resnet101(weights='DEFAULT').eval().to(device)
+        model = torchvision.models.segmentation.deeplabv3_resnet101(weights='DEFAULT').to(device).float().eval()
 
     # Normalize for ImageNet
     mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)

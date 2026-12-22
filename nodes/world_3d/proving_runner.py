@@ -113,6 +113,7 @@ Requirements:
 - Require top-level execution (no uncalled functions).
 - In Blender 4.3 `Principled BSDF` uses `'Coat Weight'` (NOT `'Clearcoat'`).
 - For OpenVDB use `bpy.ops.object.volume_import(filepath=...)`, normalize `vol.scale` to ~14m based on `vol.dimensions` and center at `(0,0,0)` with `ShaderNodeVolumePrincipled` (`Density=3.0`, `Anisotropy=0.55`) lit by a `SUN` lamp and camera aimed directly at `(0,0,0)`!
+- Crisp cinematography defaults: for dark night voids use pure `(0.0, 0.0, 0.0, 1.0)` world background Strength `0.0`; for brick walls keep roughness high (`0.75-0.92`, matte weathered brick using the `roughness` & `normal` maps!) and moody low-key night exposure; for volumetric clouds/smoke use strong directional rim/backlight (`SUN` energy `4.0-8.0` angled from behind/above + `Anisotropy 0.65`) so ridges/tendrils glow dramatically against pure obsidian black!
 - Save the final rendered image to the path provided in sys.argv[-1].
 - Use the following assets if relevant:
   VDBs: {json.dumps(vdbs, indent=2)}
@@ -236,6 +237,71 @@ Output ONLY valid JSON in this exact format: {{"script": "<complete Blender 4.3.
                 res, duration = run_blender(script_content)
         except Exception:
             pass
+
+    if gemini and res.returncode == 0 and out_img.exists() and not _is_image_black_or_broken(out_img):
+        import shutil
+        for critique_pass in range(2):
+            critique_prompt = f"""You are a ruthless Hollywood DP evaluating a 3D render.
+Brief: {brief}
+Pass Criteria: {challenge.get('pass_criteria', 'Must look photorealistic and match the brief.')}
+
+Here is the current Blender script:
+```python
+{script_content}
+```
+
+Score the attached render 0-10 based on lighting, texturing, and composition.
+If the score is < 8.0, provide an improved Blender 4.3.2 script to fix the issues.
+Output ONLY valid JSON in this exact format: {{"self_score": 8.5, "critique": "<your critique>", "script": "<improved Blender 4.3.2 script if self_score < 8.0, else empty>"}}
+"""
+            try:
+                if hasattr(gemini, "generate_with_media"):
+                    resp = gemini.generate_with_media(prompt=critique_prompt, media_paths=[out_img], tier='pro')
+                elif hasattr(gemini, "generate_content"):
+                    resp = gemini.generate_content(critique_prompt)
+                else:
+                    break
+                
+                raw_str = ""
+                if isinstance(resp, dict):
+                    raw_str = resp.get("text", "") or json.dumps(resp)
+                else:
+                    raw_str = str(resp).strip()
+                
+                import re
+                json_str = raw_str
+                match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', raw_str, re.DOTALL)
+                if match:
+                    json_str = match.group(1)
+                else:
+                    match = re.search(r'(\{.*\})', raw_str, re.DOTALL)
+                    if match:
+                        json_str = match.group(1)
+                
+                data = json.loads(json_str)
+                self_score = float(data.get("self_score", 10.0))
+                captain_notes += f" | Critique {critique_pass+1}: {data.get('critique', '')} (Score: {self_score})"
+                
+                if self_score < 8.0:
+                    improved_script = data.get("script") or data.get("code") or data.get("python") or ""
+                    if improved_script and "import bpy" in improved_script:
+                        backup_img = work_dir / f"proof_backup_{critique_pass}.png"
+                        shutil.copy2(out_img, backup_img)
+                        
+                        new_res, new_duration = run_blender(improved_script)
+                        if new_res.returncode == 0 and out_img.exists() and not _is_image_black_or_broken(out_img):
+                            script_content = improved_script
+                            res = new_res
+                            duration = new_duration
+                        else:
+                            shutil.copy2(backup_img, out_img)
+                            captain_notes += " | Improved script failed, reverted to previous render."
+                            break
+                else:
+                    break
+            except Exception as e:
+                captain_notes += f" | Critique failed: {e}"
+                break
 
     metrics = {
         "render_time_s": duration,

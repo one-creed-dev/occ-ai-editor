@@ -923,7 +923,8 @@ export interface TrainingSessionItem {
   selected_clip_uris: string[];
   catalog_gap_note: string;
   attempts: TrainingPracticeAttemptItem[];
-  status: "planning" | "rendering" | "review" | "graduated";
+  status: "planning" | "rendering" | "review" | "graduated" | "parked_for_upgrade";
+  pipeline_sync_receipts?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -1904,8 +1905,13 @@ export const api = {
     sessionId: string,
     payload: { attempt_num?: number; taste_note?: string; category?: string }
   ) =>
-    apiFetch<{ graduated: boolean; effect: MasteredEffectItem; state: TrainingRoomStateResponse }>(
+    apiFetch<{ graduated: boolean; effect: MasteredEffectItem; pipeline_sync_receipts?: string[]; state: TrainingRoomStateResponse }>(
       `/api/training/sessions/${encodeURIComponent(sessionId)}/graduate`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  parkTrainingGap: (sessionId: string, payload: { director_feedback: string }) =>
+    apiFetch<{ parked: boolean; diagnosis: string; pipeline_sync_receipts: string[]; state: TrainingRoomStateResponse }>(
+      `/api/training/sessions/${encodeURIComponent(sessionId)}/park-gap`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
   getStudioProvingGround: () =>

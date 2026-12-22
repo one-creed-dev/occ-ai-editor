@@ -90,6 +90,7 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
   const [iterateFeedback, setIterateFeedback] = useState("");
   const [tasteNote, setTasteNote] = useState("");
   const [graduating, setGraduating] = useState(false);
+  const [parkingGap, setParkingGap] = useState(false);
 
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -306,12 +307,33 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
       setState(res.state);
       setTasteNote("");
       setBanner(
-        `Graduated '${res.effect.name}' into your Permanent Mastered Effects Catalog! VFX Foundry can now pull it off the shelf on future videos.`
+        `Graduated '${res.effect.name}' into your Permanent Mastered Effects Catalog! VFX Foundry & Studio PM can now pull it off the shelf on future videos.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Graduation failed");
     } finally {
       setGraduating(false);
+    }
+  };
+
+  const handleParkGap = async () => {
+    if (!activeSession) return;
+    setParkingGap(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const fb = (iterateFeedback.trim() || tasteNote.trim() || "Not good enough yet — queue upgrades for Round 2.");
+      const res = await api.parkTrainingGap(activeSession.session_id, { director_feedback: fb });
+      setState(res.state);
+      setIterateFeedback("");
+      setTasteNote("");
+      setBanner(
+        `Parked '${activeSession.effect_name}' for Round 2 & synced ${res.pipeline_sync_receipts.length} upgrade/learning item(s) straight to Pipeline (${res.diagnosis}). Ready for the next effect!`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not log gap");
+    } finally {
+      setParkingGap(false);
     }
   };
 
@@ -426,11 +448,15 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                     <option value="none">No Cookies (Public Only)</option>
                   </select>
                 </label>
+                <VoiceMicButton
+                  disabled={ingesting}
+                  onTranscript={(spoken) => setUrlNote((p) => (p ? `${p} ${spoken}` : spoken))}
+                />
                 <input
                   type="text"
                   value={urlNote}
                   onChange={(e) => setUrlNote(e.target.value)}
-                  placeholder="Optional note (e.g. 'focus on the transitions')..."
+                  placeholder="Optional spoken/typed note (e.g. 'focus on the transitions')..."
                   className="flex-1 min-w-[200px] rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500"
                 />
                 <button
@@ -797,11 +823,11 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
             </div>
           )}
 
-          {/* VOICE FEEDBACK TO ITERATE + GRADUATE TO MASTERED CATALOG */}
+          {/* VOICE FEEDBACK TO ITERATE + GRADUATE OR LOG GAP & MOVE ON */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
-            <div className="lg:col-span-8 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+            <div className="lg:col-span-7 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
               <VoiceMicButton
-                disabled={practiceLoading}
+                disabled={practiceLoading || parkingGap}
                 onTranscript={(spoken) => {
                   const full = iterateFeedback.trim() ? `${iterateFeedback.trim()} ${spoken}` : spoken;
                   setIterateFeedback(full);
@@ -828,25 +854,57 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
               </button>
             </div>
 
-            <div className="lg:col-span-4 flex flex-col gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.05] p-3">
-              <input
-                type="text"
-                value={tasteNote}
-                onChange={(e) => setTasteNote(e.target.value)}
-                placeholder="Optional taste rule ('keep glow subtle')..."
-                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500"
-              />
-              <button
-                type="button"
-                disabled={graduating || !latestAttempt?.output_video_url}
-                onClick={() => void handleGraduate()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-400 disabled:opacity-45 transition"
-              >
-                {graduating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Award className="h-3.5 w-3.5" />}
-                Graduate to Mastered Catalog
-              </button>
+            <div className="lg:col-span-5 flex flex-col gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.05] p-3">
+              <div className="flex items-center gap-1.5">
+                <VoiceMicButton
+                  disabled={graduating || parkingGap}
+                  onTranscript={(spoken) => setTasteNote((p) => (p ? `${p} ${spoken}` : spoken))}
+                />
+                <input
+                  type="text"
+                  value={tasteNote}
+                  onChange={(e) => setTasteNote(e.target.value)}
+                  placeholder="Speak/type taste rule or why to park for Round 2..."
+                  className="flex-1 min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={graduating || !latestAttempt?.output_video_url}
+                  onClick={() => void handleGraduate()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-400 disabled:opacity-45 transition"
+                >
+                  {graduating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Award className="h-3.5 w-3.5" />}
+                  Graduate to Catalog
+                </button>
+                <button
+                  type="button"
+                  disabled={parkingGap}
+                  onClick={() => void handleParkGap()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-45 transition"
+                >
+                  {parkingGap ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
+                  Log Gap &amp; Move On
+                </button>
+              </div>
             </div>
           </div>
+
+          {/* LIVE PIPELINE SYNC RECEIPTS (PROOF EVERY LEARNING/UPGRADE/CRITIC NOTE SYNCED!) */}
+          {activeSession.pipeline_sync_receipts && activeSession.pipeline_sync_receipts.length > 0 && (
+            <div className="rounded-xl border border-violet-500/30 bg-violet-500/[0.05] p-3 space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-violet-300">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Live Synced Into Main Pipeline Brain ({activeSession.pipeline_sync_receipts.length})
+              </div>
+              <ul className="space-y-0.5 text-[11px] text-zinc-300">
+                {activeSession.pipeline_sync_receipts.map((rec, i) => (
+                  <li key={i}>• {rec}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
       )}
 

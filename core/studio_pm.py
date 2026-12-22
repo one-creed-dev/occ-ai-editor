@@ -157,6 +157,26 @@ def draft_studio_brief_with_pm(
     except Exception:
         pass
 
+    # Also load the Studio's Mastered Effects Catalog from Training Room so PM & Captains know every graduated effect!
+    mastered_ctx = ""
+    try:
+        from core.training_room import load_training_state
+
+        tr_state = load_training_state(settings, storage)
+        if tr_state.mastered_effects:
+            fx_lines = "\n".join(
+                f"  - {fx.name} ({', '.join(fx.required_captains)}): {fx.summary}"
+                + (f" | Taste: {'; '.join(fx.taste_notes[-2:])}" if fx.taste_notes else "")
+                for fx in tr_state.mastered_effects[:20]
+            )
+            mastered_ctx = (
+                "STUDIO MASTERED EFFECTS CATALOG (PROVEN EFFECTS ALEX & TEX GRADUATED IN THE TRAINING ROOM — "
+                "REFERENCE THESE BY NAME WHENEVER THE DIRECTOR ASKS FOR ONE OF THEM!):\n"
+                f"{fx_lines}\n\n"
+            )
+    except Exception:
+        pass
+
     prev_ctx = (
         f"CURRENT ACTIVE BRIEF ON SCREEN (if the Director is saying 'this looks good, just change X to Y' or refining/tweaking it, "
         f"KEEP everything they didn't ask to change and apply ONLY their requested updates! If they are clearly briefing a completely new shot, draft fresh):\n"
@@ -176,6 +196,7 @@ def draft_studio_brief_with_pm(
         "3. Preserve the Director's exact intent and vibe faithfully. Your `blind_critic_rubric` MUST tell the Blind Critic to grade STRICTLY against what the Director actually wanted (e.g., if the Director wants a calm dark night sky, explicitly FORBID the Blind Critic from penalizing dark sky as 'empty' or demanding dramatic clouds!).\n"
         "4. Only assign departments that are actually needed for this shot (`3d_set_world`, `color_grade`, `captions`, `final_composite`, etc.). Keep every line crisp, concrete, and jargon-free.\n\n"
         f"{pm_memory_ctx}"
+        f"{mastered_ctx}"
         f"PROJECT: `{project_id}` | SHOT: `{shot_id}`\n\n"
         f"{prev_ctx}"
         f"DIRECTOR ALEX'S LATEST SPOKEN / TYPED MESSAGE:\n\"\"\"\n{director_raw_input}\n\"\"\"\n\n"

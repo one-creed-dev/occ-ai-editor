@@ -2931,6 +2931,27 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/training/sessions/{session_id}/park-gap")
+    def training_park_gap_and_move_on(session_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Log Gap & Move On: queue Squad upgrades straight onto Pipeline backlog for batch Execute later."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import park_training_session_and_log_gaps
+
+        orch = get_orch()
+        payload = body or {}
+        try:
+            res = park_training_session_and_log_gaps(
+                session_id=session_id,
+                director_feedback=str(payload.get("director_feedback") or ""),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            res["state"] = _decorate_training_state(res["state"])
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

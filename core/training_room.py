@@ -42,7 +42,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from core.config import OCCSettings
-from core.constitution import DepartmentProfileStore, PeerHandoffRequest, format_constitution_for_prompt
+from core.constitution import (
+    DepartmentProfileStore,
+    DirectorFeedbackItem,
+    PeerHandoffRequest,
+    format_constitution_for_prompt,
+)
 from core.gemini_client import GeminiRouter
 from core.schemas import FootageCatalogItem
 from core.storage import StorageBackend
@@ -134,7 +139,8 @@ class TrainingSession(BaseModel):
     selected_clip_uris: list[str] = Field(default_factory=list)
     catalog_gap_note: str = ""
     attempts: list[TrainingPracticeAttempt] = Field(default_factory=list)
-    status: Literal["planning", "rendering", "review", "graduated"] = "planning"
+    status: Literal["planning", "rendering", "review", "graduated", "parked_for_upgrade"] = "planning"
+    pipeline_sync_receipts: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=_now_iso)
     updated_at: str = Field(default_factory=_now_iso)
 
@@ -751,11 +757,36 @@ def _author_training_effect_recipe(
     reference_slice_local: Path | None,
     previous_attempt: TrainingPracticeAttempt | None,
     director_feedback: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
     gemini: GeminiRouter,
-) -> tuple[str, dict[str, str], str]:
+) -> tuple[str, dict[str, str], str, list[str]]:
     """Have the Layer 2 Squad (`vfx_foundry` + `set_matte` + `3d_set_world`) write a clean, AST-validated
-    Python effect recipe (`render_training_effect`) to execute on Cloud Run NVIDIA L4 GPU!
+    Python effect recipe (`render_training_effect`) to execute on Cloud Run NVIDIA L4 GPU,
+    READING each active Captain's real Pipeline profile & WRITING back real learnings / upgrade gaps!
     """
+    # 1. Load live Pipeline profiles for every active Layer-2 Captain (zero vacuum!)
+    ds = DepartmentProfileStore(settings, storage)
+    squad_mem_lines: list[str] = []
+    active_caps = list(dict.fromkeys([*(session.required_captains or []), "vfx_foundry"]))
+    for cid in active_caps:
+        p = ds.load(cid)
+        if p is None:
+            continue
+        p_tools = ", ".join(f"{t.name}({t.status})" for t in (p.tools_and_capabilities or [])[:8]) or "standard"
+        p_princ = "; ".join((p.principles_and_learnings or [])[-5:]) or "(none)"
+        p_dir = "; ".join((p.direct_instructions_from_director or [])[-3:]) or "(none)"
+        squad_mem_lines.append(
+            f"- [{cid}] ({p.captain_title}): tools=[{p_tools}] | learnings=[{p_princ}] | director_notes=[{p_dir}]"
+        )
+    squad_mem_ctx = (
+        "ACTIVE LAYER-2 CAPTAINS' LIVE PIPELINE MEMORY (OBEY YOUR OWN LEARNINGS & DIRECTOR NOTES!):\n"
+        + "\n".join(squad_mem_lines)
+        + "\n\n"
+        if squad_mem_lines
+        else ""
+    )
+
     prev_ctx = ""
     if previous_attempt is not None:
         prev_ctx = (
@@ -771,6 +802,7 @@ def _author_training_effect_recipe(
     prompt = (
         "You are the **Layer 2 Cinema Squad** (`vfx_foundry`, `set_matte`, `3d_set_world`) inside the OCC Training Room.\n"
         f"{format_constitution_for_prompt()}\n\n"
+        f"{squad_mem_ctx}"
         f"EFFECT TO RECREATE: {session.effect_name}\n"
         f"BRIEF / BREAKDOWN: {session.effect_brief}\n"
         f"ACTIVE LAYER-2 CAPTAINS: {session.required_captains}\n"
@@ -792,9 +824,12 @@ def _author_training_effect_recipe(
         "2. Hollywood 2024 Craft-First: build genuine optical/compositing/tracking/matte/3D craft — ZERO generative AI, ZERO cheesy borders/watermarks, ZERO text banners overlaid unless part of the effect!\n"
         "3. Respect lane separation: if you need Tex cut out, call `helpers['set_matte_cutout']`; if you need real 3D camera/geometry, call `helpers['run_blender_cycles']`.\n"
         "4. Return `{'summary': '...', 'frames': len(out_frames)}`.\n"
+        "5. ONLY if you genuinely hit a missing tool/library/capability gap while building this effect, include it in `upgrade_requests` so it logs onto that Captain's Pipeline backlog (do NOT spam upgrades if current gear is enough!).\n"
         "Return ONLY valid JSON:\n"
         '{"lane_split": {"set_matte": "...", "3d_set_world": "...", "vfx_foundry": "..."}, '
         '"captain_notes": "2 crisp sentences explaining your Hollywood craft approach & how you addressed any feedback", '
+        '"learned_principles": [{"node_id": "vfx_foundry", "principle": "Optional 1-sentence reusable craft principle learned from this feedback"}], '
+        '"upgrade_requests": [{"node_id": "vfx_foundry|set_matte|3d_set_world", "text": "Only if a real missing capability/tool upgrade is needed for future rounds"}], '
         '"python_code": "from pathlib import Path\\nimport cv2\\n..."}'
     )
     media = [reference_slice_local] if (reference_slice_local and reference_slice_local.exists()) else None
@@ -809,7 +844,45 @@ def _author_training_effect_recipe(
     ast.parse(code)
     lane_split = {str(k): str(v) for k, v in (data.get("lane_split") or {}).items() if str(v).strip()}
     notes = str(data.get("captain_notes") or "Prepared Layer 2 practice effect recipe.").strip()
-    return code, lane_split, notes
+
+    # 2. Sync any real Captain learnings & upgrade gaps straight back to Pipeline profiles!
+    receipts: list[str] = []
+    valid_l2 = {"vfx_foundry", "set_matte", "3d_set_world"}
+    for lp in (data.get("learned_principles") or []):
+        if not isinstance(lp, dict):
+            continue
+        nid = str(lp.get("node_id") or "vfx_foundry")
+        ptxt = str(lp.get("principle") or "").strip()
+        if nid in valid_l2 and ptxt:
+            prof = ds.load(nid)
+            if prof is not None and ptxt not in prof.principles_and_learnings:
+                prof.principles_and_learnings = (prof.principles_and_learnings + [ptxt])[-14:]
+                ds.save(prof)
+                receipts.append(f"Pipeline [{nid}] learned principle: {ptxt[:110]}")
+
+    for ur in (data.get("upgrade_requests") or []):
+        if not isinstance(ur, dict):
+            continue
+        nid = str(ur.get("node_id") or "vfx_foundry")
+        utxt = str(ur.get("text") or "").strip()
+        if nid in valid_l2 and utxt:
+            prof = ds.load(nid)
+            if prof is not None:
+                fid = _short_id("trn_up", f"{nid}:{utxt[:40]}")
+                if not any(it.text == utxt for it in prof.director_feedback):
+                    prof.director_feedback.append(
+                        DirectorFeedbackItem(
+                            item_id=fid,
+                            text=f"[Training Room · {session.effect_name}] {utxt}",
+                            category="upgrade",
+                            status="approved",  # Pre-queued for batch Execute All Approved later without slowing Training down!
+                            director_note="Auto-queued from Training Room for next batch upgrade round.",
+                        )
+                    )
+                    ds.save(prof)
+                    receipts.append(f"Pipeline [{nid}] queued upgrade for batch Execute: {utxt[:110]}")
+
+    return code, lane_split, notes, receipts
 
 
 def _silent_fly_on_the_wall_critic_absorb(
@@ -820,19 +893,20 @@ def _silent_fly_on_the_wall_critic_absorb(
     settings: OCCSettings,
     storage: StorageBackend,
     gemini: GeminiRouter | None,
-) -> None:
+) -> str:
     """Blind Critic = Silent Fly on the Wall in Training Room!
     NEVER interrupts, NEVER scores, NEVER panics anyone — purely distills Alex & Tex's real taste
-    into `final_composite`'s passive taste memory when they give feedback or graduate an effect.
+    into `final_composite`'s passive taste memory when they give feedback, park, or graduate an effect.
+    Returns the distilled taste lesson (if any) for the live Pipeline Sync receipt.
     """
     fb = director_feedback.strip()
     if not fb and outcome == "iterate":
-        return
+        return ""
     try:
         ds = DepartmentProfileStore(settings, storage)
         fc = ds.load("final_composite")
         if fc is None:
-            return
+            return ""
         learned = ""
         if gemini is not None and not settings.offline_no_llm and fb:
             prompt = (
@@ -850,8 +924,10 @@ def _silent_fly_on_the_wall_critic_absorb(
         if learned and learned not in fc.principles_and_learnings:
             fc.principles_and_learnings = (fc.principles_and_learnings + [learned])[-16:]
             ds.save(fc)
+            return learned
     except Exception:
         pass
+    return ""
 
 
 def start_or_iterate_training_session(
@@ -939,7 +1015,7 @@ def start_or_iterate_training_session(
             session.selected_clip_uris = c_uris
         if director_note.strip() and session.attempts:
             session.attempts[-1].director_feedback = director_note.strip()
-            _silent_fly_on_the_wall_critic_absorb(
+            critic_note = _silent_fly_on_the_wall_critic_absorb(
                 effect_name=session.effect_name,
                 director_feedback=director_note.strip(),
                 outcome="iterate",
@@ -947,6 +1023,10 @@ def start_or_iterate_training_session(
                 storage=storage,
                 gemini=gemini,
             )
+            if critic_note:
+                session.pipeline_sync_receipts = (
+                    session.pipeline_sync_receipts + [f"Blind Critic (fly on wall) noted: {critic_note}"]
+                )[-10:]
 
     prev_att = session.attempts[-1] if session.attempts else None
     next_num = len(session.attempts) + 1
@@ -969,13 +1049,21 @@ def start_or_iterate_training_session(
         except Exception:
             ref_local = None
 
-    code, lane_split, notes = _author_training_effect_recipe(
+    code, lane_split, notes, sync_receipts = _author_training_effect_recipe(
         session=session,
         reference_slice_local=ref_local,
         previous_attempt=prev_att,
         director_feedback=director_note,
+        settings=settings,
+        storage=storage,
         gemini=gemini,
     )
+    if sync_receipts:
+        session.pipeline_sync_receipts = (session.pipeline_sync_receipts + sync_receipts)[-10:]
+    if session.catalog_gap_note and not any("catalog_manager" in x for x in session.pipeline_sync_receipts):
+        session.pipeline_sync_receipts = (
+            session.pipeline_sync_receipts + [f"Standup queued [vfx_foundry -> catalog_manager]: {session.catalog_gap_note[:100]}"]
+        )[-10:]
 
     attempt = TrainingPracticeAttempt(
         attempt_num=next_num,
@@ -1112,7 +1200,7 @@ def graduate_training_session_to_catalog(
         pass
 
     # Silent fly-on-the-wall Blind Critic absorbs what Alex & Tex loved!
-    _silent_fly_on_the_wall_critic_absorb(
+    critic_note = _silent_fly_on_the_wall_critic_absorb(
         effect_name=item.name,
         director_feedback=taste_note or "; ".join(notes_list[-2:]),
         outcome="graduated",
@@ -1120,9 +1208,117 @@ def graduate_training_session_to_catalog(
         storage=storage,
         gemini=gemini,
     )
+    receipts = [f"Pipeline [vfx_foundry] added mastered technique: {item.name}"]
+    if critic_note:
+        receipts.append(f"Blind Critic (fly on wall) noted: {critic_note}")
+    session.pipeline_sync_receipts = (session.pipeline_sync_receipts + receipts)[-10:]
+    save_training_state(state, settings, storage)
     return {
         "graduated": True,
         "effect": item.model_dump(mode="json"),
+        "pipeline_sync_receipts": receipts,
+        "state": state.model_dump(mode="json"),
+    }
+
+
+def park_training_session_and_log_gaps(
+    *,
+    session_id: str,
+    director_feedback: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """'Log Gap & Move On' — when an effect wasn't good enough yet, don't stall the session!
+    Have the Layer 2 Squad diagnose what went wrong, queue pre-approved upgrade items + principles
+    straight onto the right Captain's Pipeline backlog for batch execution later, let Blind Critic
+    silently absorb the taste note, and mark the session `parked_for_upgrade` for Round 2!
+    """
+    state = load_training_state(settings, storage)
+    session = next((s for s in state.sessions if s.session_id == session_id), None)
+    if session is None:
+        raise ValueError(f"Training session '{session_id}' not found.")
+
+    fb = director_feedback.strip() or "Not good enough yet — diagnose what held this back and queue the upgrades needed for Round 2."
+    last_att = session.attempts[-1] if session.attempts else None
+    if last_att is not None:
+        last_att.director_feedback = fb
+
+    prompt = (
+        "You are the **Layer 2 Cinema Squad** (`vfx_foundry`, `set_matte`, `3d_set_world`).\n"
+        f"EFFECT PRACTICED: {session.effect_name}\n"
+        f"BRIEF: {session.effect_brief}\n"
+        f"LAST ATTEMPT NOTES: {last_att.captain_notes if last_att else '(none)'}\n"
+        f"LAST ERROR: {last_att.error_message if last_att else '(none)'}\n"
+        f'DIRECTOR ALEX & TEX SAID: "{fb}"\n\n'
+        "Alex wants to move right on to the next effect now and batch-fix everything later before Round 2!\n"
+        "Diagnose crisply what actually held this effect back, assign any needed permanent department upgrade(s) "
+        "ONLY to the exact Captain(s) who own the gap (`vfx_foundry`, `set_matte`, `3d_set_world`), and distill 1 reusable principle.\n"
+        "Return ONLY valid JSON:\n"
+        '{"diagnosis": "1-2 blunt sentences on why this take fell short", '
+        '"upgrades": [{"node_id": "vfx_foundry|set_matte|3d_set_world", "text": "Concrete tool/code/technique upgrade to batch-execute later"}], '
+        '"principles": [{"node_id": "vfx_foundry|set_matte|3d_set_world", "principle": "1-sentence craft takeaway"}]}'
+    )
+    raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.15)
+    data = _extract_json(raw)
+
+    ds = DepartmentProfileStore(settings, storage)
+    valid_l2 = {"vfx_foundry", "set_matte", "3d_set_world"}
+    receipts: list[str] = []
+
+    for up in (data.get("upgrades") or []):
+        if not isinstance(up, dict):
+            continue
+        nid = str(up.get("node_id") or "vfx_foundry")
+        utxt = str(up.get("text") or "").strip()
+        if nid in valid_l2 and utxt:
+            prof = ds.load(nid)
+            if prof is not None:
+                fid = _short_id("trn_gap", f"{nid}:{utxt[:40]}")
+                prof.director_feedback.append(
+                    DirectorFeedbackItem(
+                        item_id=fid,
+                        text=f"[Training Round-2 Upgrade · {session.effect_name}] {utxt}",
+                        category="upgrade",
+                        status="approved",  # Ready for one-click batch 'Execute All Approved' in Pipeline!
+                        director_note=fb,
+                    )
+                )
+                ds.save(prof)
+                receipts.append(f"Pipeline [{nid}] queued for batch Execute: {utxt[:110]}")
+
+    for pr in (data.get("principles") or []):
+        if not isinstance(pr, dict):
+            continue
+        nid = str(pr.get("node_id") or "vfx_foundry")
+        ptxt = str(pr.get("principle") or "").strip()
+        if nid in valid_l2 and ptxt:
+            prof = ds.load(nid)
+            if prof is not None and ptxt not in prof.principles_and_learnings:
+                prof.principles_and_learnings = (prof.principles_and_learnings + [ptxt])[-14:]
+                ds.save(prof)
+                receipts.append(f"Pipeline [{nid}] learned: {ptxt[:110]}")
+
+    critic_note = _silent_fly_on_the_wall_critic_absorb(
+        effect_name=session.effect_name,
+        director_feedback=fb,
+        outcome="rejected",
+        settings=settings,
+        storage=storage,
+        gemini=gemini,
+    )
+    if critic_note:
+        receipts.append(f"Blind Critic (fly on wall) noted: {critic_note}")
+
+    session.status = "parked_for_upgrade"
+    session.pipeline_sync_receipts = (session.pipeline_sync_receipts + receipts)[-12:]
+    session.updated_at = _now_iso()
+    save_training_state(state, settings, storage)
+
+    return {
+        "parked": True,
+        "diagnosis": str(data.get("diagnosis") or "Logged upgrades for Round 2."),
+        "pipeline_sync_receipts": receipts,
         "state": state.model_dump(mode="json"),
     }
 

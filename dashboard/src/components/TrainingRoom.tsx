@@ -71,7 +71,7 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
 
   // Intake inputs
   const [urlsText, setUrlsText] = useState("");
-  const [browserCookies, setBrowserCookies] = useState("chrome");
+  const [browserCookies, setBrowserCookies] = useState("none");
   const [urlNote, setUrlNote] = useState("");
   const [uploadNote, setUploadNote] = useState("");
   const [sceneText, setSceneText] = useState("");
@@ -129,11 +129,12 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
       ? activeSession.attempts[activeSession.attempts.length - 1]
       : null;
 
-  // Auto-poll every 5s while a Cloud GPU practice render or link ingest is running!
+  // Auto-poll every 5s while a Cloud GPU practice render or background link batch is running!
   useEffect(() => {
     const busy =
       ingesting ||
       practiceLoading ||
+      (liveActivity?.status === "running" && liveActivity.active_phase.startsWith("Training")) ||
       activeSession?.status === "rendering" ||
       latestAttempt?.status === "running" ||
       latestAttempt?.status === "queued";
@@ -142,7 +143,7 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
       void load();
     }, 5000);
     return () => clearInterval(t);
-  }, [ingesting, practiceLoading, activeSession?.status, latestAttempt?.status, load]);
+  }, [ingesting, practiceLoading, liveActivity?.status, liveActivity?.active_phase, activeSession?.status, latestAttempt?.status, load]);
 
   const activeRef: TrainingReferenceItem | null =
     state?.references.find((r) => r.ref_id === selectedRefId) || state?.references[0] || null;
@@ -163,7 +164,17 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
         director_note: urlNote,
       });
       setState(res.state);
-      if (res.added.length > 0) {
+      if (res.started) {
+        setUrlsText("");
+        setUrlNote("");
+        setBanner(
+          `Started background intake for ${res.queued_count || 0} new reference(s)` +
+            (res.skipped_count ? ` (${res.skipped_count} already ingested)` : "") +
+            " — they will appear live one by one below!" +
+            (res.rss_cap_warning ? ` Note: ${res.rss_cap_warning}` : "")
+        );
+        void load();
+      } else if (res.added.length > 0) {
         setSelectedRefId(res.added[0].ref_id);
         setUrlsText("");
         setUrlNote("");
@@ -172,8 +183,11 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
             (sum, r) => sum + r.effects.length,
             0
           )} effect(s)!` +
+            (res.rss_cap_warning ? ` Note: ${res.rss_cap_warning}` : "") +
             (res.errors.length > 0 ? ` (${res.errors.length} link(s) failed — see below)` : "")
         );
+      } else if (res.skipped_count) {
+        setBanner(`All ${res.skipped_count} pin(s) in that feed were already ingested — nothing new to add!`);
       }
       if (res.errors.length > 0) {
         setError(res.errors.map((e) => `${e.url}: ${e.error}`).join(" | "));

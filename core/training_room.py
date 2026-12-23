@@ -251,11 +251,12 @@ def _expand_pinterest_collection_urls(url: str) -> list[dict[str, str]] | None:
     for it in root.findall(".//item")[:25]:
         lnk = (it.findtext("link") or "").strip()
         title = (it.findtext("title") or "").strip()
+        pub_date = (it.findtext("pubDate") or "").strip()
         desc = (it.findtext("description") or "").strip()
         m_img = re.search(r'src="([^"]+)"', desc)
         img_u = m_img.group(1) if m_img else ""
         if lnk:
-            pins.append({"url": lnk, "rss_title": title, "fallback_img": img_u})
+            pins.append({"url": lnk, "rss_title": title, "fallback_img": img_u, "pub_date": pub_date})
     return pins
 
 
@@ -308,16 +309,17 @@ def _download_pinterest_pin(
         if proc.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 2048:
             return out_mp4, title or final_url, "video"
 
-    # 2. Try yt-dlp briefly in case Pinterest served a video through another CDN
-    try:
-        vid_p, yt_title = _download_url_with_ytdlp(final_url, out_dir, browser_cookies=browser_cookies)
-        if vid_p.exists() and vid_p.stat().st_size > 2048:
-            return vid_p, title or yt_title, "video"
-    except Exception:
-        pass
+    # 2. Only try yt-dlp if the pin page has no direct originals image and mentions video (10x faster for image pins!)
+    orig_imgs = sorted(set(re.findall(r'https://i\.pinimg\.com/originals/[^"\'\\<>]+\.(?:jpg|jpeg|png|webp)', html)))
+    if "video" in html.lower() and not orig_imgs:
+        try:
+            vid_p, yt_title = _download_url_with_ytdlp(final_url, out_dir, browser_cookies="none")
+            if vid_p.exists() and vid_p.stat().st_size > 2048:
+                return vid_p, title or yt_title, "video"
+        except Exception:
+            pass
 
     # 3. Still Image Pin — grab highest-resolution `originals/` image cleanly!
-    orig_imgs = sorted(set(re.findall(r'https://i\.pinimg\.com/originals/[^"\'\\<>]+\.(?:jpg|jpeg|png|webp)', html)))
     img_candidates: list[str] = list(orig_imgs)
     if fallback_img:
         img_candidates.append(re.sub(r'/\d+x/', '/originals/', fallback_img))
@@ -361,11 +363,11 @@ def _download_url_with_ytdlp(url: str, out_dir: Path, browser_cookies: str = "ch
         "after_move:title",
     ]
 
-    attempts: list[list[str]] = []
+    # ALWAYS try public cookie-free download FIRST so macOS Keychain NEVER pops up unnecessarily!
+    attempts: list[list[str]] = [[*base_args, url]]
     bc = (browser_cookies or "").strip().lower()
     if bc and bc not in ("none", "off"):
         attempts.append([*base_args, "--cookies-from-browser", bc, url])
-    attempts.append([*base_args, url])
 
     last_err = ""
     title = ""
@@ -667,8 +669,11 @@ def ingest_training_reference_urls(
                     effects=effects,
                 )
                 state.references.insert(0, ref)
+                state.references = state.references[:80]
                 existing_urls.add(url.rstrip("/"))
                 added.append(ref)
+                # Save incrementally after EVERY pin/link so references pop live into the UI immediately!
+                save_training_state(state, settings, storage)
         except Exception as exc:
             errors.append({"url": url, "error": str(exc)})
 
@@ -691,6 +696,108 @@ def ingest_training_reference_urls(
         "added": [r.model_dump(mode="json") for r in added],
         "skipped_count": len(skipped),
         "errors": errors,
+        "state": state.model_dump(mode="json"),
+    }
+
+
+def start_training_url_batch_bg(
+    *,
+    urls: list[str],
+    browser_cookies: str,
+    director_note: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """Start multi-link / Pinterest board ingestion in a background thread so 25–40 link batches
+    NEVER hit Next.js's 5-minute proxy timeout, while streaming live per-pin updates into the UI!
+    """
+    import threading
+
+    raw_urls = [u.strip() for u in urls if u.strip().startswith("http")][:40]
+    if not raw_urls:
+        raise ValueError("Provide at least one valid URL (Pinterest board/pins, YouTube, Instagram, TikTok, or X).")
+
+    state = load_training_state(settings, storage)
+    existing_urls = {r.source_url.rstrip("/") for r in state.references if r.source_url}
+
+    # Quick pre-check to count pins and detect Pinterest's 25-pin RSS ceiling up front!
+    queued_count = 0
+    skipped_count = 0
+    rss_warnings: list[str] = []
+    for u in raw_urls:
+        try:
+            expanded = _expand_pinterest_collection_urls(u)
+            if expanded is not None:
+                if len(expanded) >= 25:
+                    oldest_dt = expanded[-1].get("pub_date") or "unknown time"
+                    rss_warnings.append(
+                        f"Pinterest RSS returned its max 25 newest pins (oldest: {oldest_dt}). "
+                        "Any pins saved earlier aren't in the RSS window — split into public boards of <=25 pins to capture older ones."
+                    )
+                for p in expanded:
+                    if p["url"].rstrip("/") in existing_urls:
+                        skipped_count += 1
+                    else:
+                        queued_count += 1
+            else:
+                queued_count += 1
+        except Exception:
+            queued_count += 1
+
+    # Single link runs synchronously (~15s); multi-link / board runs in background thread (zero proxy timeout!)
+    if queued_count <= 1:
+        res = ingest_training_reference_urls(
+            urls=raw_urls,
+            browser_cookies=browser_cookies,
+            director_note=director_note,
+            settings=settings,
+            storage=storage,
+            gemini=gemini,
+        )
+        res["started"] = False
+        res["rss_cap_warning"] = " ".join(rss_warnings)
+        return res
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase=f"Training Intake (0/{queued_count})",
+        message=f"Queued {queued_count} new reference(s) ({skipped_count} already ingested) — pins will appear live one by one!",
+        status="running",
+        node_id="vfx_foundry",
+        reset_events=True,
+    )
+
+    def _worker() -> None:
+        try:
+            ingest_training_reference_urls(
+                urls=raw_urls,
+                browser_cookies=browser_cookies,
+                director_note=director_note,
+                settings=settings,
+                storage=storage,
+                gemini=gemini,
+            )
+        except Exception as exc:
+            record_studio_activity(
+                settings=settings,
+                storage=storage,
+                phase="Training Intake Failed",
+                message=f"Batch intake error: {exc}",
+                status="failed",
+                node_id="vfx_foundry",
+                level="error",
+            )
+
+    threading.Thread(target=_worker, daemon=True, name="occ_training_batch_ingest").start()
+    return {
+        "started": True,
+        "queued_count": queued_count,
+        "skipped_count": skipped_count,
+        "rss_cap_warning": " ".join(rss_warnings),
+        "added": [],
+        "errors": [],
         "state": state.model_dump(mode="json"),
     }
 

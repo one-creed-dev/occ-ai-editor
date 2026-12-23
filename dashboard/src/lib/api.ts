@@ -1861,7 +1861,15 @@ export const api = {
   getTrainingState: () =>
     apiFetch<TrainingRoomStateResponse>("/api/training/state"),
   ingestTrainingUrls: (payload: { urls: string[]; browser_cookies?: string; director_note?: string }) =>
-    apiFetch<{ added: TrainingReferenceItem[]; errors: { url: string; error: string }[]; state: TrainingRoomStateResponse }>(
+    apiFetch<{
+      started?: boolean;
+      queued_count?: number;
+      skipped_count?: number;
+      rss_cap_warning?: string;
+      added: TrainingReferenceItem[];
+      errors: { url: string; error: string }[];
+      state: TrainingRoomStateResponse;
+    }>(
       "/api/training/ingest-urls",
       { method: "POST", body: JSON.stringify(payload) }
     ),

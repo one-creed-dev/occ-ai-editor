@@ -2781,18 +2781,18 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
 
     @app.post("/api/training/ingest-urls")
     def training_ingest_urls(body: dict[str, Any]) -> dict[str, Any]:
-        """Ingest 1 to 40 YouTube / Instagram / TikTok / X links using optional local browser cookies."""
+        """Ingest 1 to 40 YouTube / Instagram / TikTok / X / Pinterest links (multi-link runs in background!)."""
         from core.gemini_client import GeminiRouter
-        from core.training_room import ingest_training_reference_urls
+        from core.training_room import start_training_url_batch_bg
 
         orch = get_orch()
         raw_urls = body.get("urls") or []
         if isinstance(raw_urls, str):
             raw_urls = [u.strip() for u in raw_urls.splitlines() if u.strip()]
         try:
-            res = ingest_training_reference_urls(
+            res = start_training_url_batch_bg(
                 urls=[str(u) for u in raw_urls],
-                browser_cookies=str(body.get("browser_cookies") or "chrome"),
+                browser_cookies=str(body.get("browser_cookies") or "none"),
                 director_note=str(body.get("director_note") or ""),
                 settings=cfg,
                 storage=orch.storage,

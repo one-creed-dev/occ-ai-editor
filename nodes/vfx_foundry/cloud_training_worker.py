@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from core.config import OCCSettings
 from core.storage import build_storage
 from core.studio_activity import record_studio_activity
-from core.training_room import _now_iso, load_training_state, save_training_state
+from core.training_room import _now_iso, attempt_status_gcs_key, load_training_state, save_training_state
 
 _BIREFNET_CACHE: dict[str, Any] = {}
 
@@ -196,22 +196,32 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
     code = str(job.get("python_recipe_code") or "")
     out_gcs_key = str(job["output_gcs_key"])
 
-    def _set_progress(pct: int, stage_label: str, status: str = "running") -> None:
+    def _write_attempt_overlay(
+        pct: int,
+        stage_label: str,
+        status: str = "running",
+        output_video_uri: str = "",
+        error_message: str = "",
+    ) -> None:
+        """Write race-free per-attempt status JSON so parallel L4 GPU workers NEVER overwrite each other."""
         try:
-            st_cur = load_training_state(s, st)
-            s_cur = next((x for x in st_cur.sessions if x.session_id == session_id), None)
-            if s_cur is not None:
-                a_cur = next((a for a in s_cur.attempts if a.attempt_num == attempt_num), None)
-                if a_cur is not None:
-                    a_cur.status = status  # type: ignore[assignment]
-                    a_cur.progress_pct = pct
-                    a_cur.stage_label = stage_label
-                    a_cur.elapsed_s = round(time.time() - t0, 1)
-                    a_cur.updated_at = _now_iso()
-                s_cur.updated_at = _now_iso()
-                save_training_state(st_cur, s, st)
+            payload = {
+                "session_id": session_id,
+                "attempt_num": attempt_num,
+                "status": status,
+                "progress_pct": pct,
+                "stage_label": stage_label,
+                "elapsed_s": round(time.time() - t0, 1),
+                "output_video_uri": output_video_uri,
+                "error_message": error_message,
+                "updated_at": _now_iso(),
+            }
+            st.put_json(payload, s.bucket_brain, attempt_status_gcs_key(session_id, attempt_num))
         except Exception as _pe:
-            print(f"[Cloud Training Worker progress warn] {_pe}", flush=True)
+            print(f"[Cloud Training Worker overlay warn] {_pe}", flush=True)
+
+    def _set_progress(pct: int, stage_label: str, status: str = "running") -> None:
+        _write_attempt_overlay(pct=pct, stage_label=stage_label, status=status)
 
     _set_progress(45, f"NVIDIA L4 GPU booted · Materializing {len(clip_uris)} catalog clip(s)...")
     record_studio_activity(
@@ -253,6 +263,21 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
         print(f"[Cloud Training Worker ERROR] {session_id} a{attempt_num}: {err_msg}", flush=True)
 
     elapsed = round(time.time() - t0, 1)
+    if out_uri and not err_msg:
+        _write_attempt_overlay(
+            pct=100,
+            stage_label=f"Practice render ready ({elapsed}s on L4 GPU)",
+            status="completed",
+            output_video_uri=out_uri,
+        )
+    else:
+        _write_attempt_overlay(
+            pct=100,
+            stage_label="Attempt hit execution error — inspect traceback & iterate",
+            status="failed",
+            error_message=err_msg[:800],
+        )
+
     state = load_training_state(s, st)
     sess = next((x for x in state.sessions if x.session_id == session_id), None)
     if sess is not None:

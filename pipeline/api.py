@@ -2995,6 +2995,34 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/training/practice-batch")
+    def training_launch_practice_batch(body: dict[str, Any]) -> dict[str, Any]:
+        """Launch ANY number of Training Room practice renders simultaneously in PARALLEL on Cloud Run NVIDIA L4 GPUs!"""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import launch_training_practice_batch
+
+        orch = get_orch()
+        cat_items = orch.stage2.list_clips()
+        targets = body.get("targets") or []
+        if not isinstance(targets, list) or not targets:
+            raise HTTPException(status_code=400, detail="Provide at least one target to launch.")
+        try:
+            res = launch_training_practice_batch(
+                targets=targets,
+                layer_id=str(body.get("layer_id") or "layer2_vfx"),
+                director_note=str(body.get("director_note") or ""),
+                catalog_items=cat_items,
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            res["state"] = _decorate_training_state(res["state"])
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

@@ -1959,6 +1959,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  launchTrainingPracticeBatch: (payload: {
+    targets: { ref_id: string; effect_id: string; label?: string }[];
+    layer_id?: string;
+    director_note?: string;
+  }) =>
+    apiFetch<{
+      launched: { session: TrainingSessionItem; execution_name: string; job_uri: string }[];
+      errors: { ref_id: string; effect_id: string; label: string; error: string }[];
+      launched_count: number;
+      state: TrainingRoomStateResponse;
+    }>("/api/training/practice-batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

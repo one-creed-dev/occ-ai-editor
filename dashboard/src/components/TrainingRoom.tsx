@@ -367,6 +367,38 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
     }
   };
 
+  const handleLaunchPracticeBatch = async (
+    targets: { ref_id: string; effect_id: string; label?: string }[],
+    extraNote = ""
+  ) => {
+    if (targets.length === 0) return;
+    setPracticeLoading(true);
+    setLaunchingLabel(`${targets.length} parallel L4 GPU tests`);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.launchTrainingPracticeBatch({
+        targets,
+        layer_id: layerId,
+        director_note: extraNote,
+      });
+      setState(res.state);
+      if (res.launched.length > 0) {
+        setSelectedSessionId(res.launched[0].session.session_id);
+      }
+      const errNote =
+        res.errors.length > 0 ? ` (${res.errors.length} failed to dispatch: ${res.errors[0].error})` : "";
+      setBanner(
+        `Launched ${res.launched_count}/${targets.length} practice renders SIMULTANEOUSLY in parallel on Cloud Run NVIDIA L4 GPUs (~45–90s)!${errNote}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to launch parallel batch");
+    } finally {
+      setPracticeLoading(false);
+      setLaunchingLabel("");
+    }
+  };
+
   const handleQueueUpgradesDirect = async (
     msgId: string,
     upgrades: { node_id: string; text: string }[]
@@ -962,14 +994,10 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                           <button
                             type="button"
                             disabled={practiceLoading}
-                            onClick={async () => {
-                              for (const t of targets.slice(0, 3)) {
-                                await handleStartPractice(t.ref_id, t.effect_id, "", t.label);
-                              }
-                            }}
+                            onClick={() => void handleLaunchPracticeBatch(targets)}
                             className="rounded-lg border border-cyan-400/60 bg-cyan-500/20 px-2.5 py-1 text-[10px] font-bold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-45"
                           >
-                            ▶ Launch Top {Math.min(3, targets.length)} on L4 GPU
+                            ▶ Launch All {targets.length} on L4 GPU (Parallel)
                           </button>
                         )}
                       </div>
@@ -1052,6 +1080,24 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                   </option>
                 ))}
               </select>
+              {activeRef && activeRef.effects.length > 1 && (
+                <button
+                  type="button"
+                  disabled={practiceLoading}
+                  onClick={() =>
+                    void handleLaunchPracticeBatch(
+                      activeRef.effects.map((e) => ({
+                        ref_id: activeRef.ref_id,
+                        effect_id: e.effect_id,
+                        label: e.name,
+                      }))
+                    )
+                  }
+                  className="rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-bold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-45 transition"
+                >
+                  ▶ Launch All {activeRef.effects.length} Effects (Parallel)
+                </button>
+              )}
             </div>
 
             {/* Speak to pick an effect without typing timestamps! */}

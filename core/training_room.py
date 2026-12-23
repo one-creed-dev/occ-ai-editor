@@ -35,7 +35,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -186,12 +188,66 @@ class TrainingRoomState(BaseModel):
     updated_at: str = Field(default_factory=_now_iso)
 
 
+_TRAINING_STATE_LOCK = threading.Lock()
+
+
+def attempt_status_gcs_key(session_id: str, attempt_num: int) -> str:
+    return f"studio_training/attempt_status/{session_id}_a{attempt_num}.json"
+
+
+def _merge_attempt_overlays(state: TrainingRoomState, settings: OCCSettings, storage: StorageBackend) -> TrainingRoomState:
+    """Merge race-free per-attempt status JSON files written by parallel Cloud Run L4 GPU workers."""
+    changed = False
+    for sess in state.sessions:
+        if not sess.attempts:
+            continue
+        last = sess.attempts[-1]
+        if sess.status != "rendering" and last.status not in ("queued", "running"):
+            continue
+        key = attempt_status_gcs_key(sess.session_id, last.attempt_num)
+        try:
+            if not storage.exists(settings.bucket_brain, key):
+                continue
+            ov = storage.get_json(settings.bucket_brain, key)
+            if not isinstance(ov, dict):
+                continue
+            ov_status = str(ov.get("status") or last.status)
+            ov_pct = int(ov.get("progress_pct") or last.progress_pct or 0)
+            if ov_pct >= last.progress_pct or ov_status in ("completed", "failed"):
+                last.status = ov_status  # type: ignore[assignment]
+                last.progress_pct = ov_pct
+                if ov.get("stage_label"):
+                    last.stage_label = str(ov["stage_label"])
+                if ov.get("elapsed_s") is not None:
+                    last.elapsed_s = float(ov["elapsed_s"])
+                if ov.get("output_video_uri"):
+                    last.output_video_uri = str(ov["output_video_uri"])
+                if ov.get("error_message"):
+                    last.error_message = str(ov["error_message"])
+                if ov.get("updated_at"):
+                    last.updated_at = str(ov["updated_at"])
+                if ov_status in ("completed", "failed"):
+                    sess.status = "review"
+                    sess.updated_at = last.updated_at
+                    changed = True
+        except Exception:
+            continue
+    if changed:
+        try:
+            with _TRAINING_STATE_LOCK:
+                save_training_state(state, settings, storage)
+        except Exception:
+            pass
+    return state
+
+
 def load_training_state(settings: OCCSettings, storage: StorageBackend) -> TrainingRoomState:
     if not storage.exists(settings.bucket_brain, TRAINING_INDEX_KEY):
         return TrainingRoomState()
     try:
         raw = storage.get_json(settings.bucket_brain, TRAINING_INDEX_KEY)
-        return TrainingRoomState.model_validate(raw)
+        st = TrainingRoomState.model_validate(raw)
+        return _merge_attempt_overlays(st, settings, storage)
     except Exception:
         return TrainingRoomState()
 
@@ -200,6 +256,18 @@ def save_training_state(state: TrainingRoomState, settings: OCCSettings, storage
     state.updated_at = _now_iso()
     storage.put_json(state.model_dump(mode="json"), settings.bucket_brain, TRAINING_INDEX_KEY)
     return state
+
+
+def _upsert_training_session(session: TrainingSession, settings: OCCSettings, storage: StorageBackend) -> TrainingRoomState:
+    """Thread-safe upsert of a single TrainingSession so parallel batch launches never overwrite each other."""
+    with _TRAINING_STATE_LOCK:
+        st = load_training_state(settings, storage)
+        idx = next((i for i, s in enumerate(st.sessions) if s.session_id == session.session_id), None)
+        if idx is not None:
+            st.sessions[idx] = session
+        else:
+            st.sessions.insert(0, session)
+        return save_training_state(st, settings, storage)
 
 
 def _probe_duration_s(media_path: Path) -> float:
@@ -1392,7 +1460,7 @@ def start_or_iterate_training_session(
     session.attempts.append(attempt)
     session.status = "rendering"
     session.updated_at = _now_iso()
-    save_training_state(state, settings, storage)
+    _upsert_training_session(session, settings, storage)
 
     # Dispatch fast 3–5s practice render to Cloud Run NVIDIA L4 GPU!
     ts = int(datetime.now(timezone.utc).timestamp())
@@ -1429,7 +1497,7 @@ def start_or_iterate_training_session(
         attempt.status = "failed"
         attempt.error_message = err
         session.status = "review"
-        save_training_state(state, settings, storage)
+        _upsert_training_session(session, settings, storage)
         raise RuntimeError(err)
 
     exec_name = ""
@@ -1441,7 +1509,7 @@ def start_or_iterate_training_session(
     attempt.status = "running"
     attempt.progress_pct = 35
     attempt.stage_label = f"Cloud Run NVIDIA L4 GPU booted ({exec_name or 'dispatching'})..."
-    save_training_state(state, settings, storage)
+    _upsert_training_session(session, settings, storage)
 
     record_studio_activity(
         settings=settings,
@@ -1456,6 +1524,83 @@ def start_or_iterate_training_session(
         "session": session.model_dump(mode="json"),
         "execution_name": exec_name,
         "job_uri": job_uri,
+    }
+
+
+def launch_training_practice_batch(
+    *,
+    targets: list[dict[str, str]],
+    layer_id: str,
+    director_note: str,
+    catalog_items: list[FootageCatalogItem],
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """Launch ANY number of Training Room practice tests truly in PARALLEL on Cloud Run NVIDIA L4 GPUs!"""
+    clean_targets = [
+        {
+            "ref_id": str(t.get("ref_id") or "").strip(),
+            "effect_id": str(t.get("effect_id") or "").strip(),
+            "label": str(t.get("label") or "").strip(),
+        }
+        for t in targets
+        if isinstance(t, dict) and str(t.get("ref_id") or "").strip() and str(t.get("effect_id") or "").strip()
+    ]
+    if not clean_targets:
+        raise ValueError("Provide at least one {ref_id, effect_id} target to launch.")
+
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase=f"Training · Parallel Batch ({len(clean_targets)} L4 GPUs)",
+        message=f"Authoring recipes & booting {len(clean_targets)} Cloud Run NVIDIA L4 GPUs simultaneously...",
+        status="running",
+        node_id="vfx_foundry",
+        reset_events=True,
+    )
+
+    launched: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    def _run_one(t: dict[str, str]) -> dict[str, Any]:
+        return start_or_iterate_training_session(
+            ref_id=t["ref_id"],
+            effect_id=t["effect_id"],
+            session_id=None,
+            layer_id=layer_id,
+            director_note=director_note,
+            override_clip_ids=None,
+            catalog_items=catalog_items,
+            settings=settings,
+            storage=storage,
+            gemini=gemini,
+        )
+
+    max_w = max(1, min(8, len(clean_targets)))
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        fut_map = {pool.submit(_run_one, t): t for t in clean_targets}
+        for fut in as_completed(fut_map):
+            t = fut_map[fut]
+            try:
+                launched.append(fut.result())
+            except Exception as exc:
+                errors.append({"ref_id": t["ref_id"], "effect_id": t["effect_id"], "label": t["label"], "error": str(exc)[:300]})
+
+    final_state = load_training_state(settings, storage)
+    record_studio_activity(
+        settings=settings,
+        storage=storage,
+        phase=f"Training · {len(launched)}/{len(clean_targets)} L4 GPUs Running",
+        message=f"Launched {len(launched)} parallel Cloud Run L4 GPU practice renders simultaneously!",
+        status="running" if launched else "failed",
+        node_id="vfx_foundry",
+    )
+    return {
+        "launched": launched,
+        "errors": errors,
+        "launched_count": len(launched),
+        "state": final_state.model_dump(mode="json"),
     }
 
 
@@ -1796,14 +1941,14 @@ def discuss_training_references_with_squad(
         lbl = str(t.get("label") or "").strip()
         if (rid, eid) in valid_targets:
             rec_targets.append({"ref_id": rid, "effect_id": eid, "label": lbl or valid_targets[(rid, eid)]})
-    rec_targets = rec_targets[:6]
+    rec_targets = rec_targets[:12]
     squad_msg = TrainingDiscussionMessage(
         msg_id=_short_id("smsg", str(data.get("reply") or "")[:30]),
         role="squad",
         text=str(data.get("reply") or "Reviewed your references against our current Workshop gear.").strip(),
-        ready_now=[str(x).strip() for x in (data.get("ready_now") or []) if str(x).strip()][:8],
-        needs_prep=[str(x).strip() for x in (data.get("needs_prep") or []) if str(x).strip()][:8],
-        recommended_first_tests=[str(x).strip() for x in (data.get("recommended_first_tests") or []) if str(x).strip()][:6],
+        ready_now=[str(x).strip() for x in (data.get("ready_now") or []) if str(x).strip()][:12],
+        needs_prep=[str(x).strip() for x in (data.get("needs_prep") or []) if str(x).strip()][:12],
+        recommended_first_tests=[str(x).strip() for x in (data.get("recommended_first_tests") or []) if str(x).strip()][:12],
         recommended_test_targets=rec_targets,
         suggested_upgrades=sugg_ups,
     )

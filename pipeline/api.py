@@ -2883,8 +2883,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         from core.training_room import load_training_state, start_or_iterate_training_session
 
         orch = get_orch()
-        docs = orch.stage2.catalog.list(FOOTAGE_COLLECTION)
-        cat_items = [FootageCatalogItem.model_validate(d) for d in docs]
+        cat_items = orch.stage2.list_clips()
         try:
             res = start_or_iterate_training_session(
                 ref_id=str(body.get("ref_id") or ""),
@@ -2959,8 +2958,7 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         from core.training_room import discuss_training_references_with_squad
 
         orch = get_orch()
-        docs = orch.stage2.catalog.list(FOOTAGE_COLLECTION)
-        cat_items = [FootageCatalogItem.model_validate(d) for d in docs]
+        cat_items = orch.stage2.list_clips()
         try:
             res = discuss_training_references_with_squad(
                 director_message=str(body.get("message") or ""),

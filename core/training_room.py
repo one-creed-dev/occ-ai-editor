@@ -993,10 +993,15 @@ def _squad_pick_clips_from_catalog(
         {
             "clip_id": c.clip_id,
             "filename": c.filename,
-            "duration_s": round(float(c.duration_sec or 0.0), 1),
-            "tags": (c.tags or [])[:8],
-            "shot_type": getattr(c, "shot_type", "") or "",
-            "summary": (getattr(c, "description", "") or getattr(c, "visual_summary", "") or "")[:120],
+            "classification": c.classification,
+            "duration_s": round(float(getattr(c.technical, "duration_sec", 0.0) or 0.0), 1),
+            "tags": (c.summary_tags or [])[:8],
+            "vibe": c.performance_vibe,
+            "summary": (
+                getattr(c.catalog_profile, "visual_summary", "")
+                if c.catalog_profile is not None
+                else ""
+            )[:120],
         }
         for c in usable[:60]
     ]
@@ -1698,11 +1703,17 @@ def discuss_training_references_with_squad(
 
     # 3. Compact Footage Catalog summary (counts & top tags)
     tag_counts: dict[str, int] = {}
+    perf_cnt = 0
+    broll_cnt = 0
     for c in catalog_items:
-        for t in (c.tags or []):
+        if c.classification == "performance":
+            perf_cnt += 1
+        else:
+            broll_cnt += 1
+        for t in (c.summary_tags or []):
             tag_counts[t] = tag_counts.get(t, 0) + 1
     top_tags = ", ".join(f"{k}({v})" for k, v in sorted(tag_counts.items(), key=lambda kv: -kv[1])[:18])
-    cat_ctx = f"{len(catalog_items)} real footage clips in studio catalog. Top tags: {top_tags or '(untagged)'}."
+    cat_ctx = f"{len(catalog_items)} real footage clips ({perf_cnt} performance, {broll_cnt} B-roll). Top tags: {top_tags or '(untagged)'}."
 
     # 4. Recent discussion history
     hist_lines = [

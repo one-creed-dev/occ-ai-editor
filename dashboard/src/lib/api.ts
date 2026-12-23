@@ -947,10 +947,22 @@ export interface MasteredEffectItem {
   graduated_at: string;
 }
 
+export interface TrainingDiscussionMessageItem {
+  msg_id: string;
+  role: "director" | "squad";
+  text: string;
+  ready_now?: string[];
+  needs_prep?: string[];
+  recommended_first_tests?: string[];
+  suggested_upgrades?: { node_id: string; text: string }[];
+  created_at: string;
+}
+
 export interface TrainingRoomStateResponse {
   references: TrainingReferenceItem[];
   sessions: TrainingSessionItem[];
   mastered_effects: MasteredEffectItem[];
+  discussion_history?: TrainingDiscussionMessageItem[];
   updated_at: string;
 }
 
@@ -1922,6 +1934,20 @@ export const api = {
       `/api/training/sessions/${encodeURIComponent(sessionId)}/park-gap`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
+  discussTrainingWithSquad: (payload: {
+    message: string;
+    layer_id?: string;
+    queue_suggested_upgrades?: boolean;
+  }) =>
+    apiFetch<{
+      director_message: TrainingDiscussionMessageItem;
+      squad_message: TrainingDiscussionMessageItem;
+      queued_receipts: string[];
+      state: TrainingRoomStateResponse;
+    }>("/api/training/discuss", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   getStudioProvingGround: () =>
     apiFetch<ProvingGroundResponse>("/api/studio/proving-ground"),
   runDepartmentAudit: (nodeId?: string) =>

@@ -164,10 +164,22 @@ class MasteredEffectCatalogItem(BaseModel):
     graduated_at: str = Field(default_factory=_now_iso)
 
 
+class TrainingDiscussionMessage(BaseModel):
+    msg_id: str
+    role: Literal["director", "squad"]
+    text: str
+    ready_now: list[str] = Field(default_factory=list)
+    needs_prep: list[str] = Field(default_factory=list)
+    recommended_first_tests: list[str] = Field(default_factory=list)
+    suggested_upgrades: list[dict[str, str]] = Field(default_factory=list)
+    created_at: str = Field(default_factory=_now_iso)
+
+
 class TrainingRoomState(BaseModel):
     references: list[TrainingReference] = Field(default_factory=list)
     sessions: list[TrainingSession] = Field(default_factory=list)
     mastered_effects: list[MasteredEffectCatalogItem] = Field(default_factory=list)
+    discussion_history: list[TrainingDiscussionMessage] = Field(default_factory=list)
     updated_at: str = Field(default_factory=_now_iso)
 
 
@@ -1639,4 +1651,151 @@ def match_spoken_effect_choice(
         "effect_id": matched.effect_id,
         "effect_name": matched.name,
         "extra_direction": str(data.get("extra_direction") or spoken_text).strip(),
+    }
+
+
+def discuss_training_references_with_squad(
+    *,
+    director_message: str,
+    layer_id: str,
+    catalog_items: list[FootageCatalogItem],
+    queue_suggested_upgrades: bool,
+    settings: OCCSettings,
+    storage: StorageBackend,
+    gemini: GeminiRouter,
+) -> dict[str, Any]:
+    """Multi-turn Squad Discussion across ALL ingested references, real Layer-2 capabilities,
+    installed Cloud Run L4 GPU Workshop gear, and available Footage Catalog — BEFORE building tests!
+    """
+    msg = director_message.strip()
+    if not msg:
+        raise ValueError("Say or type a question for the Squad.")
+
+    state = load_training_state(settings, storage)
+    ds = DepartmentProfileStore(settings, storage)
+
+    # 1. Summarize ALL ingested references & extracted effects across the board
+    ref_lines: list[str] = []
+    for idx, r in enumerate(state.references[:50], start=1):
+        eff_bits = "; ".join(
+            f"{e.name} [{', '.join(e.required_captains)}, {e.difficulty}]: {e.summary[:100]}"
+            for e in (r.effects or [])[:6]
+        )
+        ref_lines.append(f"{idx}. [{r.media_kind.upper()}] {r.title} -> {eff_bits or r.raw_description}")
+    refs_ctx = "\n".join(ref_lines) or "(No references ingested yet.)"
+
+    # 2. Live Captain profiles + verified Cloud Run L4 GPU Workshop gear
+    cap_ids = ["vfx_foundry", "set_matte", "3d_set_world"] if layer_id == "layer2_vfx" else ["vfx_foundry", "set_matte", "3d_set_world", "color_grade", "captions"]
+    cap_lines: list[str] = []
+    for cid in cap_ids:
+        p = ds.load(cid)
+        if p is None:
+            continue
+        tools_s = ", ".join(f"{t.name}({t.status})" for t in (p.tools_and_capabilities or [])[:8])
+        princ_s = "; ".join((p.principles_and_learnings or [])[-4:])
+        cap_lines.append(f"- [{cid}] ({p.captain_title}): tools=[{tools_s}] | learnings=[{princ_s}]")
+    caps_ctx = "\n".join(cap_lines)
+
+    # 3. Compact Footage Catalog summary (counts & top tags)
+    tag_counts: dict[str, int] = {}
+    for c in catalog_items:
+        for t in (c.tags or []):
+            tag_counts[t] = tag_counts.get(t, 0) + 1
+    top_tags = ", ".join(f"{k}({v})" for k, v in sorted(tag_counts.items(), key=lambda kv: -kv[1])[:18])
+    cat_ctx = f"{len(catalog_items)} real footage clips in studio catalog. Top tags: {top_tags or '(untagged)'}."
+
+    # 4. Recent discussion history
+    hist_lines = [
+        f"{'DIRECTOR ALEX' if m.role == 'director' else 'LAYER 2 SQUAD'}: {m.text}"
+        for m in state.discussion_history[-8:]
+    ]
+    hist_ctx = "\n".join(hist_lines) or "(Start of discussion.)"
+
+    prompt = (
+        "You are the **Layer 2 Cinema Squad** (`VFX Foundry Captain`, `Matte & Rotoscope Captain`, and `3D World & Camera Captain`) "
+        "sitting down with Director Alex & Tex in the Training Room to talk honestly about ALL their ingested visual references "
+        "and your team's real capabilities BEFORE launching practice renders.\n"
+        f"{format_constitution_for_prompt()}\n\n"
+        "VERIFIED CLOUD RUN NVIDIA L4 GPU WORKSHOP GEAR ALREADY INSTALLED & PASSED PROVING GROUND (10/10):\n"
+        "- `set_matte`: BiRefNet 1024px CUDA foreground cutout (7.5/10), OpenCV optical flow\n"
+        "- `3d_set_world`: Blender 4.3.2 OPTIX/CUDA GPU Cycles + GPU OIDN, 5 OpenVDB packs, 3 Poly Haven Night HDRIs, PBR textures, trimesh\n"
+        "- `vfx_foundry`: Python CUDA/PyTorch, Kornia, OpenCV, PIL, scikit-image, FFmpeg, PyAV, borderless matte grids, optical displacement\n"
+        "- NOT YET STOCKED: Physical torn-paper/crumpled-paper alpha overlay packs, hand-drawn animated scribble frame packs, grunge/halftone film-grain texture packs, custom CRT screen scanline shader packs (can be coded procedurally or sourced as CC0 assets).\n\n"
+        f"YOUR LIVE DEPARTMENT PROFILES:\n{caps_ctx}\n\n"
+        f"AVAILABLE STUDIO FOOTAGE CATALOG:\n{cat_ctx}\n\n"
+        f"ALL INGESTED TRAINING REFERENCES ({len(state.references)} total):\n{refs_ctx}\n\n"
+        f"RECENT CONVERSATION:\n{hist_ctx}\n\n"
+        f'DIRECTOR ALEX JUST ASKED:\n"""\n{msg}\n"""\n\n'
+        "Answer Alex like sharp, honest senior Hollywood department heads — ZERO flattery, ZERO vague hype:\n"
+        "- Speak directly to what patterns/vibes you see across the whole reference board.\n"
+        "- Be brutally clear about what the team can build RIGHT NOW on Cloud L4 GPU vs what needs prep (asset packs, code upgrades, or specific filming with Tex on set!).\n"
+        "- Recommend the smartest first 3–5 concrete effects to test.\n"
+        "- Only include `suggested_upgrades` if there are real missing tools/assets worth queuing for batch upgrade.\n"
+        "Return ONLY valid JSON:\n"
+        '{"reply": "Clear, direct multi-sentence squad response addressing Alex exact question", '
+        '"ready_now": ["Effect name — why we can nail it today with current gear"], '
+        '"needs_prep": ["Effect name — exact missing asset/tool/filming requirement"], '
+        '"recommended_first_tests": ["Concrete effect name from the references to test first"], '
+        '"suggested_upgrades": [{"node_id": "vfx_foundry|set_matte|3d_set_world", "text": "Concrete upgrade or asset pack to add"}]}'
+    )
+    raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.2)
+    data = _extract_json(raw)
+
+    dir_msg = TrainingDiscussionMessage(
+        msg_id=_short_id("dmsg", msg[:30]),
+        role="director",
+        text=msg,
+    )
+    sugg_ups = [
+        {"node_id": str(u.get("node_id") or "vfx_foundry"), "text": str(u.get("text") or "").strip()}
+        for u in (data.get("suggested_upgrades") or [])
+        if isinstance(u, dict) and str(u.get("text") or "").strip()
+    ][:6]
+    squad_msg = TrainingDiscussionMessage(
+        msg_id=_short_id("smsg", str(data.get("reply") or "")[:30]),
+        role="squad",
+        text=str(data.get("reply") or "Reviewed your references against our current Workshop gear.").strip(),
+        ready_now=[str(x).strip() for x in (data.get("ready_now") or []) if str(x).strip()][:8],
+        needs_prep=[str(x).strip() for x in (data.get("needs_prep") or []) if str(x).strip()][:8],
+        recommended_first_tests=[str(x).strip() for x in (data.get("recommended_first_tests") or []) if str(x).strip()][:6],
+        suggested_upgrades=sugg_ups,
+    )
+
+    state.discussion_history = (state.discussion_history + [dir_msg, squad_msg])[-24:]
+    save_training_state(state, settings, storage)
+
+    queued_receipts: list[str] = []
+    if queue_suggested_upgrades and sugg_ups:
+        valid_l2 = {"vfx_foundry", "set_matte", "3d_set_world"}
+        for up in sugg_ups:
+            nid = up["node_id"] if up["node_id"] in valid_l2 else "vfx_foundry"
+            prof = ds.load(nid)
+            if prof is not None:
+                prof.director_feedback.append(
+                    DirectorFeedbackItem(
+                        item_id=_short_id("trn_disc", f"{nid}:{up['text'][:40]}"),
+                        text=f"[Training Discussion Prep] {up['text']}",
+                        category="upgrade",
+                        status="approved",
+                        director_note=msg[:240],
+                    )
+                )
+                ds.save(prof)
+                queued_receipts.append(f"Pipeline [{nid}] queued prep upgrade: {up['text'][:100]}")
+
+    # Silent fly-on-the-wall Blind Critic absorbs Alex's aesthetic direction quietly!
+    _silent_fly_on_the_wall_critic_absorb(
+        effect_name="Training Reference Board Discussion",
+        director_feedback=msg,
+        outcome="iterate",
+        settings=settings,
+        storage=storage,
+        gemini=gemini,
+    )
+
+    return {
+        "director_message": dir_msg.model_dump(mode="json"),
+        "squad_message": squad_msg.model_dump(mode="json"),
+        "queued_receipts": queued_receipts,
+        "state": state.model_dump(mode="json"),
     }

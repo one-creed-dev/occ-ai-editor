@@ -11,6 +11,7 @@ import {
   Layers,
   Link2,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   Rocket,
@@ -91,6 +92,10 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
   const [tasteNote, setTasteNote] = useState("");
   const [graduating, setGraduating] = useState(false);
   const [parkingGap, setParkingGap] = useState(false);
+
+  // Squad Discussion across ALL ingested references & team capabilities
+  const [discussInput, setDiscussInput] = useState("");
+  const [discussing, setDiscussing] = useState(false);
 
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -351,6 +356,29 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
     }
   };
 
+  const handleDiscussWithSquad = async (overrideMsg?: string, queueUpgrades = false) => {
+    const txt = (overrideMsg ?? discussInput).trim();
+    if (!txt) return;
+    setDiscussing(true);
+    setError(null);
+    try {
+      const res = await api.discussTrainingWithSquad({
+        message: txt,
+        layer_id: layerId,
+        queue_suggested_upgrades: queueUpgrades,
+      });
+      setState(res.state);
+      setDiscussInput("");
+      if (res.queued_receipts.length > 0) {
+        setBanner(`Queued ${res.queued_receipts.length} prep upgrade(s) straight onto Pipeline for batch execution!`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Squad discussion failed");
+    } finally {
+      setDiscussing(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* 1. HEADER & LAYER SQUAD BAR */}
@@ -571,6 +599,149 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
         )}
       </section>
 
+      {/* 1.5. LAYER 2 SQUAD DISCUSSION BAR (TALK ACROSS ALL REFERENCES & CAPABILITIES BEFORE BUILDING!) */}
+      <section className="rounded-2xl border border-violet-500/30 bg-violet-500/[0.04] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-violet-300">
+              <MessageSquare className="h-4 w-4" />
+              Squad Discussion · Talk Across All {state?.references.length || 0} References &amp; Team Capabilities
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              Ask the Layer 2 Squad (`VFX Foundry` + `Matte` + `3D World`) what patterns they see across your whole board,
+              what they can nail today vs what needs prep/assets/filming, and which tests to run first.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={discussing || !state || state.references.length === 0}
+            onClick={() =>
+              void handleDiscussWithSquad(
+                "Look across ALL our ingested references as a whole: what styles/effects do you see, what can our team build cleanly right now with our installed Cloud GPU tools, what needs missing assets/upgrades or special filming with Tex first, and which 3–5 tests should we run first?"
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/50 bg-violet-500/20 px-3 py-1.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-45 transition"
+          >
+            {discussing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            Audit Whole Board &amp; Capabilities
+          </button>
+        </div>
+
+        {/* Voice + Text Discussion Bar */}
+        <div className="flex flex-wrap items-center gap-2">
+          <VoiceMicButton
+            disabled={discussing}
+            onTranscript={(spoken) => {
+              const full = discussInput.trim() ? `${discussInput.trim()} ${spoken}` : spoken;
+              setDiscussInput(full);
+              void handleDiscussWithSquad(full);
+            }}
+          />
+          <input
+            type="text"
+            value={discussInput}
+            onChange={(e) => setDiscussInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !discussing) void handleDiscussWithSquad();
+            }}
+            placeholder="Speak or ask the Squad across all references (e.g. 'Which of these mixed-media effects can we pull off right now?')..."
+            className="flex-1 min-w-[240px] rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={discussing || !discussInput.trim()}
+            onClick={() => void handleDiscussWithSquad()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500 px-4 py-2 text-xs font-bold text-white hover:bg-violet-400 disabled:opacity-45 transition"
+          >
+            {discussing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            {discussing ? "Squad Thinking..." : "Ask Squad"}
+          </button>
+        </div>
+
+        {/* Discussion Thread */}
+        {state?.discussion_history && state.discussion_history.length > 0 && (
+          <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+            {state.discussion_history.map((m) => (
+              <div
+                key={m.msg_id}
+                className={`rounded-xl border p-3.5 space-y-2.5 text-xs ${
+                  m.role === "director"
+                    ? "border-amber-500/30 bg-amber-500/[0.06] ml-6"
+                    : "border-zinc-800 bg-zinc-950/90 mr-4"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider">
+                  <span className={m.role === "director" ? "text-amber-300" : "text-violet-300"}>
+                    {m.role === "director" ? "Director Alex" : "Layer 2 Squad (VFX · Matte · 3D)"}
+                  </span>
+                </div>
+                <p className="text-zinc-100 leading-relaxed whitespace-pre-line">{m.text}</p>
+
+                {m.role === "squad" &&
+                  ((m.ready_now && m.ready_now.length > 0) || (m.needs_prep && m.needs_prep.length > 0)) && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                      {m.ready_now && m.ready_now.length > 0 && (
+                        <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] p-2.5 space-y-1">
+                          <div className="text-[10px] font-bold uppercase text-emerald-300">Ready to Test Today</div>
+                          <ul className="space-y-1 text-[11px] text-zinc-200 list-disc pl-3.5">
+                            {m.ready_now.map((x, i) => (
+                              <li key={i}>{x}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {m.needs_prep && m.needs_prep.length > 0 && (
+                        <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.05] p-2.5 space-y-1">
+                          <div className="text-[10px] font-bold uppercase text-amber-300">Needs Prep / Assets / Filming</div>
+                          <ul className="space-y-1 text-[11px] text-zinc-300 list-disc pl-3.5">
+                            {m.needs_prep.map((x, i) => (
+                              <li key={i}>{x}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                {m.role === "squad" && m.recommended_first_tests && m.recommended_first_tests.length > 0 && (
+                  <div className="text-[11px] text-cyan-200">
+                    <strong>Recommended First Tests:</strong> {m.recommended_first_tests.join(" · ")}
+                  </div>
+                )}
+
+                {m.role === "squad" && m.suggested_upgrades && m.suggested_upgrades.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/25 bg-violet-500/[0.06] p-2.5">
+                    <div className="text-[11px] text-zinc-300 space-y-0.5">
+                      <div className="text-[10px] font-bold uppercase text-violet-300">
+                        Suggested Prep Upgrades ({m.suggested_upgrades.length})
+                      </div>
+                      {m.suggested_upgrades.map((u, i) => (
+                        <div key={i}>
+                          <span className="font-mono text-violet-200">[{u.node_id}]</span> {u.text}
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={discussing}
+                      onClick={() =>
+                        void handleDiscussWithSquad(
+                          "Queue those exact prep upgrades onto Pipeline so we can batch execute them!",
+                          true
+                        )
+                      }
+                      className="shrink-0 rounded-lg border border-violet-400 bg-violet-500/25 px-3 py-1.5 text-[11px] font-semibold text-violet-100 hover:bg-violet-500/35"
+                    >
+                      Queue Upgrades to Pipeline
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* 2. REFERENCE BREAKDOWN ("TELL ME EVERYTHING YOU SAW") */}
       {state && state.references.length > 0 && (
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-4">
@@ -685,8 +856,20 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
         </section>
       )}
 
-      {/* 3. SIDE-BY-SIDE PRACTICE STAGE */}
-      {activeSession && (
+      {/* 3. SIDE-BY-SIDE PRACTICE TEST STAGE (ALWAYS VISIBLE SO YOU KNOW WHERE TESTS APPEAR!) */}
+      {!activeSession ? (
+        <section className="rounded-2xl border border-dashed border-amber-500/35 bg-zinc-900/30 p-6 text-center space-y-1.5">
+          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-300">
+            <Play className="h-3.5 w-3.5" />
+            2. Practice Test Stage (Side-by-Side Reference vs Tex Output)
+          </div>
+          <p className="text-xs text-zinc-400 max-w-xl mx-auto">
+            This is where every 4-second Cloud GPU practice test plays side-by-side against your reference clip — with
+            voice feedback to iterate, <strong>Graduate to Catalog</strong>, and <strong>Log Gap &amp; Move On</strong>.
+            Click <strong>Recreate With Our Catalog (Cloud GPU)</strong> on any effect card above to launch your first test here!
+          </p>
+        </section>
+      ) : (
         <section className="rounded-2xl border border-amber-500/30 bg-zinc-900/50 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5">

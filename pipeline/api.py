@@ -2952,6 +2952,32 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/training/discuss")
+    def training_discuss_with_squad(body: dict[str, Any]) -> dict[str, Any]:
+        """Talk to the Layer 2 Squad across ALL ingested references & team capabilities before building tests."""
+        from core.gemini_client import GeminiRouter
+        from core.training_room import discuss_training_references_with_squad
+
+        orch = get_orch()
+        docs = orch.stage2.catalog.list(FOOTAGE_COLLECTION)
+        cat_items = [FootageCatalogItem.model_validate(d) for d in docs]
+        try:
+            res = discuss_training_references_with_squad(
+                director_message=str(body.get("message") or ""),
+                layer_id=str(body.get("layer_id") or "layer2_vfx"),
+                catalog_items=cat_items,
+                queue_suggested_upgrades=bool(body.get("queue_suggested_upgrades", False)),
+                settings=cfg,
+                storage=orch.storage,
+                gemini=GeminiRouter(cfg),
+            )
+            res["state"] = _decorate_training_state(res["state"])
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

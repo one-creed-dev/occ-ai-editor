@@ -2976,6 +2976,25 @@ def create_app(settings: OCCSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/training/queue-upgrades")
+    def training_queue_upgrades_direct(body: dict[str, Any]) -> dict[str, Any]:
+        """Instantly queue Squad-suggested prep upgrades directly onto Captains' real Pipeline profiles (<1s)."""
+        from core.training_room import queue_training_upgrades_direct
+
+        orch = get_orch()
+        upgrades = body.get("upgrades") or []
+        if not isinstance(upgrades, list) or not upgrades:
+            raise HTTPException(status_code=400, detail="Provide at least one upgrade item to queue.")
+        try:
+            return queue_training_upgrades_direct(
+                upgrades=upgrades,
+                director_note=str(body.get("director_note") or ""),
+                settings=cfg,
+                storage=orch.storage,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.get("/api/captains/roster")
     def captains_roster(project_id: str | None = None) -> dict[str, Any]:
         """Return all 8 Node Captains, their tool benches, Brain rule counts, and capability model routing."""

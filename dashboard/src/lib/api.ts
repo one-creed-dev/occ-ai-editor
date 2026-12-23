@@ -895,6 +895,8 @@ export interface TrainingReferenceItem {
 export interface TrainingPracticeAttemptItem {
   attempt_num: number;
   status: "queued" | "running" | "completed" | "failed";
+  progress_pct?: number;
+  stage_label?: string;
   execution_name: string;
   lane_split: Record<string, string>;
   python_recipe_code: string;
@@ -954,6 +956,7 @@ export interface TrainingDiscussionMessageItem {
   ready_now?: string[];
   needs_prep?: string[];
   recommended_first_tests?: string[];
+  recommended_test_targets?: { ref_id: string; effect_id: string; label: string }[];
   suggested_upgrades?: { node_id: string; text: string }[];
   created_at: string;
 }
@@ -1945,6 +1948,14 @@ export const api = {
       queued_receipts: string[];
       state: TrainingRoomStateResponse;
     }>("/api/training/discuss", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  queueTrainingUpgrades: (payload: {
+    upgrades: { node_id: string; text: string }[];
+    director_note?: string;
+  }) =>
+    apiFetch<{ queued_receipts: string[]; count: number }>("/api/training/queue-upgrades", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

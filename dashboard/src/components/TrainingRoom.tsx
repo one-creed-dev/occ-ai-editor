@@ -96,6 +96,12 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
   // Squad Discussion across ALL ingested references & team capabilities
   const [discussInput, setDiscussInput] = useState("");
   const [discussing, setDiscussing] = useState(false);
+  const [discussElapsedSec, setDiscussElapsedSec] = useState(0);
+  const [practiceElapsedSec, setPracticeElapsedSec] = useState(0);
+  const [launchingLabel, setLaunchingLabel] = useState<string>("");
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [queuedMsgIds, setQueuedMsgIds] = useState<Record<string, boolean>>({});
+  const [queuingMsgId, setQueuingMsgId] = useState<string | null>(null);
 
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -134,21 +140,109 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
       ? activeSession.attempts[activeSession.attempts.length - 1]
       : null;
 
-  // Auto-poll every 5s while a Cloud GPU practice render or background link batch is running!
+  const activeRenderingSessions = (state?.sessions || []).filter((s) => {
+    const last = s.attempts[s.attempts.length - 1];
+    return s.status === "rendering" || last?.status === "running" || last?.status === "queued";
+  });
+
+  // Live 1s timers so every progress bar ticks smoothly in real time
+  useEffect(() => {
+    if (!discussing) {
+      setDiscussElapsedSec(0);
+      return;
+    }
+    const t = setInterval(() => setDiscussElapsedSec((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [discussing]);
+
+  useEffect(() => {
+    if (!practiceLoading) {
+      setPracticeElapsedSec(0);
+      return;
+    }
+    const t = setInterval(() => setPracticeElapsedSec((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [practiceLoading]);
+
+  useEffect(() => {
+    if (activeRenderingSessions.length === 0) return;
+    setNowMs(Date.now());
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [activeRenderingSessions.length]);
+
+  // Auto-poll every 3s while ANY Cloud GPU practice render or background link batch is running!
   useEffect(() => {
     const busy =
       ingesting ||
       practiceLoading ||
-      (liveActivity?.status === "running" && liveActivity.active_phase.startsWith("Training")) ||
-      activeSession?.status === "rendering" ||
-      latestAttempt?.status === "running" ||
-      latestAttempt?.status === "queued";
+      activeRenderingSessions.length > 0 ||
+      (liveActivity?.status === "running" && liveActivity.active_phase.startsWith("Training"));
     if (!busy) return;
     const t = setInterval(() => {
       void load();
-    }, 5000);
+    }, 3000);
     return () => clearInterval(t);
-  }, [ingesting, practiceLoading, liveActivity?.status, liveActivity?.active_phase, activeSession?.status, latestAttempt?.status, load]);
+  }, [ingesting, practiceLoading, activeRenderingSessions.length, liveActivity?.status, liveActivity?.active_phase, load]);
+
+  const formatTimer = (secs: number) => {
+    const s = Math.max(0, Math.floor(secs));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r.toString().padStart(2, "0")}`;
+  };
+
+  const resolveRecommendedTargets = (
+    m: NonNullable<TrainingRoomStateResponse["discussion_history"]>[number]
+  ): { ref_id: string; effect_id: string; label: string }[] => {
+    if (m.recommended_test_targets && m.recommended_test_targets.length > 0) {
+      return m.recommended_test_targets;
+    }
+    const refs = state?.references || [];
+    if (refs.length === 0 || !m.recommended_first_tests || m.recommended_first_tests.length === 0) {
+      return [];
+    }
+    const out: { ref_id: string; effect_id: string; label: string }[] = [];
+    for (const raw of m.recommended_first_tests) {
+      const refNumMatch = raw.match(/Ref\s*#?(\d+)/i);
+      const low = raw.toLowerCase();
+      let matchedRef: TrainingReferenceItem | undefined;
+      if (refNumMatch) {
+        const idx = parseInt(refNumMatch[1], 10) - 1;
+        if (idx >= 0 && idx < refs.length) matchedRef = refs[idx];
+      }
+      let matchedEff = matchedRef?.effects?.[0];
+      if (matchedRef && matchedRef.effects.length > 1) {
+        const exact = matchedRef.effects.find((e) =>
+          low.includes(e.name.toLowerCase().slice(0, 14)) ||
+          e.name.toLowerCase().split(/\s+/).some((w) => w.length > 4 && low.includes(w))
+        );
+        if (exact) matchedEff = exact;
+      }
+      if (!matchedRef) {
+        for (const r of refs) {
+          const hit = r.effects.find(
+            (e) =>
+              low.includes(e.name.toLowerCase().slice(0, 14)) ||
+              e.name.toLowerCase().includes(low.split("(")[0].trim().slice(0, 14))
+          );
+          if (hit) {
+            matchedRef = r;
+            matchedEff = hit;
+            break;
+          }
+        }
+      }
+      if (matchedRef && matchedEff) {
+        out.push({
+          ref_id: matchedRef.ref_id,
+          effect_id: matchedEff.effect_id,
+          label: raw.length > 64 ? `${raw.slice(0, 61)}...` : raw,
+        });
+      }
+    }
+    return out;
+  };
 
   const activeRef: TrainingReferenceItem | null =
     state?.references.find((r) => r.ref_id === selectedRefId) || state?.references[0] || null;
@@ -245,8 +339,9 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
     }
   };
 
-  const handleStartPractice = async (refId: string, effectId: string, extraNote = "") => {
+  const handleStartPractice = async (refId: string, effectId: string, extraNote = "", label = "") => {
     setPracticeLoading(true);
+    setLaunchingLabel(label || effectId);
     setError(null);
     setBanner(null);
     try {
@@ -268,6 +363,30 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
       setError(err instanceof Error ? err.message : "Failed to launch practice render");
     } finally {
       setPracticeLoading(false);
+      setLaunchingLabel("");
+    }
+  };
+
+  const handleQueueUpgradesDirect = async (
+    msgId: string,
+    upgrades: { node_id: string; text: string }[]
+  ) => {
+    if (upgrades.length === 0) return;
+    setQueuingMsgId(msgId);
+    setError(null);
+    try {
+      const res = await api.queueTrainingUpgrades({
+        upgrades,
+        director_note: "Approved directly from Training Room Squad Discussion",
+      });
+      setQueuedMsgIds((prev) => ({ ...prev, [msgId]: true }));
+      setBanner(
+        `Queued ${res.count} prep upgrade(s) straight onto Pipeline (${res.queued_receipts.join(" · ")}) — ready for batch Execute All Approved!`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not queue upgrades to Pipeline");
+    } finally {
+      setQueuingMsgId(null);
     }
   };
 
@@ -589,15 +708,113 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
             {error}
           </div>
         )}
-        {liveActivity && liveActivity.status === "running" && liveActivity.active_phase.startsWith("Training") && (
-          <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200 flex items-center gap-2">
-            <Loader2 className="h-4 w-4 animate-spin shrink-0 text-sky-400" />
-            <span>
-              <strong>{liveActivity.active_phase}:</strong> {liveActivity.active_detail}
-            </span>
-          </div>
-        )}
+        {liveActivity && liveActivity.status === "running" && liveActivity.active_phase.startsWith("Training") && (() => {
+          const fracMatch = liveActivity.active_detail.match(/(\d+)\s*\/\s*(\d+)/);
+          const pct = fracMatch
+            ? Math.min(98, Math.max(5, Math.round((parseInt(fracMatch[1], 10) / Math.max(1, parseInt(fracMatch[2], 10))) * 100)))
+            : null;
+          return (
+            <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-200 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0 text-sky-400" />
+                  <span>
+                    <strong>{liveActivity.active_phase}:</strong> {liveActivity.active_detail}
+                  </span>
+                </div>
+                {pct !== null && <span className="font-mono text-[11px] font-bold text-sky-300">{pct}%</span>}
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/90">
+                <div
+                  className={`h-full rounded-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-all duration-500 ${
+                    pct === null ? "w-2/3 animate-pulse" : ""
+                  }`}
+                  style={pct !== null ? { width: `${pct}%` } : undefined}
+                />
+              </div>
+            </div>
+          );
+        })()}
       </section>
+
+      {/* LIVE CLOUD RUN L4 GPU PRACTICE PROGRESS BAR PANEL */}
+      {(practiceLoading || activeRenderingSessions.length > 0) && (
+        <section className="rounded-2xl border border-cyan-500/40 bg-cyan-500/[0.06] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-cyan-300">
+              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+              Active Cloud Run NVIDIA L4 GPU Practice Jobs
+            </div>
+            <span className="text-[11px] text-zinc-400">Auto-refreshing every 3s · 0% local laptop load</span>
+          </div>
+
+          {practiceLoading && (
+            <div className="rounded-xl border border-cyan-500/30 bg-zinc-950/90 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-cyan-200">
+                  Authoring recipe &amp; picking catalog clips{launchingLabel ? ` for '${launchingLabel}'` : ""}...
+                </span>
+                <span className="font-mono text-[11px] text-cyan-300">
+                  {Math.min(28, 8 + practiceElapsedSec)}% · {formatTimer(practiceElapsedSec)}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-violet-400 transition-all duration-700"
+                  style={{ width: `${Math.min(28, 8 + practiceElapsedSec)}%` }}
+                />
+              </div>
+              <div className="text-[11px] text-zinc-400">
+                Step 1/4: Layer 2 Squad reading Footage Catalog + writing BiRefNet / Blender Cycles / VFX script before booting NVIDIA L4 GPU...
+              </div>
+            </div>
+          )}
+
+          {activeRenderingSessions.map((sess) => {
+            const att = sess.attempts[sess.attempts.length - 1];
+            const startedMs = att?.created_at ? Date.parse(att.created_at) : nowMs;
+            const liveSecs = Math.max(0, Math.round((nowMs - startedMs) / 1000));
+            const basePct = att?.progress_pct || 35;
+            const smoothPct = Math.min(95, Math.max(basePct, Math.min(basePct + Math.floor(liveSecs / 4), 92)));
+            return (
+              <div key={sess.session_id} className="rounded-xl border border-cyan-500/30 bg-zinc-950/90 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-zinc-100">{sess.effect_name}</span>
+                    <span className="rounded-md bg-cyan-500/15 border border-cyan-500/30 px-1.5 py-0.5 text-[10px] font-mono text-cyan-300">
+                      Attempt #{att?.attempt_num || 1}
+                    </span>
+                    {att?.execution_name && (
+                      <span className="text-[10px] font-mono text-zinc-500">{att.execution_name}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-[11px] font-bold text-cyan-300">
+                      {smoothPct}% · {formatTimer(liveSecs)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSessionId(sess.session_id)}
+                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-semibold text-zinc-200 hover:border-cyan-400"
+                    >
+                      View Stage
+                    </button>
+                  </div>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 transition-all duration-700"
+                    style={{ width: `${smoothPct}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-zinc-300">
+                  {att?.stage_label || "Booting Cloud Run NVIDIA L4 GPU & rendering 4s practice test..."}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
 
       {/* 1.5. LAYER 2 SQUAD DISCUSSION BAR (TALK ACROSS ALL REFERENCES & CAPABILITIES BEFORE BUILDING!) */}
       <section className="rounded-2xl border border-violet-500/30 bg-violet-500/[0.04] p-5 space-y-4">
@@ -654,9 +871,39 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
             className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500 px-4 py-2 text-xs font-bold text-white hover:bg-violet-400 disabled:opacity-45 transition"
           >
             {discussing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-            {discussing ? "Squad Thinking..." : "Ask Squad"}
+            {discussing ? `Squad Thinking (${formatTimer(discussElapsedSec)})...` : "Ask Squad"}
           </button>
         </div>
+
+        {/* Squad Discussion Thinking Progress Bar */}
+        {discussing && (() => {
+          const pct = Math.min(94, Math.max(10, Math.round((discussElapsedSec / 32) * 90) + 10));
+          const stepTxt =
+            discussElapsedSec < 8
+              ? `Reading all ${state?.references.length || 0} references & ${footage.length || 520} catalog clips...`
+              : discussElapsedSec < 18
+                ? "Cross-checking installed Cloud Run L4 GPU Workshop gear (BiRefNet · Blender Cycles · Kornia)..."
+                : "Drafting Layer 2 Squad breakdown & clickable first-test targets...";
+          return (
+            <div className="rounded-xl border border-violet-500/35 bg-zinc-950/90 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-2 font-semibold text-violet-200">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+                  {stepTxt}
+                </span>
+                <span className="font-mono text-[11px] font-bold text-violet-300">
+                  {pct}% · {formatTimer(discussElapsedSec)}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-violet-500 via-fuchsia-400 to-cyan-400 transition-all duration-700"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Discussion Thread */}
         {state?.discussion_history && state.discussion_history.length > 0 && (
@@ -703,11 +950,52 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                     </div>
                   )}
 
-                {m.role === "squad" && m.recommended_first_tests && m.recommended_first_tests.length > 0 && (
-                  <div className="text-[11px] text-cyan-200">
-                    <strong>Recommended First Tests:</strong> {m.recommended_first_tests.join(" · ")}
-                  </div>
-                )}
+                {m.role === "squad" && m.recommended_first_tests && m.recommended_first_tests.length > 0 && (() => {
+                  const targets = resolveRecommendedTargets(m);
+                  return (
+                    <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/[0.05] p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                          Recommended First Tests · Click to Actually Launch on Cloud Run L4 GPU
+                        </span>
+                        {targets.length > 1 && (
+                          <button
+                            type="button"
+                            disabled={practiceLoading}
+                            onClick={async () => {
+                              for (const t of targets.slice(0, 3)) {
+                                await handleStartPractice(t.ref_id, t.effect_id, "", t.label);
+                              }
+                            }}
+                            className="rounded-lg border border-cyan-400/60 bg-cyan-500/20 px-2.5 py-1 text-[10px] font-bold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-45"
+                          >
+                            ▶ Launch Top {Math.min(3, targets.length)} on L4 GPU
+                          </button>
+                        )}
+                      </div>
+                      {targets.length > 0 ? (
+                        <div className="flex flex-wrap gap-2">
+                          {targets.map((t, idx) => (
+                            <button
+                              key={`${t.ref_id}_${t.effect_id}_${idx}`}
+                              type="button"
+                              disabled={practiceLoading}
+                              onClick={() => void handleStartPractice(t.ref_id, t.effect_id, "", t.label)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-zinc-950/90 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 hover:border-cyan-400 hover:bg-cyan-500/15 disabled:opacity-45 transition"
+                            >
+                              <Play className="h-3 w-3 text-cyan-400" />
+                              {t.label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-cyan-200">
+                          {m.recommended_first_tests.join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {m.role === "squad" && m.suggested_upgrades && m.suggested_upgrades.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/25 bg-violet-500/[0.06] p-2.5">
@@ -723,16 +1011,19 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                     </div>
                     <button
                       type="button"
-                      disabled={discussing}
-                      onClick={() =>
-                        void handleDiscussWithSquad(
-                          "Queue those exact prep upgrades onto Pipeline so we can batch execute them!",
-                          true
-                        )
-                      }
-                      className="shrink-0 rounded-lg border border-violet-400 bg-violet-500/25 px-3 py-1.5 text-[11px] font-semibold text-violet-100 hover:bg-violet-500/35"
+                      disabled={queuingMsgId === m.msg_id || Boolean(queuedMsgIds[m.msg_id])}
+                      onClick={() => void handleQueueUpgradesDirect(m.msg_id, m.suggested_upgrades || [])}
+                      className={`shrink-0 rounded-lg border px-3 py-1.5 text-[11px] font-semibold transition ${
+                        queuedMsgIds[m.msg_id]
+                          ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                          : "border-violet-400 bg-violet-500/25 text-violet-100 hover:bg-violet-500/35"
+                      }`}
                     >
-                      Queue Upgrades to Pipeline
+                      {queuedMsgIds[m.msg_id]
+                        ? "✓ Queued to Pipeline"
+                        : queuingMsgId === m.msg_id
+                          ? "Queuing..."
+                          : "Queue Upgrades to Pipeline"}
                     </button>
                   </div>
                 )}
@@ -1004,12 +1295,49 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                       {latestAttempt.error_message}
                     </pre>
                   </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-2 text-xs text-sky-300">
-                    <Loader2 className="h-6 w-6 animate-spin" />
-                    <span>Rendering 4s practice test on Cloud Run NVIDIA L4 GPU (~45–90s)...</span>
-                  </div>
-                )}
+                ) : (() => {
+                  const startedMs = latestAttempt?.created_at ? Date.parse(latestAttempt.created_at) : nowMs;
+                  const liveSecs = Math.max(0, Math.round((nowMs - startedMs) / 1000));
+                  const basePct = latestAttempt?.progress_pct || 30;
+                  const smoothPct = Math.min(95, Math.max(basePct, Math.min(basePct + Math.floor(liveSecs / 4), 92)));
+                  return (
+                    <div className="w-full max-w-md px-6 space-y-3 text-center">
+                      <div className="flex items-center justify-center gap-2 text-xs font-bold text-cyan-300">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Cloud Run NVIDIA L4 GPU · {smoothPct}%</span>
+                        <span className="font-mono text-zinc-400">({formatTimer(liveSecs)})</span>
+                      </div>
+                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-900 border border-zinc-800">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 transition-all duration-700"
+                          style={{ width: `${smoothPct}%` }}
+                        />
+                      </div>
+                      <div className="text-[11px] text-zinc-300">
+                        {latestAttempt?.stage_label || "Rendering 4s practice test on NVIDIA L4 GPU (~45–90s)..."}
+                      </div>
+                      <div className="grid grid-cols-4 gap-1 text-[9px] font-mono">
+                        {[
+                          { min: 20, label: "1. Recipe" },
+                          { min: 35, label: "2. L4 Boot" },
+                          { min: 60, label: "3. GPU Render" },
+                          { min: 88, label: "4. MP4 Upload" },
+                        ].map((st) => (
+                          <div
+                            key={st.label}
+                            className={`rounded px-1 py-0.5 border ${
+                              smoothPct >= st.min
+                                ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
+                                : "border-zinc-800 bg-zinc-900 text-zinc-500"
+                            }`}
+                          >
+                            {st.label}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           </div>

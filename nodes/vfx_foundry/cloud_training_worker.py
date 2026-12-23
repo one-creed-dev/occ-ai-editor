@@ -196,6 +196,24 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
     code = str(job.get("python_recipe_code") or "")
     out_gcs_key = str(job["output_gcs_key"])
 
+    def _set_progress(pct: int, stage_label: str, status: str = "running") -> None:
+        try:
+            st_cur = load_training_state(s, st)
+            s_cur = next((x for x in st_cur.sessions if x.session_id == session_id), None)
+            if s_cur is not None:
+                a_cur = next((a for a in s_cur.attempts if a.attempt_num == attempt_num), None)
+                if a_cur is not None:
+                    a_cur.status = status  # type: ignore[assignment]
+                    a_cur.progress_pct = pct
+                    a_cur.stage_label = stage_label
+                    a_cur.elapsed_s = round(time.time() - t0, 1)
+                    a_cur.updated_at = _now_iso()
+                s_cur.updated_at = _now_iso()
+                save_training_state(st_cur, s, st)
+        except Exception as _pe:
+            print(f"[Cloud Training Worker progress warn] {_pe}", flush=True)
+
+    _set_progress(45, f"NVIDIA L4 GPU booted · Materializing {len(clip_uris)} catalog clip(s)...")
     record_studio_activity(
         settings=s,
         storage=st,
@@ -213,6 +231,7 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
     out_uri = ""
     try:
         clip_paths = [st.materialize_uri(u, sess_dir / "clips") for u in clip_uris]
+        _set_progress(62, f"Running Layer 2 Squad recipe for '{effect_name}' on NVIDIA L4 GPU...")
         ns: dict[str, Any] = {}
         exec(compile(code, f"training_{session_id}_a{attempt_num}.py", "exec"), ns)
         fn = ns.get("render_training_effect")
@@ -227,6 +246,7 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
         fn(clip_paths, sess_dir, out_mp4, helpers)
         if not out_mp4.exists() or out_mp4.stat().st_size < 1024:
             raise RuntimeError("Training effect script completed without writing a valid output MP4.")
+        _set_progress(88, "Encoding complete · Uploading 1:1 practice MP4 to Studio...")
         out_uri = st.upload_file(out_mp4, s.bucket_proxies, out_gcs_key)
     except Exception as exc:
         err_msg = f"{exc}\n{traceback.format_exc()[-500:]}"
@@ -242,9 +262,13 @@ def run_cloud_training_job(job_uri: str) -> dict[str, Any]:
             att.updated_at = _now_iso()
             if out_uri and not err_msg:
                 att.status = "completed"
+                att.progress_pct = 100
+                att.stage_label = f"Practice render ready ({elapsed}s on L4 GPU)"
                 att.output_video_uri = out_uri
             else:
                 att.status = "failed"
+                att.progress_pct = 100
+                att.stage_label = "Attempt hit execution error — inspect traceback & iterate"
                 att.error_message = err_msg[:800]
         sess.status = "review"
         sess.updated_at = _now_iso()

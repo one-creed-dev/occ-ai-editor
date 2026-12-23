@@ -116,6 +116,8 @@ class TrainingReference(BaseModel):
 class TrainingPracticeAttempt(BaseModel):
     attempt_num: int
     status: Literal["queued", "running", "completed", "failed"] = "queued"
+    progress_pct: int = 0
+    stage_label: str = ""
     execution_name: str = ""
     lane_split: dict[str, str] = Field(default_factory=dict)
     python_recipe_code: str = ""
@@ -171,6 +173,7 @@ class TrainingDiscussionMessage(BaseModel):
     ready_now: list[str] = Field(default_factory=list)
     needs_prep: list[str] = Field(default_factory=list)
     recommended_first_tests: list[str] = Field(default_factory=list)
+    recommended_test_targets: list[dict[str, str]] = Field(default_factory=list)
     suggested_upgrades: list[dict[str, str]] = Field(default_factory=list)
     created_at: str = Field(default_factory=_now_iso)
 
@@ -1380,6 +1383,8 @@ def start_or_iterate_training_session(
     attempt = TrainingPracticeAttempt(
         attempt_num=next_num,
         status="queued",
+        progress_pct=25,
+        stage_label="Squad authored recipe · Dispatching to Cloud Run NVIDIA L4 GPU...",
         lane_split=lane_split,
         python_recipe_code=code,
         captain_notes=notes,
@@ -1434,6 +1439,8 @@ def start_or_iterate_training_session(
         pass
     attempt.execution_name = exec_name
     attempt.status = "running"
+    attempt.progress_pct = 35
+    attempt.stage_label = f"Cloud Run NVIDIA L4 GPU booted ({exec_name or 'dispatching'})..."
     save_training_state(state, settings, storage)
 
     record_studio_activity(
@@ -1689,13 +1696,17 @@ def discuss_training_references_with_squad(
     state = load_training_state(settings, storage)
     ds = DepartmentProfileStore(settings, storage)
 
-    # 1. Summarize ALL ingested references & extracted effects across the board
+    # 1. Summarize ALL ingested references & extracted effects across the board (with exact IDs for 1-click Launch)
     ref_lines: list[str] = []
+    valid_targets: dict[tuple[str, str], str] = {}
     for idx, r in enumerate(state.references[:50], start=1):
-        eff_bits = "; ".join(
-            f"{e.name} [{', '.join(e.required_captains)}, {e.difficulty}]: {e.summary[:100]}"
-            for e in (r.effects or [])[:6]
-        )
+        eff_bits_list: list[str] = []
+        for e in (r.effects or [])[:6]:
+            valid_targets[(r.ref_id, e.effect_id)] = f"{e.name} ({r.title[:36]})"
+            eff_bits_list.append(
+                f"{e.name} (ref_id={r.ref_id}, effect_id={e.effect_id}) [{', '.join(e.required_captains)}, {e.difficulty}]: {e.summary[:90]}"
+            )
+        eff_bits = "; ".join(eff_bits_list)
         ref_lines.append(f"{idx}. [{r.media_kind.upper()}] {r.title} -> {eff_bits or r.raw_description}")
     refs_ctx = "\n".join(ref_lines) or "(No references ingested yet.)"
 
@@ -1748,15 +1759,19 @@ def discuss_training_references_with_squad(
         f"RECENT CONVERSATION:\n{hist_ctx}\n\n"
         f'DIRECTOR ALEX JUST ASKED:\n"""\n{msg}\n"""\n\n'
         "Answer Alex like sharp, honest senior Hollywood department heads — ZERO flattery, ZERO vague hype:\n"
+        "- STRICT TRUTH RULE: You are in Discussion Mode — typing a reply does NOT start any Cloud Run GPU jobs or render any video! "
+        "NEVER bluff or claim 'we are spinning up L4 GPUs right now', 'renders are running', or 'you will have renders shortly'. "
+        "Instead, tell Alex honestly that nothing is rendering yet and point him to the clickable `Launch 4s L4 GPU Test` buttons right below your reply.\n"
         "- Speak directly to what patterns/vibes you see across the whole reference board.\n"
         "- Be brutally clear about what the team can build RIGHT NOW on Cloud L4 GPU vs what needs prep (asset packs, code upgrades, or specific filming with Tex on set!).\n"
-        "- Recommend the smartest first 3–5 concrete effects to test.\n"
+        "- Recommend the smartest first 3–5 concrete effects to test AND include their exact `ref_id` and `effect_id` in `recommended_test_targets` so Alex can launch any of them with one click.\n"
         "- Only include `suggested_upgrades` if there are real missing tools/assets worth queuing for batch upgrade.\n"
         "Return ONLY valid JSON:\n"
-        '{"reply": "Clear, direct multi-sentence squad response addressing Alex exact question", '
+        '{"reply": "Clear, direct multi-sentence squad response addressing Alex exact question (NEVER claim GPUs are already spinning!)", '
         '"ready_now": ["Effect name — why we can nail it today with current gear"], '
         '"needs_prep": ["Effect name — exact missing asset/tool/filming requirement"], '
         '"recommended_first_tests": ["Concrete effect name from the references to test first"], '
+        '"recommended_test_targets": [{"ref_id": "exact_ref_id", "effect_id": "exact_effect_id", "label": "Short clickable test name"}], '
         '"suggested_upgrades": [{"node_id": "vfx_foundry|set_matte|3d_set_world", "text": "Concrete upgrade or asset pack to add"}]}'
     )
     raw = gemini.generate_with_media(prompt=prompt, media_paths=None, tier="pro", temperature=0.2)
@@ -1772,6 +1787,16 @@ def discuss_training_references_with_squad(
         for u in (data.get("suggested_upgrades") or [])
         if isinstance(u, dict) and str(u.get("text") or "").strip()
     ][:6]
+    rec_targets: list[dict[str, str]] = []
+    for t in (data.get("recommended_test_targets") or []):
+        if not isinstance(t, dict):
+            continue
+        rid = str(t.get("ref_id") or "").strip()
+        eid = str(t.get("effect_id") or "").strip()
+        lbl = str(t.get("label") or "").strip()
+        if (rid, eid) in valid_targets:
+            rec_targets.append({"ref_id": rid, "effect_id": eid, "label": lbl or valid_targets[(rid, eid)]})
+    rec_targets = rec_targets[:6]
     squad_msg = TrainingDiscussionMessage(
         msg_id=_short_id("smsg", str(data.get("reply") or "")[:30]),
         role="squad",
@@ -1779,6 +1804,7 @@ def discuss_training_references_with_squad(
         ready_now=[str(x).strip() for x in (data.get("ready_now") or []) if str(x).strip()][:8],
         needs_prep=[str(x).strip() for x in (data.get("needs_prep") or []) if str(x).strip()][:8],
         recommended_first_tests=[str(x).strip() for x in (data.get("recommended_first_tests") or []) if str(x).strip()][:6],
+        recommended_test_targets=rec_targets,
         suggested_upgrades=sugg_ups,
     )
 
@@ -1820,3 +1846,41 @@ def discuss_training_references_with_squad(
         "queued_receipts": queued_receipts,
         "state": state.model_dump(mode="json"),
     }
+
+
+def queue_training_upgrades_direct(
+    *,
+    upgrades: list[dict[str, str]],
+    director_note: str,
+    settings: OCCSettings,
+    storage: StorageBackend,
+) -> dict[str, Any]:
+    """Instantly queue displayed Squad-suggested prep upgrades directly onto each Captain's real Pipeline profile (<1s)."""
+    ds = DepartmentProfileStore(settings, storage)
+    valid_l2 = {"vfx_foundry", "set_matte", "3d_set_world", "color_grade", "captions"}
+    queued_receipts: list[str] = []
+    for up in upgrades[:8]:
+        if not isinstance(up, dict):
+            continue
+        utxt = str(up.get("text") or "").strip()
+        if not utxt:
+            continue
+        nid = str(up.get("node_id") or "vfx_foundry").strip()
+        if nid not in valid_l2:
+            nid = "vfx_foundry"
+        prof = ds.load(nid)
+        if prof is not None:
+            full_txt = f"[Training Discussion Prep] {utxt}"
+            if not any(it.text == full_txt for it in prof.director_feedback):
+                prof.director_feedback.append(
+                    DirectorFeedbackItem(
+                        item_id=_short_id("trn_disc", f"{nid}:{utxt[:40]}"),
+                        text=full_txt,
+                        category="upgrade",
+                        status="approved",
+                        director_note=(director_note or "Approved from Training Room Squad Discussion")[:240],
+                    )
+                )
+                ds.save(prof)
+            queued_receipts.append(f"Pipeline [{nid}] queued prep upgrade: {utxt[:100]}")
+    return {"queued_receipts": queued_receipts, "count": len(queued_receipts)}

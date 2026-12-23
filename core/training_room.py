@@ -989,19 +989,29 @@ def _squad_pick_clips_from_catalog(
             )
 
     # Compact catalog view so the Squad reads the catalog directly without bothering catalog_manager
+    def _clip_summary(clip: FootageCatalogItem) -> str:
+        prof = clip.catalog_profile
+        if prof is None:
+            return ""
+        if prof.editor_pitch:
+            return prof.editor_pitch[:120]
+        parts = [
+            prof.content_role or "",
+            prof.setting or "",
+            ", ".join((prof.subjects or [])[:3]),
+            prof.lighting_mood or "",
+        ]
+        return " | ".join(p for p in parts if p and p != "unknown")[:120]
+
     cat_rows = [
         {
             "clip_id": c.clip_id,
             "filename": c.filename,
             "classification": c.classification,
-            "duration_s": round(float(getattr(c.technical, "duration_sec", 0.0) or 0.0), 1),
+            "duration_s": round(float(getattr(c.technical, "duration_ms", 0) or 0) / 1000.0, 1),
             "tags": (c.summary_tags or [])[:8],
             "vibe": c.performance_vibe,
-            "summary": (
-                getattr(c.catalog_profile, "visual_summary", "")
-                if c.catalog_profile is not None
-                else ""
-            )[:120],
+            "summary": _clip_summary(c),
         }
         for c in usable[:60]
     ]

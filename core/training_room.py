@@ -35,10 +35,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
+import requests
 from pydantic import BaseModel, Field
 
 from core.config import OCCSettings
@@ -210,6 +213,131 @@ def _find_ytdlp() -> str:
         if cand and Path(cand).exists():
             return str(cand)
     raise RuntimeError("yt-dlp is not installed on this machine.")
+
+
+def _is_pinterest_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "pinterest." in host or host == "pin.it"
+
+
+def _expand_pinterest_collection_urls(url: str) -> list[dict[str, str]] | None:
+    """If `url` is a Pinterest profile (`/_pins/`, `/_saved/`, `/<user>/`) or board (`/<user>/<board>/`),
+    expand it via Pinterest's official public RSS feed into individual `/pin/<id>/` items!
+    Returns `None` if `url` is already a single `/pin/<id>/` or non-Pinterest URL.
+    """
+    if not _is_pinterest_host(url):
+        return None
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if not parts or parts[0].lower() == "pin" or (parsed.hostname or "").lower() == "pin.it":
+        return None
+
+    user = parts[0]
+    if len(parts) == 1 or parts[1].lower() in ("_pins", "_saved", "_created", "pins"):
+        rss_url = f"https://www.pinterest.com/{user}/feed.rss"
+    else:
+        board = parts[1]
+        rss_url = f"https://www.pinterest.com/{user}/{board}.rss"
+
+    resp = requests.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+    if resp.status_code != 200 or "<rss" not in resp.text[:400].lower():
+        raise RuntimeError(
+            f"Pinterest board/profile RSS returned HTTP {resp.status_code} ({rss_url}). "
+            "Make sure the profile or board is Public so the Training Room can read its pins."
+        )
+
+    root = ET.fromstring(resp.text)
+    pins: list[dict[str, str]] = []
+    for it in root.findall(".//item")[:25]:
+        lnk = (it.findtext("link") or "").strip()
+        title = (it.findtext("title") or "").strip()
+        desc = (it.findtext("description") or "").strip()
+        m_img = re.search(r'src="([^"]+)"', desc)
+        img_u = m_img.group(1) if m_img else ""
+        if lnk:
+            pins.append({"url": lnk, "rss_title": title, "fallback_img": img_u})
+    return pins
+
+
+def _download_pinterest_pin(
+    pin_url: str,
+    out_dir: Path,
+    fallback_img: str = "",
+    rss_title: str = "",
+    browser_cookies: str = "chrome",
+) -> tuple[Path, str, Literal["video", "image"]]:
+    """Download a single Pinterest Pin — supports BOTH Video Pins (MP4/HLS) AND full-res Image Pins!"""
+    # Resolve pin.it short links first if needed
+    resp = requests.get(pin_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20, allow_redirects=True)
+    html = resp.text if resp.status_code == 200 else ""
+    final_url = resp.url or pin_url
+
+    title = rss_title.strip()
+    for ld_raw in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
+        try:
+            obj = json.loads(ld_raw)
+            if isinstance(obj, dict):
+                cand_t = str(obj.get("name") or obj.get("headline") or "").strip()
+                if cand_t:
+                    title = cand_t[:120]
+                    break
+        except Exception:
+            continue
+
+    # 1. Check for direct Pinterest video stream (MP4 or HLS m3u8) first
+    mp4s = sorted(set(re.findall(r'https://v\d*\.pinimg\.com/[^"\'\\<>]+\.mp4', html)))
+    m3u8s = sorted(set(re.findall(r'https://v\d*\.pinimg\.com/[^"\'\\<>]+\.m3u8', html)))
+    if mp4s or m3u8s:
+        vid_src = mp4s[0] if mp4s else m3u8s[0]
+        out_mp4 = out_dir / "pin_video.mp4"
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", vid_src,
+                "-t", "180",
+                "-vf", "scale='min(1280,iw)':-2",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                str(out_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        if proc.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 2048:
+            return out_mp4, title or final_url, "video"
+
+    # 2. Try yt-dlp briefly in case Pinterest served a video through another CDN
+    try:
+        vid_p, yt_title = _download_url_with_ytdlp(final_url, out_dir, browser_cookies=browser_cookies)
+        if vid_p.exists() and vid_p.stat().st_size > 2048:
+            return vid_p, title or yt_title, "video"
+    except Exception:
+        pass
+
+    # 3. Still Image Pin — grab highest-resolution `originals/` image cleanly!
+    orig_imgs = sorted(set(re.findall(r'https://i\.pinimg\.com/originals/[^"\'\\<>]+\.(?:jpg|jpeg|png|webp)', html)))
+    img_candidates: list[str] = list(orig_imgs)
+    if fallback_img:
+        img_candidates.append(re.sub(r'/\d+x/', '/originals/', fallback_img))
+        img_candidates.append(re.sub(r'/\d+x/', '/736x/', fallback_img))
+        img_candidates.append(fallback_img)
+
+    for img_u in img_candidates:
+        try:
+            ir = requests.get(img_u, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            if ir.status_code == 200 and len(ir.content) > 1024:
+                ext = Path(urlparse(img_u).path).suffix.lower()
+                if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                    ext = ".jpg"
+                out_img = out_dir / f"pin_image{ext}"
+                out_img.write_bytes(ir.content)
+                return out_img, title or final_url, "image"
+        except Exception:
+            continue
+
+    raise RuntimeError(f"Could not extract video or image media from Pinterest pin ({pin_url}).")
 
 
 def _download_url_with_ytdlp(url: str, out_dir: Path, browser_cookies: str = "chrome") -> tuple[Path, str]:
@@ -421,21 +549,46 @@ def ingest_training_reference_urls(
     storage: StorageBackend,
     gemini: GeminiRouter,
 ) -> dict[str, Any]:
-    """Ingest 1 to 40 YouTube / Instagram / TikTok / X links, watch them, and extract all effects!"""
-    clean_urls = [u.strip() for u in urls if u.strip().startswith("http")][:40]
-    if not clean_urls:
-        raise ValueError("Provide at least one valid URL (YouTube, Instagram, TikTok, or X).")
+    """Ingest 1 to 40 YouTube / Instagram / TikTok / X / Pinterest (Profile, Board, or Pin) links,
+    watch them (videos AND full-res image pins!), and extract every visual/editing effect!
+    """
+    raw_urls = [u.strip() for u in urls if u.strip().startswith("http")][:40]
+    if not raw_urls:
+        raise ValueError("Provide at least one valid URL (Pinterest board/pins, YouTube, Instagram, TikTok, or X).")
 
     state = load_training_state(settings, storage)
+    existing_urls = {r.source_url.rstrip("/") for r in state.references if r.source_url}
     added: list[TrainingReference] = []
+    skipped: list[str] = []
     errors: list[dict[str, str]] = []
 
-    for idx, url in enumerate(clean_urls, start=1):
+    # Expand any Pinterest Profile (`/_pins/`) or Board URL into individual pin items automatically!
+    work_items: list[dict[str, str]] = []
+    for u in raw_urls:
+        try:
+            expanded = _expand_pinterest_collection_urls(u)
+            if expanded is not None:
+                if not expanded:
+                    errors.append({"url": u, "error": "Pinterest board/profile feed had 0 public pins."})
+                else:
+                    for pin_item in expanded:
+                        if pin_item["url"].rstrip("/") in existing_urls:
+                            skipped.append(pin_item["url"])
+                        else:
+                            work_items.append(pin_item)
+            else:
+                work_items.append({"url": u, "rss_title": "", "fallback_img": ""})
+        except Exception as exc:
+            errors.append({"url": u, "error": str(exc)})
+
+    work_items = work_items[:40]
+    for idx, item in enumerate(work_items, start=1):
+        url = item["url"]
         record_studio_activity(
             settings=settings,
             storage=storage,
-            phase=f"Training Intake ({idx}/{len(clean_urls)})",
-            message=f"Downloading & analyzing reference link {idx}/{len(clean_urls)}: {url[:80]}",
+            phase=f"Training Intake ({idx}/{len(work_items)})",
+            message=f"Pulling & analyzing reference {idx}/{len(work_items)}: {url[:80]}",
             status="running",
             node_id="vfx_foundry",
             reset_events=(idx == 1),
@@ -443,19 +596,34 @@ def ingest_training_reference_urls(
         try:
             with tempfile.TemporaryDirectory(prefix="occ_train_url_") as tmp_s:
                 tmp = Path(tmp_s)
-                vid_p, raw_title = _download_url_with_ytdlp(url, tmp, browser_cookies=browser_cookies)
-                dur_s = _probe_duration_s(vid_p)
-                ref_id = _short_id("ref", url)
-                vid_uri = storage.upload_file(vid_p, settings.bucket_proxies, f"studio_training/refs/{ref_id}/source.mp4")
+                media_kind: Literal["video", "image"] = "video"
+                if _is_pinterest_host(url):
+                    media_p, raw_title, media_kind = _download_pinterest_pin(
+                        url,
+                        tmp,
+                        fallback_img=item.get("fallback_img", ""),
+                        rss_title=item.get("rss_title", ""),
+                        browser_cookies=browser_cookies,
+                    )
+                else:
+                    media_p, raw_title = _download_url_with_ytdlp(url, tmp, browser_cookies=browser_cookies)
 
-                # For long YouTube videos (>45s), make a compact 720p/1fps-or-trimmed analysis copy if >18MB
-                analysis_p = vid_p
-                if vid_p.stat().st_size > 16 * 1024 * 1024:
+                ref_id = _short_id("ref", url)
+                dur_s = _probe_duration_s(media_p) if media_kind == "video" else 0.0
+                if media_kind == "video":
+                    media_uri = storage.upload_file(media_p, settings.bucket_proxies, f"studio_training/refs/{ref_id}/source.mp4")
+                else:
+                    ext = media_p.suffix.lower() or ".jpg"
+                    media_uri = storage.upload_file(media_p, settings.bucket_proxies, f"studio_training/refs/{ref_id}/source{ext}")
+
+                # For long videos (>16MB), make a compact analysis copy for Gemini Vision
+                analysis_p = media_p
+                if media_kind == "video" and media_p.stat().st_size > 16 * 1024 * 1024:
                     small_p = tmp / "analysis_compact.mp4"
                     subprocess.run(
                         [
                             "ffmpeg", "-y", "-v", "error",
-                            "-i", str(vid_p),
+                            "-i", str(media_p),
                             "-t", "120",
                             "-vf", "scale=640:-2,fps=8",
                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-an",
@@ -469,20 +637,23 @@ def ingest_training_reference_urls(
 
                 clean_title, effects = _analyze_reference_effects(
                     media_path=analysis_p,
-                    media_kind="video",
+                    media_kind=media_kind,
                     title=raw_title,
                     description=director_note,
                     duration_s=dur_s,
                     gemini=gemini,
                 )
 
-                # Slice each detected effect into its own fast playable reference clip!
-                for eff in effects:
-                    sl = _slice_reference_effect(vid_p, eff.start_s, eff.end_s, tmp / f"{eff.effect_id}.mp4")
-                    if sl is not None:
-                        eff.slice_video_uri = storage.upload_file(
-                            sl, settings.bucket_proxies, f"studio_training/refs/{ref_id}/{eff.effect_id}.mp4"
-                        )
+                if media_kind == "video":
+                    for eff in effects:
+                        sl = _slice_reference_effect(media_p, eff.start_s, eff.end_s, tmp / f"{eff.effect_id}.mp4")
+                        if sl is not None:
+                            eff.slice_video_uri = storage.upload_file(
+                                sl, settings.bucket_proxies, f"studio_training/refs/{ref_id}/{eff.effect_id}.mp4"
+                            )
+                else:
+                    for eff in effects:
+                        eff.slice_video_uri = media_uri
 
                 ref = TrainingReference(
                     ref_id=ref_id,
@@ -490,28 +661,35 @@ def ingest_training_reference_urls(
                     source_url=url,
                     title=clean_title,
                     raw_description=director_note,
-                    video_uri=vid_uri,
-                    media_kind="video",
+                    video_uri=media_uri,
+                    media_kind=media_kind,
                     duration_s=dur_s,
                     effects=effects,
                 )
                 state.references.insert(0, ref)
+                existing_urls.add(url.rstrip("/"))
                 added.append(ref)
         except Exception as exc:
             errors.append({"url": url, "error": str(exc)})
 
-    state.references = state.references[:60]
+    state.references = state.references[:80]
     save_training_state(state, settings, storage)
     record_studio_activity(
         settings=settings,
         storage=storage,
         phase="Training Intake Complete",
-        message=f"Analyzed {len(added)} reference(s) ({sum(len(r.effects) for r in added)} effects detected, {len(errors)} failed).",
-        status="succeeded" if added else "failed",
+        message=(
+            f"Analyzed {len(added)} reference(s) ({sum(len(r.effects) for r in added)} effects extracted"
+            + (f", {len(skipped)} already ingested" if skipped else "")
+            + (f", {len(errors)} failed" if errors else "")
+            + ")."
+        ),
+        status="succeeded" if (added or skipped) else "failed",
         node_id="vfx_foundry",
     )
     return {
         "added": [r.model_dump(mode="json") for r in added],
+        "skipped_count": len(skipped),
         "errors": errors,
         "state": state.model_dump(mode="json"),
     }

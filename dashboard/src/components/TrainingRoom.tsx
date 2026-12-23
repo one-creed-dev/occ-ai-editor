@@ -400,7 +400,7 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
         <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.03] p-4 space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             {[
-              { id: "links" as const, label: "Paste Links (1–40 · IG / YT / TikTok / X)", icon: Link2 },
+              { id: "links" as const, label: "Paste Links (Pinterest Boards/Pins · IG · YT · TikTok · X)", icon: Link2 },
               { id: "upload" as const, label: "Upload Video / Phone-at-TV / Screenshot", icon: Upload },
               { id: "scene" as const, label: "Describe a Film / TV Scene (Voice or Text)", icon: Clapperboard },
             ].map((t) => {
@@ -430,7 +430,7 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                 rows={3}
                 value={urlsText}
                 onChange={(e) => setUrlsText(e.target.value)}
-                placeholder="Paste 1 or up to 40 URLs (one per line) — YouTube, Instagram Reels, TikTok, or X..."
+                placeholder="Paste a Pinterest Profile / Board (e.g. pinterest.com/onecreedcollective/_pins/), or 1–40 YouTube, Instagram, TikTok, or X URLs..."
                 className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400 focus:outline-none"
               />
               <div className="flex flex-wrap items-center gap-2">
@@ -628,15 +628,22 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
                         ))}
                       </div>
                     </div>
-                    {eff.slice_video_url && (
-                      <video
-                        src={mediaUrl(eff.slice_video_url) || undefined}
-                        controls
-                        muted
-                        playsInline
-                        className="w-full h-36 rounded-lg border border-zinc-800 bg-black object-cover"
-                      />
-                    )}
+                    {eff.slice_video_url &&
+                      (/\.(jpg|jpeg|png|webp)(\?|$)/i.test(eff.slice_video_url) ? (
+                        <img
+                          src={mediaUrl(eff.slice_video_url) || undefined}
+                          alt={eff.name}
+                          className="w-full h-40 rounded-lg border border-zinc-800 bg-black object-contain"
+                        />
+                      ) : (
+                        <video
+                          src={mediaUrl(eff.slice_video_url) || undefined}
+                          controls
+                          muted
+                          playsInline
+                          className="w-full h-36 rounded-lg border border-zinc-800 bg-black object-cover"
+                        />
+                      ))}
                     <p className="text-xs text-zinc-300 leading-snug">{eff.summary}</p>
                     {eff.how_hollywood_built_it && (
                       <p className="text-[11px] text-zinc-400 leading-snug">
@@ -754,13 +761,21 @@ export function TrainingRoom({ footage }: TrainingRoomProps) {
               </div>
               <div className="overflow-hidden rounded-xl border border-zinc-800 bg-black aspect-video flex items-center justify-center">
                 {activeSession.reference_slice_url ? (
-                  <video
-                    key={activeSession.reference_slice_url}
-                    src={mediaUrl(activeSession.reference_slice_url) || undefined}
-                    controls
-                    playsInline
-                    className="w-full h-full object-contain"
-                  />
+                  /\.(jpg|jpeg|png|webp)(\?|$)/i.test(activeSession.reference_slice_url) ? (
+                    <img
+                      src={mediaUrl(activeSession.reference_slice_url) || undefined}
+                      alt={activeSession.effect_name}
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <video
+                      key={activeSession.reference_slice_url}
+                      src={mediaUrl(activeSession.reference_slice_url) || undefined}
+                      controls
+                      playsInline
+                      className="w-full h-full object-contain"
+                    />
+                  )
                 ) : (
                   <div className="p-6 text-center text-xs text-zinc-400">
                     Scene Description Reference — {activeSession.effect_brief}
